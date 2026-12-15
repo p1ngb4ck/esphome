@@ -2404,11 +2404,6 @@ void WebServer::add_sorting_info_(JsonObject &root, EntityBase *entity) {
 #ifdef USE_WEBSERVER_SORTING
 void WebServer::add_entity_config(EntityBase *entity, float weight, uint64_t group) {
   this->sorting_entities_[entity] = SortingComponents{weight, group};
-  note_registration(&WebServer::remove_entity_config_, this, entity, nullptr);
-}
-
-void WebServer::remove_entity_config_(void *server, void *entity, void *unused) {
-  static_cast<WebServer *>(server)->sorting_entities_.erase(static_cast<EntityBase *>(entity));
 }
 
 void WebServer::add_sorting_group(uint64_t group_id, const std::string &group_name, float weight) {

@@ -365,7 +365,6 @@ class LvglComponent final : public PollingComponent {
 #endif
 
   void add_page(LvPageType *page);
-  void remove_page(LvPageType *page);
   void show_page(size_t index, lv_screen_load_anim_t anim, uint32_t time);
   void show_next_page(lv_screen_load_anim_t anim, uint32_t time);
   void show_prev_page(lv_screen_load_anim_t anim, uint32_t time);

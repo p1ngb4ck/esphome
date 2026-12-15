@@ -586,21 +586,6 @@ void MQTTClientComponent::add_publish_entry(const EntityBase *entity, MQTTCompon
   component->set_publish_off(way == PUBLISH_API);
   if (App.is_setup_complete())
     this->publish_sort_();
-  note_registration(&MQTTClientComponent::remove_publish_entry_, this, const_cast<EntityBase *>(entity), nullptr);
-}
-
-void MQTTClientComponent::remove_publish_entry_(void *client, void *entity, void *unused) {
-  auto *self = static_cast<MQTTClientComponent *>(client);
-  for (uint16_t i = 0; i < self->publish_count_; i++) {
-    if (self->publish_[i].entity != entity)
-      continue;
-    std::memmove(&self->publish_[i], &self->publish_[i + 1], (self->publish_count_ - i - 1) * sizeof(PublishEntry));
-    self->publish_count_--;
-    for (uint16_t j = 0; j < self->publish_count_; j++)
-      self->publish_order_[j] = j;
-    self->publish_sort_();
-    return;
-  }
 }
 
 const char *MQTTClientComponent::publish_kind(uint16_t index) const {
@@ -963,8 +948,6 @@ void MQTTClientComponent::add_subscription_(MQTTTopicSource topic, mqtt_subscrip
       .removed = false,
   });
   this->resubscribe_subscription_(&subscription);
-  note_registration(&MQTTClientComponent::remove_subscription_, this, reinterpret_cast<void *>(callback.fn_),
-                    callback.ctx_);
 }
 
 // Out of line so the topic buffer is not part of unsubscribe()'s stack frame
@@ -1221,28 +1204,7 @@ void MQTTClientComponent::dispatch_pending_messages_() {
 // Setters
 void MQTTClientComponent::disable_log_message() { this->log_message_.topic = ""; }
 bool MQTTClientComponent::is_log_message_enabled() const { return !this->log_message_.topic.empty(); }
-void MQTTClientComponent::register_mqtt_component(MQTTComponent *component) {
-  this->children_.push_back(component);
-  note_registration(&MQTTClientComponent::unregister_mqtt_component_, this, component, nullptr);
-}
-void MQTTClientComponent::unregister_mqtt_component_(void *client, void *component, void *unused) {
-  static_cast<MQTTComponent *>(component)->clear_discovery();
-  auto &children = static_cast<MQTTClientComponent *>(client)->children_;
-  children.erase(std::remove(children.begin(), children.end(), static_cast<MQTTComponent *>(component)),
-                 children.end());
-}
-void MQTTClientComponent::remove_subscription_(void *client, void *fn, void *ctx) {
-  auto *self = static_cast<MQTTClientComponent *>(client);
-  for (auto &subscription : self->subscriptions_) {
-    if (subscription.removed || reinterpret_cast<void *>(subscription.callback.fn_) != fn ||
-        subscription.callback.ctx_ != ctx)
-      continue;
-    char buf[MQTT_DEFAULT_TOPIC_MAX_LEN];
-    const std::string topic = subscription.topic.build(buf).str();
-    self->unsubscribe(topic);
-    return;
-  }
-}
+void MQTTClientComponent::register_mqtt_component(MQTTComponent *component) { this->children_.push_back(component); }
 void MQTTClientComponent::set_keep_alive(uint16_t keep_alive_s) { this->mqtt_backend_.set_keep_alive(keep_alive_s); }
 const MQTTDiscoveryInfo &MQTTClientComponent::get_discovery_info() const { return this->discovery_info_; }
 const std::string &MQTTClientComponent::get_topic_prefix() const { return this->topic_prefix_; }

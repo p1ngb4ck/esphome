@@ -442,7 +442,6 @@ class WebServer final : public Component, public AsyncWebHandler {
 
 #ifdef USE_WEBSERVER_SORTING
   void add_entity_config(EntityBase *entity, float weight, uint64_t group);
-  static void remove_entity_config_(void *server, void *entity, void *unused);
   void add_sorting_group(uint64_t group_id, const std::string &group_name, float weight);
 
   std::map<EntityBase *, SortingComponents> sorting_entities_;

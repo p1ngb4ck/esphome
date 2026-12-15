@@ -1,7 +1,6 @@
 #pragma once
 
 #include "esphome/core/component.h"
-#include "esphome/core/entity_list.h"
 #include "esphome/core/defines.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
@@ -253,10 +252,7 @@ class EthernetComponent final : public Component
 #endif  // USE_RP2
 
 #ifdef USE_ETHERNET_IP_STATE_LISTENERS
-  void add_ip_state_listener(EthernetIPStateListener *listener) {
-    this->ip_state_listeners_.push_back(listener);
-    note_registration(&EthernetComponent::remove_ip_state_listener_, this, listener, nullptr);
-  }
+  void add_ip_state_listener(EthernetIPStateListener *listener) { this->ip_state_listeners_.push_back(listener); }
 #endif
   SLOT_LIST(EthernetConnectStateListener, connect_state_listeners_, add_connect_state_listener,
             ESPHOME_ETHERNET_CONNECT_STATE_LISTENERS)
@@ -474,11 +470,7 @@ class EthernetComponent final : public Component
   optional<std::array<uint8_t, MAC_ADDRESS_SIZE>> fixed_mac_;
 
 #ifdef USE_ETHERNET_IP_STATE_LISTENERS
-  static void remove_ip_state_listener_(void *ethernet, void *listener, void *unused) {
-    static_cast<EthernetComponent *>(ethernet)->ip_state_listeners_.remove(
-        static_cast<EthernetIPStateListener *>(listener));
-  }
-  EntityList<EthernetIPStateListener *, ESPHOME_ETHERNET_IP_STATE_LISTENERS> ip_state_listeners_;
+  StaticVector<EthernetIPStateListener *, ESPHOME_ETHERNET_IP_STATE_LISTENERS> ip_state_listeners_;
 #ifdef USE_ESP32
   std::atomic<uint8_t> ip_state_pending_{0};
 #endif

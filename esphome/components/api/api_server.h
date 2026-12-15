@@ -146,11 +146,7 @@ class APIServer final : public Component
   }
 #ifdef USE_API_CUSTOM_SERVICES
   // Only compile push_back method when custom_services: true (external components)
-  void register_user_service(UserServiceDescriptor *descriptor) {
-    this->user_services_.push_back(descriptor);
-    note_registration(&APIServer::unregister_user_service_, this, descriptor, nullptr);
-  }
-  static void unregister_user_service_(void *server, void *descriptor, void *unused);
+  void register_user_service(UserServiceDescriptor *descriptor) { this->user_services_.push_back(descriptor); }
 #endif
 #ifdef USE_API_USER_DEFINED_ACTION_RESPONSES
   // Action call context management - supports concurrent calls from multiple clients

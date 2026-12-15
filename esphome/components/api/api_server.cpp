@@ -939,18 +939,5 @@ void APIServer::send_action_response_json_(uint32_t action_call_id, bool success
 #endif  // USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
 #endif  // USE_API_USER_DEFINED_ACTION_RESPONSES
 
-#ifdef USE_API_USER_DEFINED_ACTIONS
-void APIServer::unregister_user_service_(void *server, void *descriptor, void *unused) {
-  auto &services = static_cast<APIServer *>(server)->user_services_;
-  for (auto it = services.begin(); it != services.end(); ++it) {
-    if (*it == descriptor) {
-      services.erase(it);
-      App.notify_entities_changed();
-      return;
-    }
-  }
-}
-#endif
-
 }  // namespace esphome::api
 #endif
