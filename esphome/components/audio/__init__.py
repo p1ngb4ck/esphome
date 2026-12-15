@@ -20,7 +20,7 @@ from esphome.const import (
     CONF_SIZE,
     CONF_SPEAKER,
 )
-from esphome.core import core_data_accessor
+from esphome.core import CORE, core_data_accessor
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
