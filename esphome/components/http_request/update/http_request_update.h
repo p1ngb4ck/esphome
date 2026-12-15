@@ -29,7 +29,9 @@ struct TaskResult {
   uint8_t flash_frequency_mhz{0};
 };
 
-class HttpRequestUpdate final : public update::UpdateEntity, public PollingComponent, public ota::OTAStateListener {
+class HttpRequestUpdate final : public update::UpdateEntity,
+                                public PollingComponent,
+                                public ota::OTAGlobalStateListener {
  public:
   void setup() override;
   void update() override;
@@ -58,7 +60,7 @@ class HttpRequestUpdate final : public update::UpdateEntity, public PollingCompo
 
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
-  void on_ota_state(ota::OTAState state, float progress, uint8_t error) override;
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *component) override;
 
  protected:
   HttpRequestComponent *request_parent_;
