@@ -44,12 +44,14 @@ static optional<CdcEps> get_cdc(const usb_config_desc_t *config_desc, uint8_t in
         eps.interrupt_interface_number = intf_desc->bInterfaceNumber;
         eps.interrupt_interface_class = intf_desc->bInterfaceClass;
       } else if (ep->bmAttributes == USB_BM_ATTRIBUTES_XFER_BULK && ep->bEndpointAddress & usb_host::USB_DIR_IN &&
-                 (eps.bulk_interface_number == 0xFF || eps.bulk_interface_number == intf_desc->bInterfaceNumber)) {
+                 (eps.bulk_interface_number == usb_host::NO_INTERFACE ||
+                  eps.bulk_interface_number == intf_desc->bInterfaceNumber)) {
         eps.in_ep = ep;
         eps.bulk_interface_number = intf_desc->bInterfaceNumber;
         eps.bulk_interface_class = intf_desc->bInterfaceClass;
       } else if (ep->bmAttributes == USB_BM_ATTRIBUTES_XFER_BULK && !(ep->bEndpointAddress & usb_host::USB_DIR_IN) &&
-                 (eps.bulk_interface_number == 0xFF || eps.bulk_interface_number == intf_desc->bInterfaceNumber)) {
+                 (eps.bulk_interface_number == usb_host::NO_INTERFACE ||
+                  eps.bulk_interface_number == intf_desc->bInterfaceNumber)) {
         eps.out_ep = ep;
         eps.bulk_interface_number = intf_desc->bInterfaceNumber;
         eps.bulk_interface_class = intf_desc->bInterfaceClass;
@@ -272,8 +274,8 @@ bool USBUartComponent::loop() {
     // Invoke the RX callback (if registered) immediately after data lands in the
     // ring buffer.  This lets consumers such as ZigbeeProxy process incoming bytes
     // in the same loop iteration they are delivered, avoiding an extra wakeup cycle.
-    if (channel->rx_callback_) {
-      channel->rx_callback_();
+    if (channel->rx_callback_.fn_ != nullptr) {
+      channel->rx_callback_.call();
     }
   }
 
@@ -441,6 +443,9 @@ void USBUartTypeCdcAcm::on_connected() {
     return;
   }
   ESP_LOGD(TAG, "Found %zu CDC-ACM devices", cdc_devs.size());
+  // A driver may address a port by its place on the chip
+  for (size_t port = 0; port != cdc_devs.size(); port++)
+    cdc_devs[port].device_port = port;
   if (this->channels_.empty())
     this->add_default_channels_(static_cast<uint8_t>(cdc_devs.size()));
   size_t i = 0;
@@ -465,7 +470,7 @@ void USBUartTypeCdcAcm::on_connected() {
     // by the device. Some CDC ACM implementations (e.g. EFR32 NCP) require this before
     // they enable data flow on the bulk endpoints.
     // Skipped when claim_notification_ep is false to conserve HCD channels.
-    if (channel->claim_notification_ep_ && channel->cdc_dev_.interrupt_interface_number != 0xFF &&
+    if (channel->claim_notification_ep_ && channel->cdc_dev_.interrupt_interface_number != usb_host::NO_INTERFACE &&
         channel->cdc_dev_.interrupt_interface_number != channel->cdc_dev_.bulk_interface_number) {
       if (!this->claim_comm_interface_) {
         ESP_LOGD(TAG, "Comm interface %d left unclaimed", channel->cdc_dev_.interrupt_interface_number);
@@ -512,6 +517,7 @@ void USBUartTypeCdcAcm::on_connected() {
 
 void USBUartTypeCdcAcm::on_disconnected() {
   for (auto *channel : this->channels_) {
+    channel->settings_applied_ = false;
     // Not set up for this device: it was rejected before on_connected() ran, or it has
     // fewer ports than there are channels. Nothing was claimed for it.
     if (channel->cdc_dev_.in_ep == nullptr)
@@ -635,6 +641,7 @@ void USBUartComponent::enable_channels() {
 }
 
 void USBUartComponent::apply_channel_settings(USBUartChannelBase *channel) {
+  channel->settings_applied_ = false;
   if (this->cfg_active_) {
     // A config sequence is already running. Defer this reload until it finishes to preserve
     // the one-control-transfer-at-a-time guarantee (restarting mid-flight would let an
@@ -779,6 +786,13 @@ bool USBUartComponent::run_config_machine_() {
     channel->input_started_.store(false);
     channel->output_started_.store(false);
     this->start_input(channel);
+    // Send what was written while the channel was being set up
+    this->start_output(channel);
+  }
+  // A pending reload sends the line settings again, so it reports instead
+  if (channel != nullptr && this->cfg_mode_ != ConfigMode::CONFIG_MODE_MODEM && !channel->reload_pending_) {
+    channel->settings_applied_ = channel->initialised_.load() && this->cfg_ok_;
+    channel->settings_applied_callback_.call(channel->settings_applied_);
   }
 
   // Advance to the next channel (or finish).

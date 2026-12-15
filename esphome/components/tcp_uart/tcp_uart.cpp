@@ -13,8 +13,6 @@ namespace esphome::tcp_uart {
 
 ESPHOME_LOG_TAG(TAG, "tcp_uart");
 
-static constexpr uint32_t DROP_LOG_INTERVAL_MS = 5000;
-
 #ifdef USE_TCP_UART_MAX_CONNECTIONS
 void TcpUart::set_max_connections(uint8_t count) {
   this->extra_.init(count - 1);
@@ -150,6 +148,27 @@ void TcpUart::count_disconnect_() {
     this->disconnects_sensor_->publish_state(this->disconnects_);
   }
 #endif
+}
+
+void TcpUart::close_turn() {
+#ifdef USE_TCP_UART_MAX_CONNECTIONS
+  if (!this->extra_.empty()) {
+    const uint8_t slot = this->holder_ != NO_SLOT ? this->holder_ : this->tx_slot_;
+    if (slot != NO_SLOT) {
+      this->close_slot_(slot);
+    }
+    return;
+  }
+#endif
+  // Its bytes stay readable after a drop, but the consumer closes because it cannot parse them.
+  this->rx_start_ = this->rx_end_ = 0;
+  if (!this->link_.connected()) {
+    // Already closed: another attempt mark would push the reconnect back.
+    return;
+  }
+  this->link_.close();
+  // A dropped link waits the reconnect interval before the next attempt; so does this close.
+  this->link_.note_attempt();
 }
 
 void TcpUart::sync_link_(bool up) {
@@ -427,15 +446,11 @@ void TcpUart::write_array(const uint8_t *data, size_t len) {
     this->last_traffic_ms_ = App.get_loop_component_start_time();
   }
 #endif
-  if (queued < len) {
-    uint32_t now = App.get_loop_component_start_time();
-    if (this->last_drop_log_ms_ == 0 || now - this->last_drop_log_ms_ >= DROP_LOG_INTERVAL_MS) {
-      ESP_LOGW(TAG, "%s, dropped %u bytes",
-               i != NO_SLOT && this->session_up_(i) ? LOG_STR_LITERAL("TX buffer full")
-                                                    : LOG_STR_LITERAL("Not connected"),
-               static_cast<unsigned>(len - queued));
-      this->last_drop_log_ms_ = now;
-    }
+  if (queued < len && this->drop_log_.allow(App.get_loop_component_start_time())) {
+    ESP_LOGW(TAG, "%s, dropped %u bytes",
+             i != NO_SLOT && this->session_up_(i) ? LOG_STR_LITERAL("TX buffer full")
+                                                  : LOG_STR_LITERAL("Not connected"),
+             static_cast<unsigned>(len - queued));
   }
 }
 
@@ -452,7 +467,7 @@ bool TcpUart::read_array(uint8_t *data, size_t len) {
     return false;
   }
   std::memcpy(data, this->rx_ + this->rx_start_, len);
-  this->rx_start_ += static_cast<uint16_t>(len);
+  this->consume(len);
   return true;
 }
 

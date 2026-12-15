@@ -24,14 +24,19 @@ RGB_ORDERS = {
     "BGR": (2, 1, 0),
 }
 
-CONFIG_SCHEMA = light.ADDRESSABLE_LIGHT_SCHEMA.extend(
-    {
-        cv.GenerateID(CONF_OUTPUT_ID): cv.declare_id(SpiLedStrip),
-        cv.Optional(CONF_NUM_LEDS, default=1): cv.positive_not_null_int,
-        cv.Optional(CONF_CHIPSET, default="APA102"): cv.one_of(*CHIPSETS, upper=True),
-        cv.Optional(CONF_RGB_ORDER): cv.one_of(*RGB_ORDERS, upper=True),
-    }
-).extend(spi.spi_device_schema(False, "1MHz"))
+CONFIG_SCHEMA = (
+    light.light_schema(SpiLedStrip, light.LightType.ADDRESSABLE)
+    .extend(
+        {
+            cv.Optional(CONF_NUM_LEDS, default=1): cv.positive_not_null_int,
+            cv.Optional(CONF_CHIPSET, default="APA102"): cv.one_of(
+                *CHIPSETS, upper=True
+            ),
+            cv.Optional(CONF_RGB_ORDER): cv.one_of(*RGB_ORDERS, upper=True),
+        }
+    )
+    .extend(spi.spi_device_schema(False, "1MHz"))
+)
 
 
 async def to_code(config: ConfigType) -> None:

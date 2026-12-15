@@ -54,10 +54,26 @@ BASE_SCHEMA = cv.Schema(
 ).extend(cv.COMPONENT_SCHEMA)
 
 
+
+def _consume_replacement_socket(config: ConfigType) -> ConfigType:
+    # A full pool accepts the new client before it closes the quietest one, so for a moment it
+    # holds max_connections + 1 sockets; without the spare that accept can fail with ENFILE.
+    if config.get(CONF_MAX_CONNECTIONS, 1) > 1:
+        socket.consume_sockets(1, "tcp_uart")(config)
+    return config
+
+
+def _mark_multi_client(config: ConfigType) -> ConfigType:
+    if config.get(CONF_MAX_CONNECTIONS, 1) > 1:
+        uart.mark_multi_client(config[CONF_ID])
+    return config
+
+
 def _validate_turn_timeout(config: ConfigType) -> ConfigType:
-    if CONF_TURN_TIMEOUT in config and config.get(CONF_MAX_CONNECTIONS, 1) == 1:
+    if CONF_TURN_TIMEOUT in config and config[CONF_MAX_CONNECTIONS] == 1:
         raise cv.Invalid(
-            "turn_timeout needs max_connections of 2 or more", [CONF_TURN_TIMEOUT]
+            f"{CONF_TURN_TIMEOUT} needs {CONF_MAX_CONNECTIONS} above 1",
+            path=[CONF_TURN_TIMEOUT],
         )
     return config
 
@@ -79,7 +95,7 @@ CONFIG_SCHEMA = cv.All(
                     # 0 would end every turn before its reply is written.
                     cv.Optional(CONF_TURN_TIMEOUT): cv.All(
                         cv.positive_not_null_time_period,
-                        cv.positive_time_period_milliseconds,
+                        cv.uint16_milliseconds(),
                     ),
                 }
             ),
@@ -88,8 +104,10 @@ CONFIG_SCHEMA = cv.All(
         default_type="client",
         lower=True,
     ),
-    _validate_turn_timeout,
     socket.consume_role_sockets("tcp_uart", CONF_MAX_CONNECTIONS),
+    _consume_replacement_socket,
+    _validate_turn_timeout,
+    _mark_multi_client,
 )
 
 FINAL_VALIDATE_SCHEMA = cv.All(
@@ -111,8 +129,7 @@ async def to_code(config: ConfigType) -> None:
         if (connections := config[CONF_MAX_CONNECTIONS]) > 1:
             cg.add_define("USE_TCP_UART_MAX_CONNECTIONS")
             cg.add(var.set_max_connections(connections))
-            if (turn_timeout := config.get(CONF_TURN_TIMEOUT)) is not None:
-                cg.add(var.set_turn_timeout(turn_timeout))
+            cg.add_optional(var.set_turn_timeout, config.get(CONF_TURN_TIMEOUT))
     else:
         socket.require_tcp_client_link()
     cg.add(var.set_port(config[CONF_PORT]))

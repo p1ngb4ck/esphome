@@ -24,7 +24,7 @@ class VirtualUARTComponent : public UARTComponent {
   bool peek_byte(uint8_t *data) override;
   bool read_array(uint8_t *data, size_t len) override;
   size_t available() override { return this->rx_size_; }
-#if defined(USE_ESP8266) || defined(USE_ESP32)
+#if defined(USE_ESP8266) || defined(USE_ESP32) || defined(USE_ZEPHYR)
   using UARTComponent::load_settings;
   // Nothing is clocked, so there is nothing to apply.
   void load_settings(bool dump_config) override {}

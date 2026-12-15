@@ -33,7 +33,7 @@ void USBAudioSpeaker::dump_config() {
 }
 
 void USBAudioSpeaker::loop() {
-  if (this->state_ == speaker::STATE_RUNNING && !this->get_pause_state() && !this->finishing() &&
+  if (this->is_running() && !this->get_pause_state() && !this->finishing() && !this->drained() &&
       millis() - this->last_play_ms() > SELF_STOP_MS) {
     this->stop();
   }

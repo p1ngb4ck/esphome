@@ -6,10 +6,15 @@
 #include "esphome/core/application.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/progmem.h"
 
 namespace esphome::i2c {
 
 ESPHOME_LOG_TAG(TAG, "i2c");
+
+// Indexed by RecoveryCode
+PROGMEM_STRING_TABLE(RecoveryStrings, "failed, SCL is held low on the bus", "failed, SDA is held low on the bus",
+                     "bus successfully recovered");
 
 // Maximum bytes to log in hex format (truncates larger transfers)
 static constexpr size_t I2C_MAX_LOG_BYTES = 32;
@@ -73,17 +78,7 @@ void ArduinoI2CBus::dump_config() {
 #endif
   }
   if (this->bus_recovery_) {
-    switch (this->recovery_result_) {
-      case RECOVERY_COMPLETED:
-        ESP_LOGCONFIG(TAG, "  Recovery: bus successfully recovered");
-        break;
-      case RECOVERY_FAILED_SCL_LOW:
-        ESP_LOGCONFIG(TAG, "  Recovery: failed, SCL is held low on the bus");
-        break;
-      case RECOVERY_FAILED_SDA_LOW:
-        ESP_LOGCONFIG(TAG, "  Recovery: failed, SDA is held low on the bus");
-        break;
-    }
+    ESP_LOGCONFIG(TAG, "  Recovery: %s", LOG_STR_ARG(RecoveryStrings::get_log_str(this->recovery_result_)));
   } else {
     ESP_LOGCONFIG(TAG, "  Recovery: disabled");
   }

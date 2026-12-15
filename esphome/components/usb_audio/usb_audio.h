@@ -137,6 +137,7 @@ class USBAudioSink : public speaker::Speaker {
   void start() override;
   void stop() override;
   void finish() override;
+  void drain() override;
 
   size_t play(const uint8_t *data, size_t length, TickType_t ticks_to_wait) override;
   size_t play(const uint8_t *data, size_t length) override;
@@ -158,6 +159,11 @@ class USBAudioSink : public speaker::Speaker {
     return this->active_.load(std::memory_order_relaxed) && !this->paused_.load(std::memory_order_relaxed);
   }
   bool finishing() const { return this->finish_requested_.load(std::memory_order_relaxed); }
+  bool drained() const { return this->drained_.load(std::memory_order_relaxed); }
+  void mark_played_out() {
+    speaker::State running = speaker::STATE_RUNNING;
+    this->state_.compare_exchange_strong(running, speaker::STATE_IDLE);
+  }
   bool wanted() const { return this->active_.load(); }
   bool writing() const { return this->writers_.load() != 0; }
   uint32_t last_play_ms() const { return this->last_play_ms_.load(std::memory_order_relaxed); }
@@ -177,6 +183,7 @@ class USBAudioSink : public speaker::Speaker {
   std::atomic<bool> active_{false};
   std::atomic<bool> paused_{false};
   std::atomic<bool> finish_requested_{false};
+  std::atomic<bool> drained_{false};
   std::atomic<uint32_t> last_play_ms_{0};
   bool finish_timer_set_{false};
   bool warned_unavailable_{false};

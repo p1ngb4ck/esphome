@@ -18,7 +18,6 @@ from esphome.components.esp32 import (
     VARIANT_ESP32S31,
     add_idf_sdkconfig_option,
     get_esp32_variant,
-    idf_version,
     variant_filtered_enum,
 )
 import esphome.config_validation as cv
@@ -109,6 +108,15 @@ def is_guaranteed() -> bool:
     return CORE.data.get(KEY_PSRAM_GUARANTEED, False)
 
 
+def is_enabled() -> bool:
+    """Whether psram is configured and not disabled.
+
+    For final validation only, as it reads the full config. Unlike is_guaranteed(), it allows ignore_not_found.
+    """
+    psram_conf = fv.full_config.get().get(DOMAIN)
+    return psram_conf is not None and not psram_conf[CONF_DISABLED]
+
+
 def request_external_task_stack() -> None:
     """Allow FreeRTOS task stacks to be allocated in external RAM (PSRAM).
 
@@ -117,11 +125,7 @@ def request_external_task_stack() -> None:
     stacks; it does not move any stack into PSRAM on its own, so it stays opt-in per task.
     """
     if is_guaranteed():
-        # Renamed in ESP-IDF 5.4; the old name is still mapped there, but each configure reports it
-        if idf_version() >= cv.Version(5, 4, 0):
-            add_idf_sdkconfig_option("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM", True)
-        else:
-            add_idf_sdkconfig_option("CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY", True)
+        add_idf_sdkconfig_option("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM", True)
 
 
 def validate_task_stack_in_psram(value: Any) -> bool:
@@ -261,7 +265,7 @@ async def to_code(config: ConfigType) -> None:
         # ESP32 and ESP32-S2 don't have this constraint.
         if variant not in (VARIANT_ESP32, VARIANT_ESP32S2):
             add_idf_sdkconfig_option("CONFIG_ESPTOOLPY_FLASHFREQ_120M", True)
-        if config[CONF_MODE] == TYPE_OCTAL and idf_version() >= cv.Version(5, 4, 0):
+        if config[CONF_MODE] == TYPE_OCTAL:
             add_idf_sdkconfig_option(
                 "CONFIG_SPIRAM_TIMING_TUNING_POINT_VIA_TEMPERATURE_SENSOR",
                 True,

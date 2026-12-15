@@ -4,8 +4,9 @@ import re
 
 from esphome import automation, pins
 import esphome.codegen as cg
-from esphome.components import esp32, i2c
-from esphome.components.const import CONF_COLOR_DEPTH
+from esphome.components import esp32, i2c, network
+from esphome.components.const import CONF_COLOR_DEPTH, CONF_JPEG_QUALITY
+from esphome.components.display import DOMAIN as DISPLAY_DOMAIN
 from esphome.components.camera import (
     CONF_ENCODER,
     ENCODER_H264,
@@ -45,7 +46,6 @@ from .const import (
     CONF_FRAMERATE,
     CONF_HORIZONTAL_FLIP,
     CONF_INIT_LDO,
-    CONF_JPEG_QUALITY,
     CONF_ON_IMAGE,
     CONF_ON_STREAM_START,
     CONF_ON_PREVIEW_FRAME,
@@ -173,6 +173,28 @@ def _validate_canvas(config: ConfigType) -> ConfigType:
 
 
 def _final_validate(config: ConfigType) -> ConfigType:
+    """With a MIPI-DSI display, require the firmware to run from PSRAM.
+
+    From flash, mipi_dsi makes the DSI interrupt cache safe, and the shared DW-GDMA driver then
+    starts the camera only with a cache-safe CSI interrupt, which hangs the chip on an OTA update.
+
+    Revisit once ESP-IDF has the DW-GDMA fix (after 6.1.1) and esp_video has #106: the CSI option
+    can then go back on when DSI is cache safe, and the PSRAM requirement can be dropped.
+    https://github.com/espressif/esp-idf/commit/d04febe477f099d527e2a24feb8707bd7bafc181
+    https://github.com/espressif/esp-video-components/pull/106
+    """
+    if fv.platform_entries(domain=DISPLAY_DOMAIN, platform="mipi_dsi"):
+        if not esp32.execute_from_psram():
+            raise cv.Invalid(
+                "A MIPI-CSI camera with a MIPI-DSI display requires the firmware to run from PSRAM. "
+                "Set 'execute_from_psram: true' under 'esp32: framework: advanced:'"
+            )
+        if esp32.user_sdkconfig_bool("CONFIG_LCD_DSI_ISR_CACHE_SAFE"):
+            raise cv.Invalid(
+                "A MIPI-CSI camera with a MIPI-DSI display requires "
+                "'CONFIG_LCD_DSI_ISR_CACHE_SAFE' to be disabled. "
+                "Remove it from 'esp32: framework: sdkconfig_options:'"
+            )
     config = final_validate_video_output(config)
     if CONF_LVGL_ID not in config:
         return config

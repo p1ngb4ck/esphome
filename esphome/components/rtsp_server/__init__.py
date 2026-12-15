@@ -1,16 +1,17 @@
 import esphome.codegen as cg
-from esphome.components import network, socket
-from esphome.components.const import CONF_ALLOWED_IPS, CONF_PIXEL_FORMAT
-from esphome.components.esp32_camera import (
+from esphome.components import microphone, network, socket
+from esphome.components.const import (
+    CONF_ALLOWED_IPS,
     CONF_JPEG_QUALITY,
-    DOMAIN as ESP32_CAMERA_DOMAIN,
-    FRAME_SIZES,
+    CONF_PIXEL_FORMAT,
 )
+from esphome.components.esp32_camera import DOMAIN as ESP32_CAMERA_DOMAIN, FRAME_SIZES
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_FORMAT,
     CONF_ID,
     CONF_MAX_CONNECTIONS,
+    CONF_MICROPHONE,
     CONF_PORT,
     CONF_RESOLUTION,
 )
@@ -18,9 +19,13 @@ import esphome.final_validate as fv
 from esphome.types import ConfigType
 
 CODEOWNERS = ["@max246"]
-AUTO_LOAD = ["camera", "socket"]
 DEPENDENCIES = ["network"]
 DOMAIN = "rtsp_server"
+
+CONF_AUDIO_CODEC = "audio_codec"
+
+# G.711 has static RTP payload types only at 8 kHz (RFC 3551 section 6).
+G711_SAMPLE_RATE: int = 8000
 
 # RFC 2435 stores width and height in units of 8 pixels in one byte each.
 RTP_JPEG_MAX_DIMENSION = 255 * 8
@@ -32,6 +37,25 @@ FORMATS = {
     "MJPEG": ImageFormat.IMAGE_FORMAT_JPEG,
     "H264": ImageFormat.IMAGE_FORMAT_H264,
 }
+AudioCodec = rtsp_server_ns.enum("AudioCodec", is_class=True)
+AUDIO_CODECS: dict[str, cg.MockObj] = AudioCodec.options(
+    "L16", "PCMU", "PCMA", prefix="AUDIO_CODEC_"
+)
+
+
+def AUTO_LOAD(config: ConfigType) -> list[str]:
+    """The ring buffer carries microphone audio from its task to the main loop."""
+    base = ["camera", "socket"]
+    # A falsy config is a tooling probe for the maximal set
+    if not config or CONF_MICROPHONE in config:
+        return base + ["ring_buffer"]
+    return base
+
+
+def _validate_audio_codec(config: ConfigType) -> ConfigType:
+    if CONF_AUDIO_CODEC in config and CONF_MICROPHONE not in config:
+        raise cv.Invalid(f"'{CONF_AUDIO_CODEC}' needs a '{CONF_MICROPHONE}'")
+    return config
 
 
 def _consume_rtsp_server_sockets(config: ConfigType) -> ConfigType:
@@ -51,13 +75,26 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_MAX_CONNECTIONS, default=2): cv.int_range(min=1, max=4),
             cv.Optional(CONF_ALLOWED_IPS): socket.IPV4_ALLOW_SCHEMA,
             cv.Optional(CONF_FORMAT, default="MJPEG"): cv.enum(FORMATS, upper=True),
+            cv.Optional(CONF_MICROPHONE): cv.All(
+                cv.only_on_esp32,
+                microphone.microphone_source_schema(
+                    min_bits_per_sample=16, max_bits_per_sample=16
+                ),
+            ),
+            cv.Optional(CONF_AUDIO_CODEC): cv.enum(AUDIO_CODECS, upper=True),
         }
     ).extend(cv.COMPONENT_SCHEMA),
+    _validate_audio_codec,
     _consume_rtsp_server_sockets,
 )
 
 
 def _final_validate(config: ConfigType) -> None:
+    if (mic := config.get(CONF_MICROPHONE)) is not None:
+        g711 = config.get(CONF_AUDIO_CODEC, "L16") != "L16"
+        microphone.final_validate_microphone_source_schema(
+            DOMAIN, sample_rate=G711_SAMPLE_RATE if g711 else cv.UNDEFINED
+        )(mic)
     camera = fv.full_config.get().get(ESP32_CAMERA_DOMAIN)
     if camera is None:
         return
@@ -93,3 +130,8 @@ async def to_code(config: ConfigType) -> None:
     cg.add_define("MAX_RTSP_CONNECTIONS", config[CONF_MAX_CONNECTIONS])
     cg.add(var.set_initial_format(config[CONF_FORMAT]))
     socket.add_ipv4_allow(var.set_allow, config.get(CONF_ALLOWED_IPS), config[CONF_ID])
+    if (mic := config.get(CONF_MICROPHONE)) is not None:
+        cg.add_define("USE_RTSP_SERVER_AUDIO")
+        mic_source = await microphone.microphone_source_to_code(mic)
+        cg.add(var.set_microphone_source(mic_source))
+        cg.add_optional(var.set_audio_codec, config.get(CONF_AUDIO_CODEC))

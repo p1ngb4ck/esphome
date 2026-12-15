@@ -165,6 +165,14 @@ void MipiDsi::setup() {
   }
   if (!this->generic_commands_ && !this->send_init_sequence_(when))
     return;
+  if (!this->video_mode_only_ && this->brightness_.has_value()) {
+    const uint8_t brightness = this->brightness_.value();
+    err = esp_lcd_panel_io_tx_param(this->io_handle_, BRIGHTNESS_CMD, &brightness, 1);
+    if (err != ESP_OK) {
+      this->smark_failed(LOG_STR("lcd_panel_io_tx_param failed"), err);
+      return;
+    }
+  }
   this->io_lock_ = xSemaphoreCreateBinary();
   this->flip_sem_ = xSemaphoreCreateBinary();
   esp_lcd_dpi_panel_event_callbacks_t cbs = {};
@@ -245,6 +253,29 @@ bool MipiDsi::wait_scanout_flipped(uint32_t timeout_ms) {
     xSemaphoreTake(this->flip_sem_, pdMS_TO_TICKS(timeout_ms));
   this->flip_waiting_.store(false, std::memory_order_release);
   return this->scanout_flipped();
+}
+
+void MipiDsi::set_brightness(uint8_t brightness) {
+  this->brightness_ = brightness;
+  if (!this->is_ready())
+    return;
+  this->send_brightness_();
+}
+
+void MipiDsi::send_brightness_() {
+  if (!this->brightness_.has_value() || this->video_mode_only_)
+    return;
+  const uint8_t brightness = *this->brightness_;
+  esp_err_t err = esp_lcd_panel_io_tx_param(this->io_handle_, BRIGHTNESS_CMD, &brightness, 1);
+  // The retry is set before logging, as a log callback can set the brightness again
+  if (err == ESP_OK) {
+    this->cancel_timeout(BRIGHTNESS_RETRY_ID);
+  } else {
+    // The latest value is sent again
+    this->set_timeout(BRIGHTNESS_RETRY_ID, BRIGHTNESS_RETRY_MS, [this]() { this->send_brightness_(); });
+    ESP_LOGW(TAG, "Setting brightness failed: %s", esp_err_to_name(err));
+  }
+  this->status_comm_result(err == ESP_OK);
 }
 
 void MipiDsi::update() {

@@ -16,11 +16,11 @@
 #endif
 #include "esphome/components/uart/uart_component.h"
 #include "esphome/core/component.h"
-#ifdef USE_TCP_UART_MAX_CONNECTIONS
 #include "esphome/core/helpers.h"
-#endif
 
+#include <algorithm>
 #include <cstdint>
+#include <span>
 
 namespace esphome::tcp_uart {
 
@@ -65,7 +65,7 @@ class TcpUart : public uart::UARTComponent, public Component {
 #ifdef USE_TCP_UART_MAX_CONNECTIONS
   /// Server: open this many connections at once. Call once, before setup().
   void set_max_connections(uint8_t count);
-  void set_turn_timeout(uint32_t ms) { this->turn_timeout_ms_ = ms; }
+  void set_turn_timeout(uint16_t ms) { this->turn_timeout_ms_ = ms; }
 #endif
 
   /// Changes whenever another connection, or a new session, gets the turn.
@@ -86,6 +86,10 @@ class TcpUart : public uart::UARTComponent, public Component {
 #endif
   }
 
+  /// Drops the unread bytes and closes the connection that has the turn: a client reconnects, a server takes the next
+  /// one. Once the connection is closed, another call does not delay the reconnect.
+  void close_turn();
+
   void setup() override;
   void loop() override;
   void dump_config() override;
@@ -96,6 +100,14 @@ class TcpUart : public uart::UARTComponent, public Component {
   bool peek_byte(uint8_t *data) override;
   bool read_array(uint8_t *data, size_t len) override;
   size_t available() override { return static_cast<size_t>(this->rx_end_ - this->rx_start_); }
+  /// The unread bytes in place, for parsing without a copy. Valid until consume() or the next loop().
+  std::span<const uint8_t> unread() const {
+    return {this->rx_ + this->rx_start_, static_cast<size_t>(this->rx_end_ - this->rx_start_)};
+  }
+  /// Marks the first len unread bytes as read, or all of them if there are fewer.
+  void consume(size_t len) {
+    this->rx_start_ += static_cast<uint16_t>(std::min<size_t>(len, this->rx_end_ - this->rx_start_));
+  }
   // Same room write_array() grants, so consumers can apply backpressure.
   size_t available_for_write() override {
     const uint8_t i = this->tx_index_();
@@ -111,7 +123,7 @@ class TcpUart : public uart::UARTComponent, public Component {
   }
   uart::UARTFlushResult flush() override;
   bool is_connected() override;
-#if defined(USE_ESP8266) || defined(USE_ESP32)
+#if defined(USE_ESP8266) || defined(USE_ESP32) || defined(USE_ZEPHYR)
   void load_settings(bool dump_config) override {}
   using UARTComponent::load_settings;  // also bring in the no-arg overload for convenience
 #endif
@@ -196,6 +208,7 @@ class TcpUart : public uart::UARTComponent, public Component {
 #endif
 
   static constexpr size_t RX_BUFFER_SIZE = 1024;
+  static constexpr uint32_t DROP_LOG_INTERVAL_MS = 5000;
 
   socket::TcpClientLink link_;
 #ifdef USE_SOCKET_TCP_LISTENER
@@ -208,7 +221,7 @@ class TcpUart : public uart::UARTComponent, public Component {
 #ifdef USE_SENSOR
   uint32_t disconnects_{0};
 #endif
-  uint32_t last_drop_log_ms_{0};
+  RateLimiter<DROP_LOG_INTERVAL_MS> drop_log_;
 #ifdef USE_TCP_UART_MAX_CONNECTIONS
   // Slots 1 and up; slot 0 is link_, which also holds the port and the listener's retry clock.
   FixedVector<socket::TcpClientLink> extra_;

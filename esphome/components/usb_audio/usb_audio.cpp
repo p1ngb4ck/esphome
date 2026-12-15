@@ -535,7 +535,7 @@ void USBAudioSink::detach() {
 }
 
 void USBAudioSink::start() {
-  if (this->state_ == speaker::STATE_RUNNING)
+  if (this->is_running())
     return;
   this->last_play_ms_.store(millis(), std::memory_order_relaxed);
   USBAudioDevice *device = this->device_.load();
@@ -559,6 +559,7 @@ void USBAudioSink::stop() {
   this->active_.store(false);
   this->state_ = speaker::STATE_STOPPED;
   this->finish_requested_.store(false);
+  this->drained_.store(false);
   if (this->finish_timer_set_) {
     this->finish_timer_set_ = false;
     this->client_->cancel_timeout(this->timer_id_);
@@ -583,6 +584,14 @@ void USBAudioSink::finish() {
   }
   this->finish_requested_.store(true);
   this->client_->enable_loop_soon_any_context();
+}
+
+void USBAudioSink::drain() {
+  if (!this->is_running()) {
+    this->finish();
+    return;
+  }
+  this->drained_.store(true);
 }
 
 void USBAudioSink::check_finish() {
@@ -713,6 +722,11 @@ size_t USBAudioSink::play_internal_(const uint8_t *data, size_t length, uint32_t
     this->check_throughput_(total_written, bytes_per_ms);
   } else {
     this->rate_window_start_ms_ = 0;
+  }
+  if (total_written > 0) {
+    this->drained_.store(false, std::memory_order_relaxed);
+    speaker::State idle = speaker::STATE_IDLE;
+    this->state_.compare_exchange_strong(idle, speaker::STATE_RUNNING);
   }
   this->writers_.fetch_sub(1);
   return total_written;
@@ -1190,6 +1204,8 @@ size_t USBAudioDevice::read_mixed_(uint8_t *dst, size_t len) {
           break;
       }
     }
+    if (ring->available() == 0)
+      sink->mark_played_out();
     if (sink->finishing() && ring->available() == 0)
       this->client_->enable_loop_soon_any_context();
   }

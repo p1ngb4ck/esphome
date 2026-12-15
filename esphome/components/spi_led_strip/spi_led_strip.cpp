@@ -6,13 +6,11 @@ namespace esphome::spi_led_strip {
 constexpr size_t COLOR_DATA_OFFSET = 5;
 
 SpiLedStrip::SpiLedStrip(uint16_t num_leds, bool ws2801, uint8_t r, uint8_t g, uint8_t b)
-    : internal_accessor_(nullptr, nullptr,
-                         ws2801 ? light::ChannelColors(r, g, b)
-                                : light::ChannelColors(r, g, b, light::ChannelColors::RESERVED_WHITE),
-                         &this->correction_),
+    : BufferedAddressableLight(ws2801 ? light::ChannelColors(r, g, b)
+                                      : light::ChannelColors(r, g, b, light::ChannelColors::RESERVED_WHITE),
+                               num_leds),
       buffer_size_(ws2801 ? (num_leds * 3) : frame_size(num_leds)),
       color_offset_(ws2801 ? 0 : COLOR_DATA_OFFSET),
-      num_leds_(num_leds),
       ws2801_(ws2801) {}
 void SpiLedStrip::set_buffer(uint8_t *buffer) {
   if (buffer == nullptr)
@@ -33,11 +31,6 @@ void SpiLedStrip::setup() {
   this->accessor_ = &this->internal_accessor_;
 
   this->spi_setup();
-}
-light::LightTraits SpiLedStrip::get_traits() {
-  auto traits = light::LightTraits();
-  traits.set_supported_color_modes({light::ColorMode::RGB});
-  return traits;
 }
 void SpiLedStrip::dump_config() {
   esph_log_config(TAG,

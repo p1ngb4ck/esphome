@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import esphome.codegen as cg
-from esphome.components.const import CONF_MANUFACTURER
+from esphome.components.const import CONF_MANUFACTURER, CONF_MAX_PACKET_SIZE, CONF_PID
 from esphome.components.esp32 import (
     VARIANT_ESP32H4,
     VARIANT_ESP32P4,
@@ -38,12 +38,10 @@ USBHost = usb_host_ns.class_("USBHost", Component)
 USBClient = usb_host_ns.class_("USBClient", Component)
 DOMAIN = "usb_host"
 CONF_VID = "vid"
-CONF_PID = "pid"
 CONF_PRODUCT = "product"
 CONF_INTERFACE_DESCRIPTION = "interface_description"
 CONF_ENABLE_HUBS = "enable_hubs"
 CONF_MAX_TRANSFER_REQUESTS = "max_transfer_requests"
-CONF_MAX_PACKET_SIZE = "max_packet_size"
 CONF_DUAL_HOST = "dual_host"
 CONF_CONTROLLERS = "controllers"
 CONTROLLERS_HIGH_SPEED = "high_speed"
@@ -701,6 +699,13 @@ async def to_code(config: ConfigType) -> None:
     set_idf_sdkconfig_default("CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE", 1024)
     if config.get(CONF_ENABLE_HUBS):
         add_idf_sdkconfig_option("CONFIG_USB_HOST_HUBS_SUPPORTED", True)
+        # ESP-IDF resets a hub port once and starts its 30 ms wait when it sends the reset request,
+        # not when the reset ends. A device that is not ready fails its first request and is never
+        # enumerated (espressif/esp-usb#687; seen with the second hub chip inside a 7-port Genesys
+        # Logic hub, 05E3:0610, which works with 50 ms or more).
+        set_idf_sdkconfig_default(
+            "CONFIG_USB_HOST_EXT_PORT_RESET_RECOVERY_DELAY_MS", 100
+        )
 
     cg.add_define("USB_HOST_MAX_REQUESTS", config[CONF_MAX_TRANSFER_REQUESTS])
     cg.add_define("USB_HOST_MAX_PACKET_SIZE", config[CONF_MAX_PACKET_SIZE])
