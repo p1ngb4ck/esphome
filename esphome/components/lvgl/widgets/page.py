@@ -2,7 +2,7 @@ from esphome import automation, codegen as cg
 from esphome.automation import ApplyAction
 import esphome.config_validation as cv
 from esphome.const import CONF_AUTOMATION_ID, CONF_ID, CONF_PAGES, CONF_TIME
-from esphome.core import CORE, ID
+from esphome.core import ID
 from esphome.cpp_generator import MockObj
 from esphome.types import ConfigType, Expression, TemplateArgsType
 
@@ -26,7 +26,7 @@ from ..lvcode import (
 )
 from ..schemas import LVGL_SCHEMA
 from ..types import lv_page_t
-from . import Widget, WidgetType, add_widgets, get_widgets, lvgl_unit, set_obj_properties
+from . import Widget, WidgetType, add_widgets, get_widgets, set_obj_properties
 
 CONF_ON_LOAD = "on_load"
 CONF_ON_UNLOAD = "on_unload"
@@ -133,37 +133,31 @@ async def page_show_to_code(config, action_id, template_arg, args):
 async def add_pages(lv_component, config):
     lv_add(lv_component.set_page_wrap(config[CONF_PAGE_WRAP]))
     for pconf in config.get(CONF_PAGES, ()):
-        with CORE.codegen_unit(lvgl_unit(pconf)):
-            id = pconf[CONF_ID]
-            skip = pconf[CONF_SKIP]
-            var = cg.new_Pvariable(id, skip)
-            page = Widget.create(id, var, page_spec, pconf)
-            lv_add(lv_component.add_page(var))
-            # Set outer config first
-            await set_obj_properties(page, config)
-            await set_obj_properties(page, pconf)
-            await add_widgets(page, pconf)
+        id = pconf[CONF_ID]
+        skip = pconf[CONF_SKIP]
+        var = cg.new_Pvariable(id, skip)
+        page = Widget.create(id, var, page_spec, pconf)
+        lv_add(lv_component.add_page(var))
+        # Set outer config first
+        await set_obj_properties(page, config)
+        await set_obj_properties(page, pconf)
+        await add_widgets(page, pconf)
 
 
 async def generate_page_triggers(config):
     for pconf in config.get(CONF_PAGES, ()):
         page = (await get_widgets(pconf))[0]
-        with CORE.codegen_unit(page.unit):
-            await _page_triggers(page, pconf)
-
-
-async def _page_triggers(page, pconf):
-    for ev in (CONF_ON_LOAD, CONF_ON_UNLOAD):
-        for loaded in pconf.get(ev, ()):
-            fire = MockObj(await automation.build_trigger_callback([], loaded, []))
-            async with LambdaContext(
-                EVENT_ARG, where=loaded[CONF_AUTOMATION_ID]
-            ) as context:
-                lv_add(fire())
-            lv_add(
-                lvgl_static.add_event_cb(
-                    page.obj,
-                    await context.get_lambda(),
-                    literal(f"LV_EVENT_SCREEN_{ev[3:].upper()}_START"),
+        for ev in (CONF_ON_LOAD, CONF_ON_UNLOAD):
+            for loaded in pconf.get(ev, ()):
+                fire = MockObj(await automation.build_trigger_callback([], loaded, []))
+                async with LambdaContext(
+                    EVENT_ARG, where=loaded[CONF_AUTOMATION_ID]
+                ) as context:
+                    lv_add(fire())
+                lv_add(
+                    lvgl_static.add_event_cb(
+                        page.obj,
+                        await context.get_lambda(),
+                        literal(f"LV_EVENT_SCREEN_{ev[3:].upper()}_START"),
+                    )
                 )
-            )

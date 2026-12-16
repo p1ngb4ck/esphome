@@ -14,7 +14,6 @@ from esphome.const import (
     CONF_ON_VALUE,
     CONF_TEXT,
 )
-from esphome.core import CORE
 from esphome.cpp_generator import MockObj
 from esphome.schema_extractors import SCHEMA_EXTRACT, schema_extractor
 
@@ -32,7 +31,6 @@ from ..defines import (
     add_lv_use,
     get_list_triggers,
     literal,
-    get_widget_map,
 )
 from ..lv_validation import lv_int, lv_text, padding
 from ..lvcode import (
@@ -56,7 +54,6 @@ from ..schemas import (
 from ..trigger import add_trigger
 from ..types import LV_EVENT, LvType, lv_obj_t
 from . import (
-    widget_unit,
     Widget,
     WidgetType,
     apply_debug_outline,
@@ -116,11 +113,9 @@ async def finish_list_triggers() -> None:
     Builds the body of every list's on_add/on_remove function, declared by ListType.on_create()
     so that actions can call them first.
     """
-    for list_id, triggers in get_list_triggers().items():
-        unit = widget_unit(get_widget_map().get(list_id))
+    for triggers in get_list_triggers().values():
         for build in triggers.builds:
-            with CORE.codegen_unit(unit):
-                await build()
+            await build()
 
 
 def _fire_index_triggers(functions: list[MockObj], index) -> None:

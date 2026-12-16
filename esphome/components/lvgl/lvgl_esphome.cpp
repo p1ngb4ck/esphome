@@ -3,6 +3,7 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "lvgl_esphome.h"
+#include "vector_widget.h"
 
 #include "core/lv_global.h"
 #include "core/lv_obj_class_private.h"
@@ -3105,6 +3106,9 @@ void LvglComponent::loop() {
     this->vc_service_();
     hold = hold || this->scanout_wait_ || this->vc_ui_back_ || this->vc_state_.load() != VC_IDLE;
   }
+#endif
+#if defined(USE_LVGL_VECTOR) && defined(USE_ESP32)
+  hold = VectorWidget::service() || hold;
 #endif
   if (hold && !this->refr_timer_paused_) {
     this->refr_timer_paused_ = true;

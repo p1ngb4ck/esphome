@@ -2,7 +2,6 @@ from esphome import automation
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_INTERVAL, CONF_STARTUP_DELAY
-from esphome.core import CORE
 from esphome.types import ConfigType
 
 CODEOWNERS = ["@esphome/core"]
@@ -28,14 +27,13 @@ CONFIG_SCHEMA = automation.validate_automation(
 
 
 async def to_code(config: list[ConfigType]) -> None:
-    for index, conf in enumerate(config):
-        with CORE.codegen_unit((DOMAIN, index)):
-            # Cut to 32 bits, as the uint32_t setter always did
-            if startup_delay := conf[CONF_STARTUP_DELAY].total_milliseconds & 0xFFFFFFFF:
-                component_class, template_args = DelayedIntervalCallback, [startup_delay]
-            else:
-                component_class, template_args = IntervalCallback, []
-            var = await automation.build_component_automation(
-                conf, component_class, id_key=CONF_ID, template_args=template_args
-            )
-            cg.add(var.set_update_interval(conf[CONF_INTERVAL]))
+    for conf in config:
+        # Cut to 32 bits, as the uint32_t setter always did
+        if startup_delay := conf[CONF_STARTUP_DELAY].total_milliseconds & 0xFFFFFFFF:
+            component_class, template_args = DelayedIntervalCallback, [startup_delay]
+        else:
+            component_class, template_args = IntervalCallback, []
+        var = await automation.build_component_automation(
+            conf, component_class, id_key=CONF_ID, template_args=template_args
+        )
+        cg.add(var.set_update_interval(conf[CONF_INTERVAL]))

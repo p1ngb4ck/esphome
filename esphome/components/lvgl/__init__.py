@@ -37,7 +37,6 @@ from esphome.components.psram import DOMAIN as PSRAM_DOMAIN
 from esphome.components.zephyr import zephyr_add_prj_conf_min
 import esphome.config_validation as cv
 from esphome.const import (
-    CONF_AUTOMATION_ID,
     CONF_BUFFER_SIZE,
     CONF_BUILD_FLAGS,
     CONF_ESPHOME,
@@ -126,7 +125,6 @@ from .widgets import (
     Widget,
     add_widgets,
     get_screen_active,
-    lvgl_unit,
     set_obj_properties,
 )
 from .widgets.keyboard import attach_textareas
@@ -393,10 +391,6 @@ def _register_core_widgets(configs, owned) -> None:
         stack.extend(item.values())
 
 
-def lvgl_trigger_unit(conf):
-    return ("lvgl", str(conf[CONF_AUTOMATION_ID]))
-
-
 async def _package_to_code(configs):
     from .widgets.lv_list import finish_list_triggers
 
@@ -588,9 +582,7 @@ async def to_code(configs):
             await layers_to_code(lv_component, config)
             await lvgl_update(lv_component, config)
             await msgboxes_to_code(lv_component, config)
-            for animation in config.get(CONF_ANIMATIONS, []):
-                with CORE.codegen_unit(lvgl_unit(animation)):
-                    await animations_to_code([animation])
+            await animations_to_code(config.get(CONF_ANIMATIONS, []))
 
     async with LvContext():
         # Local import to avoid circularity
@@ -608,28 +600,28 @@ async def to_code(configs):
             await initial_focus_to_code(config)
             for conf in config.get(CONF_ON_IDLE, ()):
                 cg.add_define("USE_LVGL_IDLE_TRIGGER")
-                with CORE.codegen_unit(lvgl_trigger_unit(conf)):
-                    # The detector must exist before the automation that names it is built
-                    cg.new_Pvariable(conf[CONF_TRIGGER_ID])
-                    await build_callback_automation(
-                        lv_component,
-                        "add_on_idle_callback",
-                        [],
-                        conf,
-                        when=_IDLE_WHEN,
-                    )
+                # The detector must exist before the automation that names it is built
+                cg.new_Pvariable(conf[CONF_TRIGGER_ID])
+                await build_callback_automation(
+                    lv_component,
+                    "add_on_idle_callback",
+                    [],
+                    conf,
+                    when=_IDLE_WHEN,
+                )
             for trigger_name, define in SIMPLE_TRIGGERS.items():
                 if conf := config.get(trigger_name):
                     cg.add_define(define)
-                    with CORE.codegen_unit(lvgl_trigger_unit(conf)):
-                        callback = await build_trigger_callback([], conf, [])
-                        cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
+                    callback = await build_trigger_callback([], conf, [])
+                    cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
 
     # This must be done after all widgets are created
     if (CORE.config.get("package_manager") or {}).get("packages"):
         from .schemas import WIDGET_TYPES
 
         for widget_type in WIDGET_TYPES.values():
+            if getattr(widget_type, "vector", False) and not df.is_defined("LV_USE_THORVG"):
+                continue
             df.add_lv_use(widget_type.name, *widget_type.get_uses())
     styles_used = df.get_styles_used()
     apply_style_driven_defines(styles_used)

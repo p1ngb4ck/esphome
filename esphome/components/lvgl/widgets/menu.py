@@ -2,7 +2,6 @@ from esphome import automation
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_AUTOMATION_ID, CONF_BUTTON, CONF_ID, CONF_PAGES
-from esphome.core import CORE
 from esphome.cpp_generator import MockObj
 from esphome.final_validate import FinalValidateConfig
 from esphome.types import ConfigType
@@ -43,7 +42,6 @@ from ..lvcode import (
 from ..schemas import container_schema, part_schema
 from ..types import LV_EVENT, LvType, lv_obj_t, lv_obj_t_ptr, lvgl_ns
 from . import (
-    widget_unit,
     Widget,
     WidgetType,
     get_widget_,
@@ -278,18 +276,17 @@ async def add_root_back_button_triggers() -> None:
         if not isinstance(w.type, MenuType):
             continue
         for conf in w.config.get(CONF_ON_ROOT_BACK_BUTTON_CLICK, ()):
-            with CORE.codegen_unit(widget_unit(w)):
-                fire = MockObj(await automation.build_trigger_callback([], conf, []))
-                async with LambdaContext(
-                    EVENT_ARG, where=conf[CONF_AUTOMATION_ID]
-                ) as context:
-                    with LvConditional(
-                        lvgl_ns.lv_menu_back_button_is_root_click(w.obj, literal("event"))
-                    ):
-                        lv_add(fire())
-                lv_obj.add_event_cb(
-                    w.obj, await context.get_lambda(), LV_EVENT.CLICKED, cg.nullptr
-                )
+            fire = MockObj(await automation.build_trigger_callback([], conf, []))
+            async with LambdaContext(
+                EVENT_ARG, where=conf[CONF_AUTOMATION_ID]
+            ) as context:
+                with LvConditional(
+                    lvgl_ns.lv_menu_back_button_is_root_click(w.obj, literal("event"))
+                ):
+                    lv_add(fire())
+            lv_obj.add_event_cb(
+                w.obj, await context.get_lambda(), LV_EVENT.CLICKED, cg.nullptr
+            )
 
 
 def _record_set_page_action(config: ConfigType) -> ConfigType:

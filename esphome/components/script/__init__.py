@@ -187,27 +187,25 @@ CONFIG_SCHEMA = cv.All(
 async def to_code(config):
     # Register all variables first, so that scripts can use other scripts
     triggers = []
-    for index, conf in enumerate(config):
-        with CORE.codegen_unit((DOMAIN, index)):
-            template, func_args = parameters_to_template(conf[CONF_PARAMETERS])
-            trigger = cg.new_Pvariable(conf[CONF_ID], template)
-            # Add a human-readable name to the script
-            cg.add(trigger.set_name(cg.LogStringLiteral(conf[CONF_ID].id)))
+    for conf in config:
+        template, func_args = parameters_to_template(conf[CONF_PARAMETERS])
+        trigger = cg.new_Pvariable(conf[CONF_ID], template)
+        # Add a human-readable name to the script
+        cg.add(trigger.set_name(cg.LogStringLiteral(conf[CONF_ID].id)))
 
-            cg.add_optional(trigger.set_max_runs, conf.get(CONF_MAX_RUNS))
+        cg.add_optional(trigger.set_max_runs, conf.get(CONF_MAX_RUNS))
 
-            if conf[CONF_MODE] == CONF_QUEUED:
-                await cg.register_component(trigger, conf)
+        if conf[CONF_MODE] == CONF_QUEUED:
+            await cg.register_component(trigger, conf)
 
-        triggers.append((index, trigger, func_args, conf))
+        triggers.append((trigger, func_args, conf))
 
     if any(CONF_ON_STOP in conf for conf in config):
         cg.add_define("USE_SCRIPT_ON_STOP")
-    for index, trigger, func_args, conf in triggers:
-        with CORE.codegen_unit((DOMAIN, index)):
-            await automation.build_automation(trigger, func_args, conf)
-            if (stop_conf := conf.get(CONF_ON_STOP)) is not None:
-                await automation.build_automation(trigger.get_stop_trigger(), [], stop_conf)
+    for trigger, func_args, conf in triggers:
+        await automation.build_automation(trigger, func_args, conf)
+        if (stop_conf := conf.get(CONF_ON_STOP)) is not None:
+            await automation.build_automation(trigger.get_stop_trigger(), [], stop_conf)
 
 
 @automation.register_action(
