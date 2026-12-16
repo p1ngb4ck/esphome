@@ -770,13 +770,16 @@ def run_miniterm(config: ConfigType, port: str, args) -> int:
     return 0
 
 
-def _wrap_to_code(name, comp, yaml_util):
+def _wrap_to_code(name, comp, yaml_util, unit=None):
     import esphome.codegen as cg
+    from esphome.core import CODEGEN_UNIT
 
     coro = coroutine(comp.to_code)
 
     @functools.wraps(comp.to_code)
     async def wrapped(conf):
+        if unit is not None:
+            CODEGEN_UNIT.set(unit)
         cg.add(cg.LineComment(f"{name}:"))
         if comp.config_schema is not None:
             # sort_keys: voluptuous fills defaults in set order, so an
@@ -816,9 +819,17 @@ def generate_cpp_contents(config: ConfigType) -> None:
 
     _LOGGER.info("Generating C++ source...")
 
+    counts: dict[str, int] = {}
     for name, component, conf in iter_component_configs(CORE.config):
+        domain = name.split(".", 1)[0]
+        if "." in name or component.multi_conf:
+            index = counts.get(name if component.multi_conf else domain, 0)
+            counts[name if component.multi_conf else domain] = index + 1
+            unit = (domain, index)
+        else:
+            unit = (domain, None)
         if component.to_code is not None:
-            coro = _wrap_to_code(name, component, yaml_util)
+            coro = _wrap_to_code(name, component, yaml_util, unit)
             CORE.add_job(coro, conf)
     # after every to_code, so it sees each slot request
     CORE.add_job(emit_empty_slot_lists)

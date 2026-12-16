@@ -33,6 +33,10 @@ template<typename Sig> using EntityCallbackManager = LazyCallbackManager<Sig>;
 extern const char *entity_device_class_lookup(uint8_t index);
 extern const char *entity_uom_lookup(uint8_t index);
 extern const char *entity_icon_lookup(uint8_t index);
+inline constexpr uint8_t COMPONENT_SOURCE_CATEGORY = 3;
+uint8_t entity_string_add(uint8_t category, const char *text);
+void entity_string_release(uint8_t category, uint8_t index);
+const char *entity_string_extra(uint8_t category, uint8_t index);
 
 // Maximum device name length - keep in sync with validate_hostname() in esphome/core/config.py
 static constexpr size_t ESPHOME_DEVICE_NAME_MAX_LEN = 31;
@@ -69,6 +73,13 @@ enum EntityCategory : uint8_t {
   ENTITY_CATEGORY_CONFIG = 1,
   ENTITY_CATEGORY_DIAGNOSTIC = 2,
 };
+
+static constexpr uint8_t ENTITY_API_OFF = 1 << 0;
+static constexpr uint8_t ENTITY_MQTT_OFF = 1 << 1;
+static constexpr uint8_t ENTITY_WEB_OFF = 1 << 2;
+
+class EntityBase;
+void entity_settings_registered(EntityBase *entity);
 
 // Bit layout for entity_fields parameter in configure_entity_().
 // Keep in sync with _*_SHIFT constants in esphome/core/entity_helpers.py
@@ -165,6 +176,9 @@ class EntityBase {
   // Get the entity category.
   EntityCategory get_entity_category() const { return static_cast<EntityCategory>(this->flags_.entity_category); }
 
+  uint8_t get_publish_off() const { return this->flags_.publish_off; }
+  void set_publish_off(uint8_t off) { this->flags_.publish_off = off & (ENTITY_API_OFF | ENTITY_MQTT_OFF); }
+
   // Get this entity's device class into a stack buffer.
   // On non-ESP8266: returns pointer to PROGMEM string directly (buffer unused).
   // On ESP8266: copies from PROGMEM to buffer, returns buffer pointer.
@@ -226,6 +240,10 @@ class EntityBase {
   friend void ::setup();
   friend void ::original_setup();
   friend class Application;
+  friend void package_configure_entity_(EntityBase *entity, const char *name, uint32_t hash, uint32_t fields) {
+    entity->configure_entity_(name, hash, fields);
+    entity_settings_registered(entity);
+  }
 
   /// Combined entity setup from codegen: set name, entity key, entity string indices, and flags.
   /// Bit layout of entity_fields is defined by the ENTITY_FIELD_*_SHIFT constants above.
@@ -280,7 +298,7 @@ class EntityBase {
     uint8_t disabled_by_default : 1;
     uint8_t has_state : 1;
     uint8_t entity_category : 2;  // Supports up to 4 categories
-    uint8_t reserved : 2;         // Reserved for future use
+    uint8_t publish_off : 2;
   } flags_{};
   // String table indices — packed into the 3 padding bytes after flags_
 #ifdef USE_ENTITY_DEVICE_CLASS

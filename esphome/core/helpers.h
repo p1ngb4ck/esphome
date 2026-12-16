@@ -2242,6 +2242,36 @@ template<typename R, typename... Ts> struct Callback<R(Ts...)> {
   }
 };
 
+using RegistrationUndo = void (*)(void *target, void *first, void *second);
+extern bool (*registration_hook)(RegistrationUndo undo, void *target, void *first, void *second);
+extern bool (*package_stop_blocked)();
+extern bool package_stopping;
+extern bool (*callback_call_enter)();
+extern void (*callback_call_leave)();
+extern bool (*callback_change_begin)(bool wait);
+extern void (*callback_change_end)();
+inline bool note_registration(RegistrationUndo undo, void *target, void *first, void *second) {
+  return registration_hook != nullptr && registration_hook(undo, target, first, second);
+}
+template<typename T> void registration_closure_undo(void *target, void *first, void *second) {
+  delete static_cast<T *>(second);
+}
+extern void (*registration_target_gone)(void *target);
+inline void note_registration_target_gone(void *target) {
+  if (registration_target_gone != nullptr)
+    registration_target_gone(target);
+}
+extern bool (*registration_undo_retry)();
+inline bool retry_registration_undo() {
+  return registration_undo_retry != nullptr && registration_undo_retry();
+}
+extern void *registration_scope;
+extern void (*registration_scope_undo)(void *scope);
+inline void undo_registration_scope(void *scope) {
+  if (registration_scope_undo != nullptr)
+    registration_scope_undo(scope);
+}
+
 /// Single subscriber slot: an instance pointer plus a plain function pointer, two words, trivially copyable.
 /// Built by aggregate init:
 ///   InstanceCallback<void(int)> cb{this, [](void *self, int x) { static_cast<MyComponent *>(self)->on_x(x); }};
@@ -2287,7 +2317,10 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
 
  public:
   CallbackManager() = default;
-  ~CallbackManager() { ::operator delete(this->data_); }
+  ~CallbackManager() {
+    note_registration_target_gone(this);
+    ::operator delete(this->data_);
+  }
 
   // Non-copyable (would alias data_), movable (for std::map support)
   CallbackManager(const CallbackManager &) = delete;
@@ -2307,14 +2340,24 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
 
   /// Add any callable. Small trivially-copyable callables (like [this] lambdas)
   /// are stored inline without heap allocation or std::function.
-  template<typename F> void add(F &&callback) { this->add_(CbType::create(std::forward<F>(callback))); }
+  template<typename F> void add(F &&callback) {
+    const CbType cb = CbType::create(std::forward<F>(callback));
+    if constexpr (!CbType::template fits_inline<F>()) {
+      note_registration(&registration_closure_undo<std::decay_t<F>>, nullptr, reinterpret_cast<void *>(cb.fn_),
+                        cb.ctx_);
+    }
+    this->add_(cb);
+  }
 
   /// Call all callbacks in this manager.
   inline void ESPHOME_ALWAYS_INLINE call(const Ts &...args) {
     if (this->size_ != 0) {
+      const bool entered = callback_call_enter != nullptr && callback_call_enter();
       for (auto *it = this->data_, *end = it + this->size_; it != end; ++it) {
         it->call(args...);
       }
+      if (entered)
+        callback_call_leave();
     }
   }
   uint16_t size() const { return this->size_; }
@@ -2323,14 +2366,39 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
   void operator()(const Ts &...args) { this->call(args...); }
 
  protected:
+  template<size_t, typename...> friend class StaticCallbackManager;
   /// Non-template core to avoid code duplication per lambda type.
   /// Inline fast path; cold growth path is in helpers.cpp via callback_manager_grow().
   void add_(CbType cb) {
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
     if (this->size_ == this->capacity_) {
       this->data_ =
           static_cast<CbType *>(callback_manager_grow(this->data_, this->size_, this->capacity_, sizeof(CbType)));
     }
     this->data_[this->size_++] = cb;
+    if (callback_change_end != nullptr)
+      callback_change_end();
+    note_registration(&CallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
+  }
+  static void undo_(void *target, void *fn, void *ctx) {
+    if (callback_change_begin != nullptr && !callback_change_begin(false))
+      return;
+    auto *self = static_cast<CallbackManager *>(target);
+    for (uint16_t i = 0; i < self->size_; i++) {
+      if (reinterpret_cast<void *>(self->data_[i].fn_) != fn || self->data_[i].ctx_ != ctx)
+        continue;
+      for (uint16_t j = i + 1; j < self->size_; j++)
+        self->data_[j - 1] = self->data_[j];
+      if (--self->size_ == 0) {
+        ::operator delete(self->data_);
+        self->data_ = nullptr;
+        self->capacity_ = 0;
+      }
+      break;
+    }
+    if (callback_change_end != nullptr)
+      callback_change_end();
   }
   CbType *data_{nullptr};
   uint16_t size_{0};
@@ -2349,24 +2417,63 @@ template<size_t N, typename... X> class StaticCallbackManager;
 
 template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
  public:
+  ~StaticCallbackManager() { note_registration_target_gone(this); }
   /// Add any callable. Small trivially-copyable callables (like [this] lambdas)
   /// are stored inline without heap allocation.
-  template<typename F> void add(F &&callback) { this->add_(Callback<void(Ts...)>::create(std::forward<F>(callback))); }
+  template<typename F> void add(F &&callback) {
+    const Callback<void(Ts...)> cb = Callback<void(Ts...)>::create(std::forward<F>(callback));
+    if constexpr (!Callback<void(Ts...)>::template fits_inline<F>()) {
+      note_registration(&registration_closure_undo<std::decay_t<F>>, nullptr, reinterpret_cast<void *>(cb.fn_),
+                        cb.ctx_);
+    }
+    this->add_(cb);
+  }
 
   /// Call all callbacks in this manager.
   void call(Ts... args) {
+    const bool entered = callback_call_enter != nullptr && callback_call_enter();
     for (auto &cb : this->callbacks_)
       cb.call(args...);
+    this->extra_.call(args...);
+    if (entered)
+      callback_call_leave();
   }
-  size_t size() const { return this->callbacks_.size(); }
+  size_t size() const { return this->callbacks_.size() + this->extra_.size(); }
 
   /// Call all callbacks in this manager.
   void operator()(Ts... args) { call(args...); }
 
  protected:
   /// Non-template core to avoid code duplication per lambda type.
-  void add_(Callback<void(Ts...)> cb) { this->callbacks_.push_back(cb); }
+  void add_(Callback<void(Ts...)> cb) {
+    if (this->callbacks_.size() == N) {
+      this->extra_.add_(cb);
+      return;
+    }
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
+    this->callbacks_.push_back(cb);
+    if (callback_change_end != nullptr)
+      callback_change_end();
+    note_registration(&StaticCallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
+  }
+  static void undo_(void *target, void *fn, void *ctx) {
+    if (callback_change_begin != nullptr && !callback_change_begin(false))
+      return;
+    auto &callbacks = static_cast<StaticCallbackManager *>(target)->callbacks_;
+    for (size_t i = 0; i < callbacks.size(); i++) {
+      if (reinterpret_cast<void *>(callbacks[i].fn_) != fn || callbacks[i].ctx_ != ctx)
+        continue;
+      for (size_t j = i + 1; j < callbacks.size(); j++)
+        callbacks[j - 1] = callbacks[j];
+      callbacks.resize(callbacks.size() - 1);
+      break;
+    }
+    if (callback_change_end != nullptr)
+      callback_change_end();
+  }
   StaticVector<Callback<void(Ts...)>, N> callbacks_;
+  CallbackManager<void(Ts...)> extra_;
 };
 
 template<typename... X> class LazyCallbackManager;
@@ -2394,7 +2501,10 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
  public:
   LazyCallbackManager() = default;
   /// In practice this never runs (entities live for device lifetime) but included for correctness.
-  ~LazyCallbackManager() { ::operator delete(this->block_); }
+  ~LazyCallbackManager() {
+    note_registration_target_gone(this);
+    ::operator delete(this->block_);
+  }
 
   // Non-copyable and non-movable (entities are never copied or moved)
   LazyCallbackManager(const LazyCallbackManager &) = delete;
@@ -2403,7 +2513,14 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
   LazyCallbackManager &operator=(LazyCallbackManager &&) = delete;
 
   /// Add any callable. Allocates the block on first use.
-  template<typename F> void add(F &&callback) { this->add_(CbType::create(std::forward<F>(callback))); }
+  template<typename F> void add(F &&callback) {
+    const CbType cb = CbType::create(std::forward<F>(callback));
+    if constexpr (!CbType::template fits_inline<F>()) {
+      note_registration(&registration_closure_undo<std::decay_t<F>>, nullptr, reinterpret_cast<void *>(cb.fn_),
+                        cb.ctx_);
+    }
+    this->add_(cb);
+  }
 
   /// Call all callbacks in this manager. No-op if no callbacks registered.
   /// The null check is always inline so an empty list costs no call.
@@ -2423,8 +2540,35 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
 
  protected:
   /// Non-template core to avoid code duplication per lambda type.
-  void add_(CbType cb) { callback_block_append(this->block_, &cb, sizeof(CbType)); }
-  /// Allocated only by add_(), and nothing removes callbacks, so an allocated block is never empty.
+  void add_(CbType cb) {
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
+    callback_block_append(this->block_, &cb, sizeof(CbType));
+    if (callback_change_end != nullptr)
+      callback_change_end();
+    note_registration(&LazyCallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
+  }
+  static void undo_(void *target, void *fn, void *ctx) {
+    if (callback_change_begin != nullptr && !callback_change_begin(false))
+      return;
+    auto *self = static_cast<LazyCallbackManager *>(target);
+    if (self->block_ != nullptr) {
+      auto *cbs = entries(self->block_);
+      for (uint16_t i = 0; i < self->block_->size; i++) {
+        if (reinterpret_cast<void *>(cbs[i].fn_) != fn || cbs[i].ctx_ != ctx)
+          continue;
+        for (uint16_t j = i + 1; j < self->block_->size; j++)
+          cbs[j - 1] = cbs[j];
+        if (--self->block_->size == 0) {
+          ::operator delete(self->block_);
+          self->block_ = nullptr;
+        }
+        break;
+      }
+    }
+    if (callback_change_end != nullptr)
+      callback_change_end();
+  }
   CallbackBlockHeader *block_{nullptr};
 
  private:
@@ -2441,11 +2585,14 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
 
   /// Left to GCC to inline: one call site inlines it, several share it out of line.
   template<typename D = void> static void call_all(CallbackBlockHeader *block, typename Arg<Ts, D>::type... args) {
+    const bool entered = callback_call_enter != nullptr && callback_call_enter();
     auto *it = entries(block);
     auto *end = it + block->size;
     do {
       it->call(args...);
     } while (++it != end);
+    if (entered)
+      callback_call_leave();
   }
 };
 
@@ -2858,6 +3005,10 @@ template<class T> class RAMAllocator {
     return this->get_free_heap_size();
 #endif
   }
+
+  template<class U> constexpr bool operator==(const RAMAllocator<U> &other) const { return this->flags_ == other.flags_; }
+  template<class U> constexpr bool operator!=(const RAMAllocator<U> &other) const { return this->flags_ != other.flags_; }
+  template<class U> friend class RAMAllocator;
 
  private:
 #ifdef USE_ESP32

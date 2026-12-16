@@ -41,6 +41,18 @@ size_t buf_append_str_p(char *buf, size_t size, size_t pos, PGM_P str) {
 
 ESPHOME_LOG_TAG(TAG, "helpers");
 
+bool (*registration_hook)(RegistrationUndo undo, void *target, void *first, void *second) = nullptr;
+void (*registration_target_gone)(void *target) = nullptr;
+bool (*registration_undo_retry)() = nullptr;
+void *registration_scope = nullptr;
+void (*registration_scope_undo)(void *scope) = nullptr;
+bool (*package_stop_blocked)() = nullptr;
+bool package_stopping = false;
+bool (*callback_call_enter)() = nullptr;
+void (*callback_call_leave)() = nullptr;
+bool (*callback_change_begin)(bool wait) = nullptr;
+void (*callback_change_end)() = nullptr;
+
 __attribute__((noinline, cold)) void *callback_manager_grow(void *data, uint16_t size, uint16_t &capacity,
                                                             size_t elem_size) {
   ESPHOME_DEBUG_ASSERT(size < UINT16_MAX);

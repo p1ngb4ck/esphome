@@ -832,9 +832,10 @@ async def _add_automations(config):
         (CONF_ON_LOOP, LoopCallback),
     ):
         for conf in config.get(key, []):
-            await automation.build_component_automation(
-                conf, component_class, conf.get(CONF_PRIORITY)
-            )
+            with CORE.codegen_unit(automation.automation_unit(conf)):
+                await automation.build_component_automation(
+                    conf, component_class, conf.get(CONF_PRIORITY)
+                )
 
 
 @coroutine_with_priority(CoroPriority.FINAL)

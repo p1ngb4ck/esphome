@@ -671,6 +671,49 @@ uint32_t HOT Scheduler::execute_item_(SchedulerItem *item, uint32_t now) {
 }
 
 // Common implementation for cancel operations - handles locking
+void Scheduler::cancel_component(Component *component) {
+  SchedulerLockGuard guard{this->lock_};
+#ifndef ESPHOME_THREAD_SINGLE
+  this->mark_component_items_removed_locked_(this->defer_queue_, component);
+#endif
+  this->to_remove_.add_locked(this->mark_component_items_removed_locked_(this->items_, component));
+  this->mark_component_items_removed_locked_(this->to_add_, component);
+}
+
+void Scheduler::release_owned(bool (*owns)(const void *address, void *ctx), void *ctx) {
+  SchedulerLockGuard guard{this->lock_};
+  auto release = [this, owns, ctx](std::vector<SchedulerItem *> &container) {
+    uint32_t count = 0;
+    for (auto *item : container) {
+      if (item == nullptr)
+        continue;
+      const void *owner = item->get_name_type() == NameType::SELF_POINTER
+                              ? reinterpret_cast<const void *>(item->name_key_)
+                              : static_cast<const void *>(item->component);
+      const void *code = nullptr;
+      if (item->callback.invoke_ == &SchedulerCallback::invoke_boxed) {
+        std::memcpy(&code, &item->callback.boxed_.run, sizeof(code));
+      } else if (item->callback.invoke_ != nullptr) {
+        std::memcpy(&code, &item->callback.invoke_, sizeof(code));
+      }
+      if ((owner == nullptr || !owns(owner, ctx)) && (code == nullptr || !owns(code, ctx)))
+        continue;
+      if (!this->is_item_removed_locked_(item)) {
+        this->set_item_removed_(item, true);
+        count++;
+      }
+      item->callback.release_();
+      item->callback.invoke_ = nullptr;
+    }
+    return count;
+  };
+#ifndef ESPHOME_THREAD_SINGLE
+  release(this->defer_queue_);
+#endif
+  this->to_remove_.add_locked(release(this->items_));
+  release(this->to_add_);
+}
+
 bool HOT Scheduler::cancel_item_(const void *owner, NameType name_type, uintptr_t key, SchedulerItem::Type type) {
   SchedulerLockGuard guard{this->lock_};
   // Public cancel path uses default find_first=false to cancel ALL matches because

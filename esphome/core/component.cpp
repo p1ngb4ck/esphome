@@ -421,6 +421,19 @@ void PollingComponent::stop_poller() {
   this->cancel_interval(InternalSchedulerID::POLLING_UPDATE);
 }
 
+bool PollingComponent::safe_mode_suspend() {
+  if (this->cancel_interval(InternalSchedulerID::POLLING_UPDATE))
+    this->component_state_ |= COMPONENT_POLLER_SUSPENDED;
+  return true;
+}
+
+void PollingComponent::safe_mode_resume() {
+  if ((this->component_state_ & COMPONENT_POLLER_SUSPENDED) == 0)
+    return;
+  this->component_state_ &= ~COMPONENT_POLLER_SUSPENDED;
+  this->start_poller();
+}
+
 uint32_t PollingComponent::get_update_interval() const { return this->update_interval_; }
 
 #ifdef USE_RUNTIME_STATS
@@ -457,6 +470,20 @@ void clear_setup_priority_overrides() {
 #endif
 
 // Weak default for component_source_lookup - overridden by generated code
-__attribute__((weak)) const LogString *component_source_lookup(uint8_t) { return LOG_STR("<unknown>"); }
+__attribute__((weak)) const LogString *component_source_lookup(uint8_t index) {
+  const char *extra = entity_string_extra(COMPONENT_SOURCE_CATEGORY, index);
+  return extra[0] != '\0' ? reinterpret_cast<const LogString *>(extra) : LOG_STR("<unknown>");
+}
+
+void component_source_add(Component *component, const char *name) {
+  component->component_source_index_ = entity_string_add(COMPONENT_SOURCE_CATEGORY, name);
+}
+
+void component_source_release(Component *component) {
+  if (component->component_source_index_ == 0)
+    return;
+  entity_string_release(COMPONENT_SOURCE_CATEGORY, component->component_source_index_);
+  component->component_source_index_ = 0;
+}
 
 }  // namespace esphome

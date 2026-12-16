@@ -56,7 +56,6 @@ from esphome.cpp_generator import (
     RawStatement,
     add,
     get_variable,
-    progmem_lookup_table,
     register_indexed_string,
 )
 from esphome.cpp_types import TEMPERATURE_UNITS
@@ -196,10 +195,69 @@ def _ensure_tables_registered() -> None:
     CORE.add_job(_generate_tables_job)
 
 
+def _generate_category_code(
+    table_var: str,
+    lookup_fn: str,
+    strings: dict[str, int],
+    *,
+    progmem_strings: bool = False,
+    category: int = 0,
+) -> str:
+    """Generate C++ code for one string category (PROGMEM pointer table + lookup).
+
+    Uses a PROGMEM array of string pointers. On ESP8266, pointers are stored
+    in flash (via PROGMEM) and read with progmem_read_ptr(). String literals
+    themselves remain in RAM but benefit from linker string deduplication.
+    Index 0 means "not set" and returns empty string.
+
+    When progmem_strings=True, each string is declared as a separate PROGMEM
+    char array. This ensures the string data itself is in flash on ESP8266
+    (where .rodata is RAM). On other platforms PROGMEM is a no-op.
+    """
+    if not strings:
+        return ""
+
+    sorted_strings = sorted(strings.items(), key=lambda x: x[1])
+    count = len(sorted_strings)
+
+    if progmem_strings:
+        # Emit individual PROGMEM char arrays so string data lives in flash
+        lines: list[str] = []
+        var_names: list[str] = []
+        for i, (s, _) in enumerate(sorted_strings):
+            var_name = f"{table_var}_STR_{i}"
+            var_names.append(var_name)
+            lines.append(
+                f"static const char {var_name}[] PROGMEM = {cpp_string_escape(s)};"
+            )
+        entries = ", ".join(var_names)
+        # Empty string must also be PROGMEM — on ESP8266, callers use strncpy_P
+        empty_var = f"{table_var}_EMPTY"
+        lines.append(f'static const char {empty_var}[] PROGMEM = "";')
+        lines.append(f"static const char *const {table_var}[] PROGMEM = {{{entries}}};")
+        lines.append(f"const char *{lookup_fn}(uint8_t index) {{")
+        lines.append(f"  if (index == 0) return {empty_var};")
+        lines.append(f"  if (index > {count}) return entity_string_extra({category}, index);")
+        lines.append(f"  return progmem_read_ptr(&{table_var}[index - 1]);")
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    entries = ", ".join(cpp_string_escape(s) for s, _ in sorted_strings)
+
+    return (
+        f"static const char *const {table_var}[] PROGMEM = {{{entries}}};\n"
+        f"const char *{lookup_fn}(uint8_t index) {{\n"
+        f'  if (index == 0) return "";\n'
+        f"  if (index > {count}) return entity_string_extra({category}, index);\n"
+        f"  return progmem_read_ptr(&{table_var}[index - 1]);\n"
+        f"}}\n"
+    )
+
+
 _CATEGORY_CONFIGS = (
-    ("ENTITY_DC_TABLE", "entity_device_class_lookup", "device_classes", True),
-    ("ENTITY_UOM_TABLE", "entity_uom_lookup", "units", False),
-    ("ENTITY_ICON_TABLE", "entity_icon_lookup", "icons", True),
+    ("ENTITY_DC_TABLE", "entity_device_class_lookup", "device_classes", True, 0),
+    ("ENTITY_UOM_TABLE", "entity_uom_lookup", "units", False, 1),
+    ("ENTITY_ICON_TABLE", "entity_icon_lookup", "icons", True, 2),
 )
 
 
@@ -211,9 +269,13 @@ async def _generate_tables_job() -> None:
     """
     pool = _get_pool()
     parts = ["namespace esphome {"]
-    for table_var, lookup_fn, attr, progmem_strs in _CATEGORY_CONFIGS:
-        code = progmem_lookup_table(
-            table_var, lookup_fn, getattr(pool, attr), progmem_strings=progmem_strs
+    for table_var, lookup_fn, attr, progmem_strs, category in _CATEGORY_CONFIGS:
+        code = _generate_category_code(
+            table_var,
+            lookup_fn,
+            getattr(pool, attr),
+            progmem_strings=progmem_strs,
+            category=category,
         )
         if code:
             parts.append(code)

@@ -33,12 +33,12 @@ from esphome.cpp_generator import (
     add_global,
     get_variable,
     new_Pvariable,
-    progmem_lookup_table,
     register_indexed_string,
     statement,
     static_function,
 )
 from esphome.cpp_types import App
+from esphome.helpers import cpp_string_escape
 from esphome.types import (
     ConfigFragmentType,
     ConfigType,
@@ -165,15 +165,42 @@ def register_component_source(name: str) -> int:
 def _generate_source_table_code(
     table_var: str, lookup_fn: str, strings: dict[str, int]
 ) -> str:
-    """C++ PROGMEM table + ``const LogString *`` lookup (for LOG_STR_ARG) of component sources."""
-    return progmem_lookup_table(
-        table_var,
-        lookup_fn,
-        strings,
-        return_type="const LogString *",
-        fallback='LOG_STR("<unknown>")',
-        progmem_strings=True,
-    )
+    """Generate C++ PROGMEM table + LogString* lookup for component sources.
+
+    Same pattern as entity_helpers._generate_category_code but returns
+    const LogString* instead of const char* (needed for LOG_STR_ARG).
+    """
+    if not strings:
+        return ""
+
+    sorted_strings = sorted(strings.items(), key=lambda x: x[1])
+    count = len(sorted_strings)
+
+    # Emit individual PROGMEM char arrays so string data lives in flash on ESP8266
+    lines: list[str] = []
+    var_names: list[str] = []
+    for i, (s, _) in enumerate(sorted_strings):
+        var_name = f"{table_var}_STR_{i}"
+        var_names.append(var_name)
+        lines.append(
+            f"static const char {var_name}[] PROGMEM = {cpp_string_escape(s)};"
+        )
+
+    entries = ", ".join(var_names)
+    lines.append(f"static const char *const {table_var}[] PROGMEM = {{{entries}}};")
+    lines.append(f"const LogString *{lookup_fn}(uint8_t index) {{")
+    lines.append('  if (index == 0) return LOG_STR("<unknown>");')
+    if count < 255:
+        lines.append(f"  if (index > {count}) {{")
+        lines.append("    const char *extra = entity_string_extra(COMPONENT_SOURCE_CATEGORY, index);")
+        lines.append(
+            "    return extra[0] != '\\0' ? reinterpret_cast<const LogString *>(extra) : LOG_STR(\"<unknown>\");"
+        )
+        lines.append("  }")
+    lines.append("  return reinterpret_cast<const LogString *>(")
+    lines.append(f"    progmem_read_ptr(&{table_var}[index - 1]));")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
 
 
 @coroutine_with_priority(CoroPriority.FINAL)

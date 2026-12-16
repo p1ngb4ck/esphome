@@ -1329,6 +1329,20 @@ class PinUseValidationCheck(ConfigValidationStep):
         pins.PIN_SCHEMA_REGISTRY.final_validate(result)
 
 
+def _add_safe_mode_includes(config: dict[str, Any]) -> None:
+    safe_mode = config.get("safe_mode")
+    includes = safe_mode.get("includes") if isinstance(safe_mode, dict) else None
+    if not includes:
+        return
+    packages = config.setdefault(CONF_PACKAGES, {})
+    for index, include in enumerate(includes if isinstance(includes, list) else [includes]):
+        document = yaml_util.load_yaml(CORE.relative_config_path(str(include)))
+        if isinstance(packages, list):
+            packages.append(document)
+        else:
+            packages[f"safe_mode_include_{index}"] = document
+
+
 def validate_config(
     config: dict[str, Any],
     command_line_substitutions: dict[str, Any] | None,
@@ -1340,6 +1354,8 @@ def validate_config(
     CORE.skip_external_update = skip_external_update
 
     loader.clear_component_meta_finders()
+
+    _add_safe_mode_includes(config)
 
     # 0. Load packages
     if CONF_PACKAGES in config:

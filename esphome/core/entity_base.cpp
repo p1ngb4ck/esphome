@@ -6,6 +6,7 @@
 #include "esphome/core/progmem.h"
 #include "esphome/core/string_ref.h"
 
+#include <cstring>
 #include <new>
 
 namespace esphome {
@@ -106,9 +107,86 @@ void EntityBase::set_internal(bool internal) {
 }
 
 // Weak default lookup functions — overridden by generated code in main.cpp
-__attribute__((weak)) const char *entity_device_class_lookup(uint8_t) { return ""; }
-__attribute__((weak)) const char *entity_uom_lookup(uint8_t) { return ""; }
-__attribute__((weak)) const char *entity_icon_lookup(uint8_t) { return ""; }
+__attribute__((weak)) const char *entity_device_class_lookup(uint8_t index) { return entity_string_extra(0, index); }
+__attribute__((weak)) const char *entity_uom_lookup(uint8_t index) { return entity_string_extra(1, index); }
+__attribute__((weak)) const char *entity_icon_lookup(uint8_t index) { return entity_string_extra(2, index); }
+
+namespace {
+struct EntityStringExtra {
+  const char *text;
+  uint8_t category;
+  uint8_t index;
+  uint8_t refs;
+};
+EntityStringExtra *entity_string_extras = nullptr;
+uint8_t entity_string_extra_count = 0;
+uint8_t entity_string_extra_capacity = 0;
+}
+
+uint8_t entity_string_add(uint8_t category, const char *text) {
+  if (text == nullptr || text[0] == '\0')
+    return 0;
+  for (uint8_t i = 0; i < entity_string_extra_count; i++) {
+    EntityStringExtra &extra = entity_string_extras[i];
+    if (extra.category == category && strcmp(extra.text, text) == 0 && extra.refs < UINT8_MAX) {
+      extra.refs++;
+      return extra.index;
+    }
+  }
+  uint8_t index = UINT8_MAX;
+  for (; index > 0; index--) {
+    bool used = false;
+    for (uint8_t i = 0; i < entity_string_extra_count && !used; i++)
+      used = entity_string_extras[i].category == category && entity_string_extras[i].index == index;
+    if (!used)
+      break;
+  }
+  if (index == 0)
+    return 0;
+  if (entity_string_extra_count == entity_string_extra_capacity) {
+    const uint8_t capacity = entity_string_extra_capacity == 0 ? 8 : entity_string_extra_capacity * 2;
+    RAMAllocator<EntityStringExtra> allocator(RAMAllocator<EntityStringExtra>::ALLOC_EXTERNAL);
+    EntityStringExtra *grown = allocator.allocate(capacity);
+    if (grown == nullptr)
+      return 0;
+    if (entity_string_extras != nullptr) {
+      memcpy(grown, entity_string_extras, entity_string_extra_count * sizeof(EntityStringExtra));
+      allocator.deallocate(entity_string_extras, entity_string_extra_capacity);
+    }
+    entity_string_extras = grown;
+    entity_string_extra_capacity = capacity;
+  }
+  entity_string_extras[entity_string_extra_count++] = EntityStringExtra{text, category, index, 1};
+  return index;
+}
+
+void entity_string_release(uint8_t category, uint8_t index) {
+  for (uint8_t i = 0; i < entity_string_extra_count; i++) {
+    EntityStringExtra &extra = entity_string_extras[i];
+    if (extra.category != category || extra.index != index)
+      continue;
+    if (--extra.refs == 0) {
+      memmove(&entity_string_extras[i], &entity_string_extras[i + 1],
+              (entity_string_extra_count - i - 1) * sizeof(EntityStringExtra));
+      entity_string_extra_count--;
+    }
+    break;
+  }
+  if (entity_string_extra_count == 0 && entity_string_extras != nullptr) {
+    RAMAllocator<EntityStringExtra>(RAMAllocator<EntityStringExtra>::ALLOC_EXTERNAL)
+        .deallocate(entity_string_extras, entity_string_extra_capacity);
+    entity_string_extras = nullptr;
+    entity_string_extra_capacity = 0;
+  }
+}
+
+const char *entity_string_extra(uint8_t category, uint8_t index) {
+  for (uint8_t i = 0; i < entity_string_extra_count; i++) {
+    if (entity_string_extras[i].category == category && entity_string_extras[i].index == index)
+      return entity_string_extras[i].text;
+  }
+  return "";
+}
 
 static ProgmemStringRef table_ref(const char *s) { return {s, ESPHOME_strlen_P(s)}; }
 

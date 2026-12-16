@@ -7,6 +7,10 @@
 #ifdef USE_ESP8266
 #include <pgmspace.h>
 #endif
+#ifdef USE_ESP32
+#include <esp_attr.h>
+#include <esp_system.h>
+#endif
 #include "esphome/core/version.h"
 #include "esphome/core/hal.h"
 #include <algorithm>
@@ -49,6 +53,60 @@ static void insertion_sort_by_priority(Iterator first, Iterator last) {
   }
 }
 
+#ifdef USE_ESP32
+static __NOINIT_ATTR uint32_t s_setup_marker[3];
+static constexpr uint32_t SETUP_MARKER_MAGIC = 0x53455450;
+static constexpr uint32_t SETUP_MARKER_KEEP = 0x5345544B;
+static constexpr uint32_t SETUP_SKIPS_MAGIC = 0x534B4950;
+static constexpr size_t SETUP_SKIP_WORDS = 8;
+static __NOINIT_ATTR uint32_t s_setup_skips[1 + SETUP_SKIP_WORDS];
+#endif
+
+void Application::adopt_setup_crash() {
+#ifdef USE_ESP32
+  const esp_reset_reason_t reason = esp_reset_reason();
+  if (reason == ESP_RST_POWERON || reason == ESP_RST_EXT) {
+    s_setup_marker[0] = 0;
+    s_setup_skips[0] = 0;
+    return;
+  }
+  if (s_setup_marker[0] != SETUP_MARKER_MAGIC)
+    return;
+  if (reason != ESP_RST_PANIC && reason != ESP_RST_INT_WDT && reason != ESP_RST_TASK_WDT && reason != ESP_RST_WDT)
+    return;
+  const uint32_t source = s_setup_marker[2];
+  if (source == 0 || source >= SETUP_SKIP_WORDS * 32)
+    return;
+  if (s_setup_skips[0] != SETUP_SKIPS_MAGIC) {
+    for (size_t i = 1; i <= SETUP_SKIP_WORDS; i++)
+      s_setup_skips[i] = 0;
+    s_setup_skips[0] = SETUP_SKIPS_MAGIC;
+  }
+  s_setup_skips[1 + source / 32] |= 1UL << (source % 32);
+#endif
+}
+
+void Application::clear_setup_skips() {
+#ifdef USE_ESP32
+  s_setup_skips[0] = 0;
+#endif
+}
+
+bool Application::setup_left_out_(Component *component) {
+#ifdef USE_ESP32
+  const uint32_t source = component->component_source_index_;
+  if (s_setup_skips[0] != SETUP_SKIPS_MAGIC || source == 0 || source >= SETUP_SKIP_WORDS * 32 ||
+      (s_setup_skips[1 + source / 32] & (1UL << (source % 32))) == 0)
+    return false;
+  ESP_LOGE(TAG, "%s crashed during its setup: left out", LOG_STR_ARG(component->get_component_log_str()));
+  component->set_component_state_(COMPONENT_STATE_FAILED);
+  this->disable_component_loop_(component);
+  return true;
+#else
+  return false;
+#endif
+}
+
 void Application::register_component_impl_(Component *comp, bool has_loop) {
   if (has_loop) {
     comp->component_state_ |= COMPONENT_HAS_LOOP;
@@ -69,6 +127,14 @@ void Application::setup() {
   for (uint32_t i = 0; i < this->components_.size(); i++) {
     Component *component = this->components_[i];
 
+    this->setup_done_ = i;
+#ifdef USE_ESP32
+    if (this->setup_left_out_(component))
+      continue;
+    s_setup_marker[0] = SETUP_MARKER_MAGIC;
+    s_setup_marker[1] = i;
+    s_setup_marker[2] = component->component_source_index_;
+#endif
     // Update loop_component_start_time_ before calling each component during setup
     this->loop_component_start_time_ = MillisInternal::get();
     component->call();
@@ -113,6 +179,9 @@ void Application::setup() {
     this->app_state_ &= ~STATUS_LED_WARNING;
   this->app_state_ |= APP_STATE_SETUP_COMPLETE;
 
+#ifdef USE_ESP32
+  s_setup_marker[0] = 0;
+#endif
   ESP_LOGI(TAG, "setup() finished successfully!");
 
   // Trim the scheduler freelist of its post-boot peak once startup churn settles.
@@ -133,7 +202,73 @@ void Application::setup() {
     this->looping_components_[i]->set_component_state_(COMPONENT_STATE_LOOP);
   }
 
-  this->schedule_dump_config();
+  if (this->boot_dump_held_) {
+    this->boot_dump_pending_ = true;
+  } else {
+    this->schedule_dump_config();
+  }
+}
+
+uint8_t Application::setup_percent() const {
+  const size_t count = this->components_.size();
+  if (count <= this->setup_first_)
+    return this->setup_from_;
+  const size_t span = count - this->setup_first_;
+  const size_t done = this->setup_done_ > this->setup_first_ ? this->setup_done_ - this->setup_first_ : 0;
+  return static_cast<uint8_t>(this->setup_from_ + (this->setup_to_ - this->setup_from_) * std::min<size_t>(done, span) / span);
+}
+
+int32_t Application::last_setup_index() {
+#ifdef USE_ESP32
+  if (s_setup_marker[0] == SETUP_MARKER_MAGIC)
+    return static_cast<int32_t>(s_setup_marker[1]);
+#endif
+  return -1;
+}
+
+void Application::setup_added_components(size_t first) {
+  if (this->components_.size() > first + 1)
+    insertion_sort_by_priority<decltype(this->components_.begin()), &Component::get_actual_setup_priority>(
+        this->components_.begin() + first, this->components_.end());
+  for (size_t i = first; i < this->components_.size(); i++) {
+    if (this->stop_setup_) {
+      for (size_t rest = i; rest < this->components_.size(); rest++)
+        this->components_[rest]->set_component_state_(COMPONENT_STATE_FAILED);
+      break;
+    }
+    if (static_cast<int32_t>(i) == this->setup_skip_) {
+      ESP_LOGE(TAG, "Component %u crashed during its setup: left out", static_cast<unsigned>(i));
+      this->components_[i]->set_component_state_(COMPONENT_STATE_FAILED);
+      this->setup_skip_ = -1;
+      continue;
+    }
+#ifdef USE_ESP32
+    if (this->setup_skippable_ && this->setup_left_out_(this->components_[i]))
+      continue;
+    s_setup_marker[0] = this->setup_skippable_ ? SETUP_MARKER_MAGIC : SETUP_MARKER_KEEP;
+    s_setup_marker[1] = static_cast<uint32_t>(i);
+    s_setup_marker[2] = this->components_[i]->component_source_index_;
+#endif
+    this->setup_done_ = static_cast<uint32_t>(i);
+    this->loop_component_start_time_ = MillisInternal::get();
+    this->components_[i]->call();
+    this->scheduler.process_to_add();
+    this->feed_wdt();
+  }
+#ifdef USE_ESP32
+  s_setup_marker[0] = 0;
+#endif
+  this->stop_setup_ = false;
+  this->looping_components_.clear();
+  this->calculate_looping_components_();
+  for (uint16_t i = 0; i < this->looping_components_active_end_; i++) {
+    this->looping_components_[i]->set_component_state_(COMPONENT_STATE_LOOP);
+  }
+  if (this->boot_dump_held_) {
+    this->boot_dump_pending_ = true;
+  } else {
+    this->schedule_dump_config();
+  }
 }
 
 void Application::process_dump_config_() {

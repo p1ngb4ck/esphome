@@ -31,7 +31,7 @@ from esphome.const import (
     CONF_TYPE_ID,
     CONF_UPDATE_INTERVAL,
 )
-from esphome.core import CORE, ID, EsphomeError, HexInt, Lambda
+from esphome.core import CODEGEN_UNIT, CORE, KEY_CODEGEN_SPLIT, ID, EsphomeError, HexInt, Lambda
 from esphome.cpp_generator import (
     CallExpression,
     Expression,
@@ -2246,10 +2246,26 @@ def _when_call(
     return call
 
 
+def automation_unit(config: ConfigType) -> Any:
+    current = CODEGEN_UNIT.get()
+    if current is not None and current[0] == "automation":
+        return current
+    return ("automation", str(config[CONF_AUTOMATION_ID]))
+
+
+def _unit_guard() -> str | None:
+    split = CORE.data.get(KEY_CODEGEN_SPLIT)
+    unit = CODEGEN_UNIT.get()
+    if split is None or unit is None:
+        return None
+    return split[1][split[0](unit)]
+
+
 async def build_automation(
     trigger: MockObj, args: TemplateArgsType, config: ConfigType
 ) -> MockObj:
-    return await new_automation(args, config, trigger)
+    with CORE.codegen_unit(automation_unit(config)):
+        return await new_automation(args, config, trigger)
 
 
 async def build_component_automation(
@@ -2341,9 +2357,12 @@ async def build_trigger_callback(
     of its keys is set. ``when`` may name ``parent`` as ``{parent}``, e.g.
     ``"{parent}->is_fully_open()"``.
     """
-    call = _when_call(when, parent)
-    plan = await _build_automation_plan(args, config)
-    return await _trigger_callback(plan, args, config, params, forward, call, parent)
+    with CORE.codegen_unit(automation_unit(config)):
+        call = _when_call(when, parent)
+        plan = await _build_automation_plan(args, config)
+        return await _trigger_callback(
+            plan, args, config, params, forward, call, parent, _unit_guard()
+        )
 
 
 async def _trigger_callback(
@@ -2354,9 +2373,12 @@ async def _trigger_callback(
     forward: Sequence[str | Expression] | None,
     call: ApplyCall | None,
     parent: MockObj | None,
+    guard: str | None = None,
 ) -> MockObj:
     target = _call_target(plan, args, config)
     statements: list[str] = []
+    if guard is not None:
+        statements.append(f"if (!({guard}))\n  return;")
     if call is not None:
         members = call.members
         values = _apply_values(config, members)
@@ -2397,6 +2419,22 @@ async def build_callback_automation(
     params: TemplateArgsType | None = None,
     forward: Sequence[str | Expression] | None = None,
     when: str | ApplyCall | None = None,
+) -> None:
+    with CORE.codegen_unit(automation_unit(config)):
+        await _build_callback_automation(
+            parent, callback_method, args, config, forwarder, params, forward, when
+        )
+
+
+async def _build_callback_automation(
+    parent: MockObj,
+    callback_method: str,
+    args: TemplateArgsType,
+    config: ConfigType,
+    forwarder: MockObj | MockObjClass | None,
+    params: TemplateArgsType | None,
+    forward: Sequence[str | Expression] | None,
+    when: str | ApplyCall | None,
 ) -> None:
     """Build an Automation and register it as a callback on the parent.
 
