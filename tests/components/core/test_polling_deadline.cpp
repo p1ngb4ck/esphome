@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <span>
 #include <utility>
 
 #include "esphome/core/application.h"
@@ -28,7 +29,7 @@ class TestPoller : public PollingComponent {
     return run_all(list, list + 1, now);
   }
   static uint32_t run_all(Component *const *first, Component *const *last, uint32_t now) {
-    return run_due_polls(first, last, now);
+    return run_due_polls(std::span<Component *const>(first, last), now);
   }
   void arm_at(uint32_t deadline) { this->arm_poller_(deadline); }
   uint32_t next_update() const { return this->next_update_; }

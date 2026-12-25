@@ -1,5 +1,7 @@
 #include <benchmark/benchmark.h>
 
+#include <span>
+
 #include "esphome/core/application.h"
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
@@ -12,7 +14,7 @@ class BenchPoller : public PollingComponent {
   void update() override { this->count++; }
   void arm_at(uint32_t deadline) { this->arm_poller_(deadline); }
   static uint32_t run(Component *const *first, Component *const *last, uint32_t now) {
-    return run_due_polls(first, last, now);
+    return run_due_polls(std::span<Component *const>(first, last), now);
   }
   int count{0};
 };
