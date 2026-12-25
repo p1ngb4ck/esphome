@@ -125,8 +125,7 @@ FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config: ConfigType) -> None:
-    var = cg.new_Pvariable(config[CONF_ID], config[CONF_PORT])
-    await cg.register_component(var, config)
+    var = await cg.new_component(config, config[CONF_PORT])
     cg.add_define("MAX_RTSP_CONNECTIONS", config[CONF_MAX_CONNECTIONS])
     cg.add(var.set_initial_format(config[CONF_FORMAT]))
     socket.add_ipv4_allow(var.set_allow, config.get(CONF_ALLOWED_IPS), config[CONF_ID])

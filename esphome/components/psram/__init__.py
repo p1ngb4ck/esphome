@@ -25,7 +25,6 @@ from esphome.const import (
     CONF_ADVANCED,
     CONF_DISABLED,
     CONF_FRAMEWORK,
-    CONF_ID,
     CONF_MODE,
     CONF_SPEED,
     PLATFORM_ESP32,
@@ -275,5 +274,4 @@ async def to_code(config: ConfigType) -> None:
 
     cg.add_define("USE_PSRAM")
 
-    var = cg.new_Pvariable(config[CONF_ID])
-    await cg.register_component(var, config)
+    await cg.new_component(config)

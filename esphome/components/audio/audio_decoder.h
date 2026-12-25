@@ -155,6 +155,10 @@ class AudioDecoder {
   AudioObjectPtr<micro_wav::WAVDecoder> wav_decoder_;
 #endif
 
+  /// @brief Whether the codec holds the rest of a frame that didn't fit in the output buffer. It comes out on the
+  /// next calls, which read no input, so the decoder doesn't wait for input while it is pending.
+  bool has_pending_output_() const;
+
   AudioObjectPtr<AudioReadableBuffer> input_buffer_;
   AudioObjectPtr<AudioSinkTransferBuffer> output_transfer_buffer_;
 
@@ -166,6 +170,7 @@ class AudioDecoder {
   AudioHeap heap_{};
 
   uint32_t potentially_failed_count_{0};
+  RateLimiter<10000> resync_warning_;  // Corrupt data can take an error every few bytes; warn at most every 10 s
   uint32_t accumulated_frames_written_{0};
   uint32_t playback_ms_{0};
 

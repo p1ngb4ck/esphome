@@ -64,7 +64,7 @@ from esphome.const import (
 from esphome.final_validate import full_config
 from esphome.types import ConfigType
 
-from . import mipi_dsi_ns, models
+from . import mipi_dsi_ns, models, register_enable_pin
 from .models import (
     COMMAND_MODE_DCS,
     COMMAND_MODE_GENERIC,
@@ -304,9 +304,8 @@ async def to_code(config: ConfigType) -> None:
     if CONF_I2C_ID in config:
         cg.add(var.set_i2c_bus(await cg.get_variable(config[CONF_I2C_ID])))
     await cg.add_pin(var.set_reset_pin, config.get(CONF_RESET_PIN))
-    if enable_pin := config.get(CONF_ENABLE_PIN):
-        enable = [await cg.gpio_pin_expression(pin) for pin in enable_pin]
-        cg.add(var.set_enable_pins(enable))
+    for pin in config.get(CONF_ENABLE_PIN, ()):
+        cg.add(register_enable_pin(var, await cg.gpio_pin_expression(pin)))
 
     if model.rotation_as_transform(config):
         config[CONF_ROTATION] = 0

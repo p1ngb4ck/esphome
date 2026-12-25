@@ -234,8 +234,7 @@ FINAL_VALIDATE_SCHEMA = _validate_audio_compatibility
 
 
 async def to_code(config: ConfigType) -> None:
-    var = cg.new_Pvariable(config[CONF_ID])
-    await cg.register_component(var, config)
+    var = await cg.new_component(config)
     await speaker.register_speaker(var, config)
 
     if _is_output_list(config):

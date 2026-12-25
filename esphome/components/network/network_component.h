@@ -29,7 +29,7 @@ enum class NetworkInterface : uint8_t {
 };
 
 #ifdef NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT
-/// Notified from the main loop when the interface holding the default route changes.
+/// Deprecated: pass bind_method<&MyClass::handler>(this) to NetworkComponent::add_active_interface_callback() instead.
 class ActiveInterfaceListener {
  public:
   virtual void on_active_interface(NetworkInterface interface) = 0;
@@ -58,8 +58,16 @@ class NetworkComponent final : public Component {
   /// Moves an interface one place earlier (delta < 0) or later (delta > 0); saved and applied at once.
   bool move_interface(NetworkInterface interface, int delta);
 #ifdef NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT
+  /// Add a callback called from the main loop when the interface holding the default route changes;
+  /// needs network.request_active_interface_listener() in to_code.
+  template<typename F> void add_active_interface_callback(F &&cb) {
+    this->active_interface_callbacks_.add(std::forward<F>(cb));
+  }
+  ESPDEPRECATED(
+      "Pass bind_method<&MyClass::handler>(this) to add_active_interface_callback() instead. Removed in 2027.7.0.",
+      "2027.1.0")
   void add_active_interface_listener(ActiveInterfaceListener *listener) {
-    this->active_interface_listeners_.push_back(listener);
+    this->add_active_interface_callback(bind_method<&ActiveInterfaceListener::on_active_interface>(listener));
   }
 #endif
 
@@ -71,7 +79,7 @@ class NetworkComponent final : public Component {
   esp_netif_t *default_netif_{nullptr};
   uint32_t last_route_check_{0};
 #ifdef NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT
-  StaticVector<ActiveInterfaceListener *, NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT> active_interface_listeners_;
+  StaticCallbackManager<NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT, void(NetworkInterface)> active_interface_callbacks_;
 #endif
   NetworkInterface active_interface_{NetworkInterface::NETWORK_INTERFACE_NONE};
   StaticVector<NetworkInterface, NETWORK_INTERFACE_COUNT> order_;

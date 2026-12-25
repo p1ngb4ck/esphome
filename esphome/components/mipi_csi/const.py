@@ -1,8 +1,6 @@
 """Configuration keys used by the `mipi_csi` component."""
 
 CONF_EXTERNAL_CLOCK = "external_clock"
-CONF_FRAME_BUFFER_COUNT = "frame_buffer_count"
-CONF_FRAMERATE = "framerate"
 CONF_HORIZONTAL_FLIP = "horizontal_flip"
 CONF_INIT_LDO = "init_ldo"
 CONF_ON_IMAGE = "on_image"

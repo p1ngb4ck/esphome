@@ -9,6 +9,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/scheduler.h"
 
 namespace esphome {
 
@@ -412,18 +413,34 @@ void PollingComponent::call_setup() {
 }
 
 void PollingComponent::start_poller() {
-  // Register interval.
-  this->set_interval(InternalSchedulerID::POLLING_UPDATE, this->get_update_interval(), [this]() { this->update(); });
+  if (!this->is_poller_armed_() && !App.has_component(this)) {
+    // A package runs its components itself, App never polls them
+    this->set_interval(InternalSchedulerID::POLLING_UPDATE, this->get_update_interval(), [this]() { this->update(); });
+    return;
+  }
+  const uint32_t interval = this->get_update_interval();
+  if (interval == SCHEDULER_DONT_RUN) {
+    this->component_state_ &= ~COMPONENT_POLLER_ARMED;
+    return;
+  }
+  // Stagger the first update() as an interval does
+  this->arm_poller_(millis() + Scheduler::calculate_interval_offset(interval));
 }
 
 void PollingComponent::stop_poller() {
+  if (this->is_poller_armed_()) {
+    this->component_state_ &= ~COMPONENT_POLLER_ARMED;
+    return;
+  }
   // Clear the interval to suspend component
   this->cancel_interval(InternalSchedulerID::POLLING_UPDATE);
 }
 
 bool PollingComponent::safe_mode_suspend() {
-  if (this->cancel_interval(InternalSchedulerID::POLLING_UPDATE))
+  if (this->is_poller_armed_() || this->cancel_interval(InternalSchedulerID::POLLING_UPDATE)) {
+    this->component_state_ &= ~COMPONENT_POLLER_ARMED;
     this->component_state_ |= COMPONENT_POLLER_SUSPENDED;
+  }
   return true;
 }
 

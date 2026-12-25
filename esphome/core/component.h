@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 
 #include "esphome/core/defines.h"
@@ -67,7 +69,8 @@ inline constexpr uint32_t SCHEDULER_DONT_RUN = 4294967295UL;
 /// Uses a separate NameType (NUMERIC_ID_INTERNAL) so IDs can never collide
 /// with component-level NUMERIC_ID values, even if the uint32_t values overlap.
 enum class InternalSchedulerID : uint32_t {
-  POLLING_UPDATE = 0,  // PollingComponent interval
+  // Interval of a PollingComponent that a package runs
+  POLLING_UPDATE = 0,
   STATUS_WARNING = 1,  // status_momentary_warning() without a name
   STATUS_ERROR = 2,    // status_momentary_error() without a name
 };
@@ -94,12 +97,14 @@ inline constexpr uint8_t STATUS_LED_WARNING = 0x08;
 inline constexpr uint8_t STATUS_LED_ERROR = 0x10;
 // Component loop override flag uses bit 5 (set at registration time)
 inline constexpr uint8_t COMPONENT_HAS_LOOP = 0x20;
-inline constexpr uint8_t COMPONENT_POLLER_SUSPENDED = 0x80;
+inline constexpr uint8_t COMPONENT_POLLER_SUSPENDED = 0x40;
 // Bit 6 on Application::app_state_ (ONLY) — set at the end of
 // Application::setup(). Component::status_clear_*_slow_path_() uses this to
 // decide whether to propagate clears to App.app_state_. Never set on a
 // Component's component_state_.
 inline constexpr uint8_t APP_STATE_SETUP_COMPLETE = 0x40;
+// Bit 7: a PollingComponent whose update() runs from the App poll deadline
+inline constexpr uint8_t COMPONENT_POLLER_ARMED = 0x80;
 
 inline constexpr uint8_t WARN_IF_BLOCKING_OVER_CS = 5U;  // 50ms in centiseconds (1cs = 10ms)
 
@@ -202,7 +207,8 @@ class Component {
   virtual bool safe_mode_suspend() { return true; }
   virtual void safe_mode_resume() {}
 
-  uint8_t get_component_state() const { return this->component_state_; }
+  /// The state byte without COMPONENT_POLLER_ARMED.
+  uint8_t get_component_state() const { return static_cast<uint8_t>(this->component_state_ & ~COMPONENT_POLLER_ARMED); }
 
   /** Reset this component back to the construction state to allow setup to run again.
    *
@@ -373,6 +379,7 @@ class Component {
 
  protected:
   friend class Application;
+  friend class PollingComponent;  // run_due_polls() reads component_state_
   friend void component_source_add(Component *component, const char *name);
   friend void component_source_release(Component *component);
   friend void ::setup();
@@ -539,7 +546,8 @@ class Component {
   /// Bit 3: STATUS_LED_WARNING
   /// Bit 4: STATUS_LED_ERROR
   /// Bit 5: Has overridden loop() (set at registration time)
-  /// Bits 6-7: Unused - reserved for future expansion
+  /// Bit 6: Unused - reserved for future expansion
+  /// Bit 7: COMPONENT_POLLER_ARMED (PollingComponent only)
   uint8_t component_state_{0x00};
   volatile bool pending_enable_loop_{false};  ///< ISR-safe flag for enable_loop_soon_any_context
 #ifdef USE_RUNTIME_STATS
@@ -552,8 +560,8 @@ class Component {
 /** This class simplifies creating components that periodically check a state.
  *
  * You basically just need to implement the update() function, it will be called every update_interval ms
- * after startup. Note that this class cannot guarantee a correct timing, as it's not using timers, just
- * a software polling feature with set_interval() from Component.
+ * after startup. Note that this class cannot guarantee a correct timing, as it's not using timers: the
+ * main loop calls update() once its deadline has passed.
  */
 class PollingComponent : public Component {
  public:
@@ -566,6 +574,8 @@ class PollingComponent : public Component {
   explicit PollingComponent(uint32_t update_interval);
 
   /** Manually set the update interval in ms for this polling object.
+   *
+   * Intervals over INT32_MAX ms (about 24.8 days) run every 24.8 days.
    *
    * @param update_interval The update interval in ms.
    */
@@ -582,17 +592,30 @@ class PollingComponent : public Component {
   /// Get the update interval in ms of this sensor
   virtual uint32_t get_update_interval() const;
 
-  // Start the poller, used for component.suspend
+  // Start the poller, used for component.resume. Main loop only.
   void start_poller();
 
-  // Stop the poller, used for component.suspend
+  // Stop the poller, used for component.suspend. Main loop only.
   void stop_poller();
 
   bool safe_mode_suspend() override;
   void safe_mode_resume() override;
 
  protected:
+  friend class Application;
+
+  // Defined in application.h, which has App
+  /// Run and re-arm each due poller; update() may append to the list
+  template<typename List> static inline uint32_t run_due_polls(const List &components, uint32_t now);
+  inline void arm_poller_(uint32_t deadline);
+  bool is_poller_armed_() const { return (this->component_state_ & COMPONENT_POLLER_ARMED) != 0; }
+  /// Clamp to [1, INT32_MAX] ms: 0 would keep the loop from sleeping
+  static uint32_t poll_deadline_interval(uint32_t interval) {
+    return std::clamp<uint32_t>(interval, 1, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+  }
+
   uint32_t update_interval_;
+  uint32_t next_update_{0};  ///< Deadline of the next update() while armed
 };
 
 // LoopBlockingGuard lives in application.h because it reads its state from App.
