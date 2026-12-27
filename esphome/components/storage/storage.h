@@ -175,6 +175,9 @@ enum StorageCaps : uint8_t {
   // endpoint read path (read_chunk_to_endpoint); the plain buffer read is unaffected. Set only when
   // the driver can truly program that link (verified per driver), never from convention.
   STORAGE_CAP_DMA_D2D = 1 << 2,
+
+  // rename() moves a file in place, without copying its data
+  STORAGE_CAP_RENAME = 1 << 3,
 };
 
 // Abstract base -- every driver extends one of the three subclasses below.
@@ -200,6 +203,8 @@ class Storage : public Component {
   // via StorageInfo::is_mounted = false, not a non-OK error (see StorageRegistry below).
   virtual StorageError get_info(StorageInfo *info) = 0;
   virtual StorageType get_storage_type() const = 0;
+  virtual bool mount_settled() const { return true; }
+  virtual bool removable_media() const { return false; }
 
   // Bitwise OR of StorageCaps. Default 0: drivers must explicitly opt in to
   // capabilities -- a driver that never considered task-safety is never treated as such.
@@ -278,6 +283,20 @@ class RawStorage : public Storage {
 #endif
 };
 
+struct KvItem {
+  const char *key;
+  const char *value;
+  char type{'s'};
+};
+
+struct KvRead {
+  const char *key;
+  char *out;
+  size_t cap;
+  size_t len;
+  char type{'s'};
+};
+
 // Opaque blobs addressed by a 32-bit key, NOT by offset or path. A sibling of RawStorage, not a
 // subclass -- byte-addressed read()/write() do not apply, and modelling it as RawStorage would be an
 // is-a lie. Boot-guaranteed like RawStorage: no MountableStorage, registers once for the node's
@@ -297,6 +316,14 @@ class KeyValueStorage : public Storage {
 
   // Store `len` bytes under `key`, replacing any existing value.
   virtual StorageError set(uint32_t key, const uint8_t *data, size_t len) = 0;
+
+  virtual StorageError set_batch(const char *ns, const KvItem *items, size_t count) {
+    return StorageError::STORAGE_ERROR_NOT_SUPPORTED;
+  }
+
+  virtual StorageError get_batch(const char *ns, KvRead *items, size_t count) {
+    return StorageError::STORAGE_ERROR_NOT_SUPPORTED;
+  }
 
   // Remove `key`. Removing an absent key is a no-op success (idempotent).
   virtual StorageError erase(uint32_t key) = 0;
@@ -318,6 +345,7 @@ class KeyValueStorage : public Storage {
   // a flash-time-laid-out partition, real work for an external bus device on first boot once its bus
   // is up. Called at backend setup, never from codegen.
   virtual StorageError ensure_initialized() = 0;
+  virtual bool is_initialized() const { return true; }
 };
 
 // Path-based operations shared by FilesystemStorage and NetworkStorage, so path-oriented consumers
@@ -504,8 +532,7 @@ class StorageRegistry : public Component {
  public:
   float get_setup_priority() const override { return setup_priority::BUS; }
 
-  // Called by codegen with the exact number of configured storage devices
-  void set_device_count(size_t count) { this->storages_.init(count); }
+  void set_device_count(size_t count) { this->storages_.reserve(count); }
 
   // Guard-rail for the BLOCKING helpers below (read_file/write_file/copy/move): transfers larger
   // than this are rejected with TRANSFER_TOO_LARGE instead of freezing the node -- the bulk paths
@@ -522,9 +549,6 @@ class StorageRegistry : public Component {
   void set_move_fallback_copy(bool enable) { this->move_fallback_copy_ = enable; }
   bool get_move_fallback_copy() const { return this->move_fallback_copy_; }
 
-  // OK on success (idempotent: re-registering is OK), INVALID_ARGS for nullptr, NO_SPACE at the
-  // codegen-sized capacity -- a codegen/runtime device-count mismatch drivers should treat as fatal
-  // (log + mark_failed()) rather than run with an invisibly missing device.
   StorageError register_storage(Storage *s);
   void unregister_storage(Storage *s);
   // Drain-only variant of unregister_storage() for drivers whose registration is permanent but
@@ -589,8 +613,14 @@ class StorageRegistry : public Component {
   // requests), above for "this device is gone". Kept apart so a driver can unmount removable media
   // without every consumer seeing a departure never followed by a re-registration.
   template<typename F> void add_on_quiesce_callback(F &&cb) { this->on_quiesce_.add(std::forward<F>(cb)); }
+  void removable_scan_begin() { this->removable_scans_++; }
+  void removable_scan_end() {
+    if (this->removable_scans_ > 0 && --this->removable_scans_ == 0)
+      this->on_scans_done_.call();
+  }
+  bool removable_scans_done() const { return this->removable_scans_ == 0; }
+  template<typename F> void add_on_scans_done_callback(F &&cb) { this->on_scans_done_.add(std::forward<F>(cb)); }
 
-#ifdef USE_STORAGE_CHANGE_FEED
   // Directory-change feed (main loop only). Whoever alters a directory's *listing* notes it here:
   // the worker for every completed transfer (YAML automations included), the web file/raw APIs for
   // their direct operations. "" marks the roots level (a mount came/went). Consumers poll
@@ -603,23 +633,47 @@ class StorageRegistry : public Component {
     uint32_t seq{0};  // 0 = slot never used
     std::string dir;
   };
-  void note_dir_changed(const std::string &dir);
+  bool change_feed_acquire();
+  void change_feed_release();
+  bool change_feed_active() const { return this->change_feed_ != nullptr; }
+  bool change_feed_wanted() const { return this->change_feed_wanted_(); }
+  void note_dir_changed(const char *dir) {
+    if (this->change_feed_wanted_())
+      this->note_dir_changed_(dir);
+  }
+  void note_dir_changed(const std::string &dir) {
+    if (this->change_feed_wanted_())
+      this->note_dir_changed_(dir);
+  }
   // Notes the parent directory of `path` ("" -- the roots level -- for a top-level path).
-  void note_parent_changed(const std::string &path);
-  uint32_t change_seq() const { return this->change_seq_; }
-  const DirChange &dir_change(size_t index) const { return this->dir_changes_[index]; }
+  void note_parent_changed(const char *path) {
+    if (this->change_feed_wanted_())
+      this->note_parent_changed_(path);
+  }
+  void note_parent_changed(const std::string &path) {
+    if (this->change_feed_wanted_())
+      this->note_parent_changed_(path);
+  }
+  uint32_t change_seq() const { return this->change_feed_ != nullptr ? this->change_feed_->seq : 0; }
+  const DirChange &dir_change(size_t index) const;
   // Fired by note_dir_changed() with the (normalized) directory, on the main loop: for a consumer
   // that reacts at once (a viewer following a file) instead of reading the feed later.
   template<typename F> void add_on_dir_changed_callback(F &&cb) { this->on_dir_changed_.add(std::forward<F>(cb)); }
-#endif
 
  protected:
-  // Copies the currently registered entries into `out` (which must hold STORAGE_MAX_DEVICES
-  // pointers) and returns how many were written -- the snapshot the for_each* walkers iterate.
-  size_t snapshot_(Storage **out) const;
+  struct ChangeFeed {
+    DirChange entries[DIR_CHANGES_SIZE]{};
+    size_t next{0};
+    uint32_t seq{0};
+    uint8_t users{0};
+  };
+  bool change_feed_wanted_() const { return this->change_feed_ != nullptr || !this->on_dir_changed_.empty(); }
+  void note_dir_changed_(const std::string &dir);
+  void note_parent_changed_(const std::string &path);
 
-  // Single allocation at set_device_count() -- no realloc machinery
-  FixedVector<Storage *> storages_;
+  std::vector<Storage *> snapshot_() const;
+
+  std::vector<Storage *> storages_;
   // Guards storages_ against the one cross-thread pattern: the worker task reads via is_registered()
   // (per-chunk cancellation check) while the main loop mutates via register/unregister. All other
   // accessors (for_each*, size/get, resolve_path) are main-loop-only and need no lock.
@@ -630,21 +684,26 @@ class StorageRegistry : public Component {
   LazyCallbackManager<void(Storage *)> on_registered_;
   LazyCallbackManager<void(Storage *)> on_unregistered_;
   LazyCallbackManager<void(Storage *)> on_quiesce_;
-#ifdef USE_STORAGE_CHANGE_FEED
+  LazyCallbackManager<void()> on_scans_done_;
+  uint8_t removable_scans_{0};
   LazyCallbackManager<void(const std::string &)> on_dir_changed_;
-#endif
 
   uint64_t max_blocking_transfer_size_{0};  // 0 = unlimited
   bool move_fallback_copy_{true};
 
-#ifdef USE_STORAGE_CHANGE_FEED
-  DirChange dir_changes_[DIR_CHANGES_SIZE]{};
-  size_t dir_changes_next_{0};
-  uint32_t change_seq_{0};
-#endif
+  ChangeFeed *change_feed_{nullptr};
 };
 
 extern StorageRegistry *global_storage_registry;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+struct FlashChipNote {
+  const void *chip;
+  bool task_safe;
+  FlashChipNote *next;
+};
+void note_flash_chip(FlashChipNote *note);
+void forget_flash_chip(FlashChipNote *note);
+bool flash_chip_task_safe(const void *chip);
 
 //========================================================================
 // Free helper functions -- convenience wrappers over the Storage interfaces.

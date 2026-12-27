@@ -5,6 +5,10 @@
 #include "esphome/core/helpers.h"
 
 #if defined(USE_NETWORK) && !defined(USE_ZEPHYR) && !defined(USE_HOST)
+#if USE_ESP32 && defined(USE_WEBSERVER_AUTH)
+#include <cstring>
+#include "esphome/core/log.h"
+#endif
 
 namespace esphome::web_server_base {
 
@@ -48,9 +52,35 @@ static bool __attribute__((noinline)) is_request_origin_allowed(AsyncWebServerRe
 
 namespace internal {
 
+#if USE_ESP32 && defined(USE_WEBSERVER_AUTH)
+enum AuthResult : uint8_t { AUTH_PASSED, AUTH_DENIED, AUTH_REFUSED };
+
+static AuthResult check_credentials(AsyncWebServerRequest *request, const Credentials &credentials) {
+  const bool entered = callback_call_enter != nullptr && callback_call_enter();
+  AuthResult result = AUTH_PASSED;
+  if (credentials.refused) {
+    result = AUTH_REFUSED;
+  } else if (credentials.is_set() && !request->authenticate(credentials.username(), credentials.password())) {
+    result = AUTH_DENIED;
+  }
+  if (entered)
+    callback_call_leave();
+  return result;
+}
+#endif
+
 bool GuardMiddlewareHandler::check_auth_(AsyncWebServerRequest *request) {
 #ifdef USE_WEBSERVER_AUTH
   const Credentials &credentials = global_web_server_base->credentials_;
+#if USE_ESP32
+  const AuthResult result = check_credentials(request, credentials);
+  if (result == AUTH_REFUSED) {
+    request->send(500);
+  } else if (result == AUTH_DENIED) {
+    request->requestAuthentication();
+  }
+  return result == AUTH_PASSED;
+#else
   if (!credentials.is_set())
     return true;
   // The scheme is chosen at build time (USE_WEBSERVER_AUTH_DIGEST); the unused path is
@@ -87,6 +117,7 @@ bool GuardMiddlewareHandler::check_auth_(AsyncWebServerRequest *request) {
 #endif
   }
   return success;
+#endif
 #else
   return true;
 #endif
@@ -145,22 +176,114 @@ void GuardMiddlewareHandler::handleBody(AsyncWebServerRequest *request, uint8_t 
 }  // namespace internal
 
 void WebServerBase::add_handler(AsyncWebHandler *handler) {
-  this->add_handler_without_auth(new internal::GuardMiddlewareHandler(handler));
+  this->add_handler_(new internal::GuardMiddlewareHandler(handler), handler);
 }
 
-void WebServerBase::add_handler_without_auth(AsyncWebHandler *handler) {
-  if (this->server_ == nullptr) {
-#ifdef USE_WEBSERVER_BASE_PENDING_HANDLER
-    if (this->pending_handler_ == nullptr) {
-      this->pending_handler_ = handler;
-      return;
-    }
-#endif
-    // Nowhere for it to wait: create the server now, after the waiting handler to keep the order
-    this->create_server_();
+void WebServerBase::add_handler_without_auth(AsyncWebHandler *handler) { this->add_handler_(handler, handler); }
+
+void WebServerBase::add_handler_(AsyncWebHandler *entry, AsyncWebHandler *handler) {
+  this->handlers_.push_back(entry);
+  if (this->server_ != nullptr) {
+    this->server_->addHandler(entry);
   }
-  this->server_->addHandler(handler);
+#if USE_ESP32
+  note_registration(&WebServerBase::undo_handler_, this, entry, handler);
+#endif
 }
+
+bool WebServerBase::has_handler(const AsyncWebHandler *handler) const {
+  for (const AsyncWebHandler *entry : this->handlers_) {
+    if (entry == handler)
+      return true;
+#if USE_ESP32
+    if (entry->wrapped() == handler)
+      return true;
+#endif
+  }
+  return false;
+}
+
+#if USE_ESP32
+#ifdef USE_WEBSERVER_AUTH
+static const char *const TAG = "web_server_base";
+
+void WebServerBase::store_auth_(const char *username, const char *password, bool reset) {
+  if (username == nullptr)
+    username = "";
+  if (password == nullptr)
+    password = "";
+  const size_t username_len = strlen(username);
+  const size_t password_len = strlen(password);
+  RAMAllocator<char> allocator(heap_caps_get_total_size(MALLOC_CAP_SPIRAM) != 0 ? RAMAllocator<char>::ALLOC_EXTERNAL
+                                                                                 : RAMAllocator<char>::ALLOC_INTERNAL);
+  char *block = nullptr;
+  bool failed = false;
+  if (username_len + password_len != 0) {
+    if (username_len + password_len + 2 <= UINT16_MAX)
+      block = allocator.allocate(username_len + password_len + 2);
+    if (block == nullptr) {
+      failed = true;
+      ESP_LOGE(TAG, "Credentials not stored (%u bytes), every request is refused",
+               static_cast<unsigned>(username_len + password_len + 2));
+    } else {
+      memcpy(block, username, username_len + 1);
+      memcpy(block + username_len + 1, password, password_len + 1);
+    }
+  }
+  if (callback_change_begin != nullptr)
+    callback_change_begin(true);
+  char *old = this->credentials_.block;
+  this->credentials_.block = block;
+  this->credentials_.password_at = block != nullptr ? static_cast<uint16_t>(username_len + 1) : 0;
+  this->credentials_.refused = failed || (!reset && this->credentials_.refused);
+  if (callback_change_end != nullptr)
+    callback_change_end();
+  if (old != nullptr)
+    allocator.deallocate(old, 0);
+}
+#endif
+
+void WebServerBase::undo_handler_(void *target, void *first, void *second) {
+  auto *self = static_cast<WebServerBase *>(target);
+  auto *handler = static_cast<AsyncWebHandler *>(second);
+  self->remove_handler(handler);
+  if (self->handler_busy(handler))
+    retry_registration_undo();
+}
+
+void WebServerBase::remove_handler(AsyncWebHandler *handler) {
+  if (callback_change_begin == nullptr)
+    return;
+  for (size_t i = 0; i < this->handlers_.size();) {
+    AsyncWebHandler *entry = this->handlers_[i];
+    if (entry != handler && entry->wrapped() != handler) {
+      i++;
+      continue;
+    }
+    if (this->server_ != nullptr)
+      this->server_->removeHandler(entry);
+    if (entry != handler && entry->in_use()) {
+      i++;
+      continue;
+    }
+    this->handlers_.erase(this->handlers_.begin() + i);
+    if (entry != handler)
+      delete entry;
+  }
+}
+
+bool WebServerBase::handler_busy(const AsyncWebHandler *handler) const {
+  if (callback_change_begin == nullptr)
+    return false;
+  if (handler->in_use())
+    return true;
+  for (const AsyncWebHandler *entry : this->handlers_) {
+    if (entry->wrapped() == handler && entry->in_use())
+      return true;
+  }
+  return false;
+}
+#endif
 
 void WebServerBase::create_server_() {
   this->server_ = new AsyncWebServer(this->port_);

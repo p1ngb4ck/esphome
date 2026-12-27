@@ -12,6 +12,9 @@ namespace esphome::web_server {
 class WebServerOTAComponent final : public AsyncWebHandler, public ota::OTAComponent {
  public:
   void setup() override;
+#ifdef USE_ESP32
+  bool teardown() override;
+#endif
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 

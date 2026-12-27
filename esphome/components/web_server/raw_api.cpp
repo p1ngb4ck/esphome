@@ -21,9 +21,16 @@ static const char *const TAG = "web_server.raw_api";
 // that the per-hop overhead does not dominate.
 static constexpr size_t RAW_API_CHUNK = 1024;
 
-void WebServerRawApi::setup() {
-  this->op_done_ = xSemaphoreCreateBinary();
-  this->base_->add_handler(this);
+void WebServerRawApi::setup() { this->base_->add_handler(this); }
+
+bool WebServerRawApi::teardown() {
+  if (callback_change_begin == nullptr)
+    return true;
+  this->base_->remove_handler(this);
+  this->run_loop_ops_();
+  if (this->rebooting_)
+    return true;
+  return !this->base_->handler_busy(this) && this->pending_jobs_ == 0;
 }
 
 void WebServerRawApi::dump_config() {
@@ -34,19 +41,49 @@ void WebServerRawApi::dump_config() {
 }
 
 bool WebServerRawApi::run_on_loop_(std::function<void()> &&op, uint32_t timeout_ms) {
-  SemaphoreHandle_t done = this->op_done_;
-  this->defer([op = std::move(op), done]() {
-    op();
-    xSemaphoreGive(done);
-  });
+  LoopOp node{&op, xTaskGetCurrentTaskHandle(), {false}, this->loop_ops_.load()};
+  while (!this->loop_ops_.compare_exchange_weak(node.next, &node)) {
+  }
+  this->defer([this]() { this->run_loop_ops_(); });
   // Wait WITHOUT a deadline -- same defect and same fix as the file API's marshaller: every
   // op captures references into this handler's stack frame, so a timed-out wait returned
-  // into a frame the still-queued op would later write through. Sliced re-take only so a
-  // long op (a whole-chip erase) is a visible wait, never an abandonment.
+  // into a frame the still-queued op would later write through.
   (void) timeout_ms;
-  while (xSemaphoreTake(done, pdMS_TO_TICKS(1000)) != pdTRUE) {
-  }
+  do {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  } while (!node.done.load());
   return true;
+}
+
+void WebServerRawApi::run_loop_ops_() {
+  LoopOp *node = this->loop_ops_.exchange(nullptr);
+  while (node != nullptr) {
+    LoopOp *next = node->next;
+    (*node->op)();
+    const TaskHandle_t waiter = node->waiter;
+    node->done.store(true);
+    xTaskNotifyGive(waiter);
+    node = next;
+  }
+}
+
+storage::StorageError WebServerRawApi::worker_await_(
+    std::function<storage::StorageError(storage::CompletionCallback)> &&call) {
+  StaticSemaphore_t buffer;
+  SemaphoreHandle_t done = xSemaphoreCreateBinaryStatic(&buffer);
+  storage::StorageError result = storage::StorageError::STORAGE_ERROR_OK;
+  this->defer([call = std::move(call), done, &result]() {
+    storage::StorageError rej = call([done, &result](storage::StorageError e) {
+      result = e;
+      xSemaphoreGive(done);
+    });
+    if (rej != storage::StorageError::STORAGE_ERROR_OK) {
+      result = rej;
+      xSemaphoreGive(done);
+    }
+  });
+  xSemaphoreTake(done, portMAX_DELAY);
+  return result;
 }
 
 static void append_json_escaped(std::string &out, const char *s) {
@@ -100,10 +137,30 @@ storage::RawStorage *WebServerRawApi::find_device_(AsyncWebServerRequest *reques
   return ctx.found;
 }
 
+static const char *const NO_DEVICE = "{\"error\":\"no such device\"}";
+
+// Main loop, in every step that uses a found device: it may be deleted
+static bool device_present(const storage::RawStorage *device) {
+  return storage::global_storage_registry != nullptr && storage::global_storage_registry->is_registered(device);
+}
+
+static const char *write_error(storage::StorageError err) {
+  return err == storage::StorageError::STORAGE_ERROR_NOT_FOUND ? "no such device" : storage::error_to_string(err);
+}
+
 bool WebServerRawApi::parse_range_(AsyncWebServerRequest *request, storage::RawStorage *device, uint64_t *address,
                                    uint64_t *size) {
   storage::RawGeometry geo;
-  this->run_on_loop_([device, &geo]() { device->get_raw_geometry(&geo); });
+  bool present = false;
+  this->run_on_loop_([device, &geo, &present]() {
+    present = device_present(device);
+    if (present)
+      device->get_raw_geometry(&geo);
+  });
+  if (!present) {
+    request->send(404, "application/json", NO_DEVICE);
+    return false;
+  }
 
   auto *all = request->getParam("all");
   if (all != nullptr && all->value() == "1") {
@@ -114,13 +171,14 @@ bool WebServerRawApi::parse_range_(AsyncWebServerRequest *request, storage::RawS
 
   auto *addr_param = request->getParam("address");
   auto *size_param = request->getParam("size");
-  if (size_param == nullptr)
-    return false;
   *address = addr_param != nullptr ? strtoull(addr_param->value().c_str(), nullptr, 0) : 0;
-  *size = strtoull(size_param->value().c_str(), nullptr, 0);
+  *size = size_param != nullptr ? strtoull(size_param->value().c_str(), nullptr, 0) : 0;
   // The device is the authority on its own bounds; reject rather than clamp, so a client never
   // silently gets a different range than it asked for.
-  return *size > 0 && *address < geo.capacity && *size <= geo.capacity - *address;
+  if (*size > 0 && *address < geo.capacity && *size <= geo.capacity - *address)
+    return true;
+  request->send(400, "application/json", "{\"error\":\"bad or out-of-bounds range\"}");
+  return false;
 }
 
 void WebServerRawApi::handle_devices_(AsyncWebServerRequest *request) {
@@ -293,7 +351,7 @@ void WebServerRawApi::handle_job_(AsyncWebServerRequest *request) {
 // answers {"job":N} -- the browser polls /files/job like it does for copy/move. Submission
 // itself touches only the worker's pool and runs marshalled on the main loop.
 void WebServerRawApi::submit_and_answer_(
-    AsyncWebServerRequest *request,
+    AsyncWebServerRequest *request, storage::RawStorage *device,
     std::function<storage::StorageError(storage::TransferJob *, storage::CompletionCallback &&)> &&submit) {
   if (storage::global_storage_worker == nullptr) {
     request->send(501, "application/json", "{\"error\":\"no storage worker\"}");
@@ -301,7 +359,11 @@ void WebServerRawApi::submit_and_answer_(
   }
   storage::TransferJob job = storage::INVALID_TRANSFER_JOB;
   storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
-  this->run_on_loop_([this, &submit, &job, &err]() {
+  bool present = false;
+  this->run_on_loop_([this, device, &present, &submit, &job, &err]() {
+    present = device_present(device);
+    if (!present)
+      return;
     // The job id only exists after submission; the completion callback reads it through a
     // small heap slot filled right below -- safe because submission and completion both run
     // on the main loop, strictly in that order (same pattern as the file API's copy/move).
@@ -309,13 +371,19 @@ void WebServerRawApi::submit_and_answer_(
     err = submit(&job, [this, job_slot](storage::StorageError result) {
       this->cache_job_result_(*job_slot, result);
       delete job_slot;  // NOLINT(cppcoreguidelines-owning-memory)
+      this->pending_jobs_--;
     });
     if (err != storage::StorageError::STORAGE_ERROR_OK) {
       delete job_slot;  // NOLINT(cppcoreguidelines-owning-memory) -- callback will not fire
     } else {
       *job_slot = job;
+      this->pending_jobs_++;
     }
   });
+  if (!present) {
+    request->send(404, "application/json", NO_DEVICE);
+    return;
+  }
   if (err != storage::StorageError::STORAGE_ERROR_OK) {
     char ebuf[96];
     snprintf(ebuf, sizeof(ebuf), "{\"error\":\"%s\"}", storage::error_to_string(err));
@@ -330,21 +398,20 @@ void WebServerRawApi::submit_and_answer_(
 void WebServerRawApi::handle_read_(AsyncWebServerRequest *request) {
   storage::RawStorage *device = this->find_device_(request);
   if (device == nullptr) {
-    request->send(404, "application/json", "{\"error\":\"no such device\"}");
+    request->send(404, "application/json", NO_DEVICE);
     return;
   }
   uint64_t address = 0, size = 0;
-  if (!this->parse_range_(request, device, &address, &size)) {
-    request->send(400, "application/json", "{\"error\":\"bad or out-of-bounds range\"}");
+  if (!this->parse_range_(request, device, &address, &size))
     return;
-  }
 
   // to_path: the node reads into a file itself; nothing streams to the client.
   if (auto *to_path = request->getParam("to_path")) {
     std::string to = to_path->value().c_str();
     bool overwrite = request->hasParam("overwrite");
     this->submit_and_answer_(
-        request, [device, address, size, to, overwrite](storage::TransferJob *job, storage::CompletionCallback &&done) {
+        request, device,
+        [device, address, size, to, overwrite](storage::TransferJob *job, storage::CompletionCallback &&done) {
           const char *rel = nullptr;
           storage::PathStorage *ps = storage::global_storage_registry != nullptr
                                          ? storage::global_storage_registry->resolve_path(to.c_str(), &rel)
@@ -372,8 +439,10 @@ void WebServerRawApi::handle_read_(AsyncWebServerRequest *request) {
     storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
     // One main-loop hop per chunk: the drivers are main-loop-only, and a raw read is far too
     // fast for that to matter at these sizes.
-    bool loop_ok = this->run_on_loop_(
-        [device, address, offset, buf, want, &got, &err]() { err = device->read(address + offset, buf, want, &got); });
+    bool loop_ok = this->run_on_loop_([device, address, offset, buf, want, &got, &err]() {
+      err = device_present(device) ? device->read(address + offset, buf, want, &got)
+                                   : storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    });
     if (!loop_ok || err != storage::StorageError::STORAGE_ERROR_OK || got == 0) {
       ESP_LOGW(TAG, "read failed at 0x%08" PRIX32 " (%s)", (uint32_t) (address + offset),
                storage::error_to_string(err));
@@ -396,14 +465,12 @@ void WebServerRawApi::handle_erase_(AsyncWebServerRequest *request) {
   }
   storage::RawStorage *device = this->find_device_(request);
   if (device == nullptr) {
-    request->send(404, "application/json", "{\"error\":\"no such device\"}");
+    request->send(404, "application/json", NO_DEVICE);
     return;
   }
   uint64_t address = 0, size = 0;
-  if (!this->parse_range_(request, device, &address, &size)) {
-    request->send(400, "application/json", "{\"error\":\"bad or out-of-bounds range\"}");
+  if (!this->parse_range_(request, device, &address, &size))
     return;
-  }
 
   // Opt-out from the whole-chip fast path: ?sliced=1 forces the block-at-a-time erase even when
   // a single chip erase would be eligible (full span on a task-safe device). Lets the browser
@@ -412,8 +479,8 @@ void WebServerRawApi::handle_erase_(AsyncWebServerRequest *request) {
   auto *sliced = request->getParam("sliced");
   const bool force_sliced = sliced != nullptr && sliced->value() == "1";
 
-  this->submit_and_answer_(request, [device, address, size, force_sliced](storage::TransferJob *job,
-                                                                          storage::CompletionCallback &&done) {
+  this->submit_and_answer_(request, device, [device, address, size, force_sliced](storage::TransferJob *job,
+                                                                                  storage::CompletionCallback &&done) {
     return storage::global_storage_worker->async_raw_erase(device, address, size, std::move(done), job, force_sliced);
   });
 }
@@ -450,7 +517,7 @@ void WebServerRawApi::handleRequest(AsyncWebServerRequest *request) {
       if (auto *from_path = request->getParam("from_path")) {
         storage::RawStorage *device = this->find_device_(request);
         if (device == nullptr) {
-          request->send(404, "application/json", "{\"error\":\"no such device\"}");
+          request->send(404, "application/json", NO_DEVICE);
           return;
         }
         auto *addr_param = request->getParam("address");
@@ -462,8 +529,8 @@ void WebServerRawApi::handleRequest(AsyncWebServerRequest *request) {
         uint8_t verify_passes = 1;
         if (auto *vp = request->getParam("verify"))
           verify_passes = static_cast<uint8_t>(strtoul(vp->value().c_str(), nullptr, 10));
-        this->submit_and_answer_(request, [device, address, from, erase_first, verify_passes](
-                                              storage::TransferJob *job, storage::CompletionCallback &&done) {
+        this->submit_and_answer_(request, device, [device, address, from, erase_first, verify_passes](
+                                                      storage::TransferJob *job, storage::CompletionCallback &&done) {
           const char *rel = nullptr;
           storage::PathStorage *ps = storage::global_storage_registry != nullptr
                                          ? storage::global_storage_registry->resolve_path(from.c_str(), &rel)
@@ -479,6 +546,14 @@ void WebServerRawApi::handleRequest(AsyncWebServerRequest *request) {
         return;
       }
       // Otherwise the body handler did the work; report its outcome.
+      if (const AsyncWebServerRequest *owner = this->write_request_.load(); owner != request) {
+        if (owner != nullptr || request->contentLength() != 0) {
+          request->send(503, "application/json", "{\"error\":\"busy\"}");
+        } else {
+          request->send(200, "application/json", "{\"written\":0}");
+        }
+        return;
+      }
       if (this->write_.failed) {
         char buf[96];
         snprintf(buf, sizeof(buf), "{\"error\":\"%s\"}", this->write_.error != nullptr ? this->write_.error : "failed");
@@ -488,7 +563,6 @@ void WebServerRawApi::handleRequest(AsyncWebServerRequest *request) {
         snprintf(buf, sizeof(buf), "{\"written\":%" PRIu64 "}", this->write_.written);
         request->send(200, "application/json", buf);
       }
-      this->write_ = WriteState{};
       return;
     }
     if (strcmp(tail, "verify") == 0) {
@@ -496,7 +570,7 @@ void WebServerRawApi::handleRequest(AsyncWebServerRequest *request) {
       if (auto *from_path = request->getParam("from_path")) {
         storage::RawStorage *device = this->find_device_(request);
         if (device == nullptr) {
-          request->send(404, "application/json", "{\"error\":\"no such device\"}");
+          request->send(404, "application/json", NO_DEVICE);
           return;
         }
         auto *addr_param = request->getParam("address");
@@ -505,8 +579,8 @@ void WebServerRawApi::handleRequest(AsyncWebServerRequest *request) {
         uint8_t verify_passes = 1;
         if (auto *vp = request->getParam("passes"))
           verify_passes = static_cast<uint8_t>(strtoul(vp->value().c_str(), nullptr, 10));
-        this->submit_and_answer_(request, [device, address, from, verify_passes](storage::TransferJob *job,
-                                                                                 storage::CompletionCallback &&done) {
+        this->submit_and_answer_(request, device, [device, address, from, verify_passes](
+                                                      storage::TransferJob *job, storage::CompletionCallback &&done) {
           const char *rel = nullptr;
           storage::PathStorage *ps = storage::global_storage_registry != nullptr
                                          ? storage::global_storage_registry->resolve_path(from.c_str(), &rel)
@@ -533,8 +607,11 @@ void WebServerRawApi::handleBody(AsyncWebServerRequest *request, uint8_t *data, 
     return;
 
   if (index == 0) {
+    const AsyncWebServerRequest *idle = nullptr;
+    if (!this->write_request_.compare_exchange_strong(idle, request))
+      return;
+    request->onDisconnect([this]() { this->write_request_.store(nullptr); });
     this->write_ = WriteState{};
-    this->write_.active = true;
     this->write_.device = this->find_device_(request);
     if (this->write_.device == nullptr) {
       this->write_.failed = true;
@@ -546,7 +623,17 @@ void WebServerRawApi::handleBody(AsyncWebServerRequest *request, uint8_t *data, 
 
     storage::RawGeometry geo;
     storage::RawStorage *device = this->write_.device;
-    this->run_on_loop_([device, &geo]() { device->get_raw_geometry(&geo); });
+    bool present = false;
+    this->run_on_loop_([device, &geo, &present]() {
+      present = device_present(device);
+      if (present)
+        device->get_raw_geometry(&geo);
+    });
+    if (!present) {
+      this->write_.failed = true;
+      this->write_.error = "no such device";
+      return;
+    }
     if (this->write_.address >= geo.capacity || total > geo.capacity - this->write_.address) {
       this->write_.failed = true;
       this->write_.error = "out of bounds";
@@ -565,37 +652,36 @@ void WebServerRawApi::handleBody(AsyncWebServerRequest *request, uint8_t *data, 
       uint64_t erase_len = total;
       if ((erase_len % geo.erase_sector) != 0)
         erase_len += geo.erase_sector - (erase_len % geo.erase_sector);
-      storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
       uint64_t addr = this->write_.address;
-      this->run_on_loop_([device, addr, erase_len, &err]() { err = device->erase(addr, erase_len); }, 120000);
+      storage::StorageError err = this->worker_await_([device, addr, erase_len](storage::CompletionCallback cb) {
+        if (!device_present(device))
+          return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+        return storage::global_storage_worker->async_raw_erase(device, addr, erase_len, std::move(cb));
+      });
       if (err != storage::StorageError::STORAGE_ERROR_OK) {
         this->write_.failed = true;
-        this->write_.error = storage::error_to_string(err);
+        this->write_.error = write_error(err);
         return;
       }
     }
   }
 
-  if (!this->write_.active || this->write_.failed)
+  if (this->write_request_.load() != request || this->write_.failed)
     return;
 
   storage::RawStorage *device = this->write_.device;
   uint64_t at = this->write_.address + index;
-  size_t done = 0;
-  while (done < len && !this->write_.failed) {
-    size_t written = 0;
-    storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
-    bool loop_ok = this->run_on_loop_([device, at, data, done, len, &written, &err]() {
-      err = device->write(at + done, data + done, len - done, &written);
-    });
-    if (!loop_ok || err != storage::StorageError::STORAGE_ERROR_OK || written == 0) {
-      this->write_.failed = true;
-      this->write_.error = loop_ok ? storage::error_to_string(err) : "device busy";
-      return;
-    }
-    done += written;
+  storage::StorageError err = this->worker_await_([device, at, data, len](storage::CompletionCallback cb) {
+    if (!device_present(device))
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_raw_write_buffer(device, at, data, len, false, std::move(cb));
+  });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    this->write_.failed = true;
+    this->write_.error = write_error(err);
+    return;
   }
-  this->write_.written += done;
+  this->write_.written += len;
 }
 
 }  // namespace esphome::web_server

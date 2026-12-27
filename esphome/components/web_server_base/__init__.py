@@ -4,9 +4,10 @@ from pathlib import Path
 import esphome.codegen as cg
 from esphome.config_helpers import filter_source_files_from_platform
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, PlatformFramework
+from esphome.const import CONF_AUTH, CONF_ID, CONF_TYPE, PlatformFramework
 from esphome.core import CORE, core_data_accessor, coroutine_with_priority
 from esphome.coroutine import CoroPriority
+import esphome.final_validate as fv
 from esphome.helpers import copy_file_if_changed
 from esphome.types import ConfigType
 
@@ -98,6 +99,31 @@ CONFIG_SCHEMA = cv.All(
     _consume_web_server_base_sockets,
 )
 
+KEY_SERVER_DEFINES = "web_server_base_server_defines"
+
+
+def _final_validate(config: ConfigType) -> ConfigType:
+    full = fv.full_config.get()
+    defines: list[str] = []
+    web_server = full.get("web_server")
+    if isinstance(web_server, dict):
+        origins = web_server.get("allowed_origins", [])
+        if "*" in origins:
+            defines.append("USE_WEBSERVER_ALLOW_ANY_ORIGIN")
+        elif origins:
+            defines.append("USE_WEBSERVER_ALLOWED_ORIGINS")
+        if (auth := web_server.get(CONF_AUTH)) is not None:
+            defines.append("USE_WEBSERVER_AUTH")
+            if auth.get(CONF_TYPE) == "digest":
+                defines.append("USE_WEBSERVER_AUTH_DIGEST")
+    if "web_file_api" in full:
+        defines.append("USE_WEBSERVER_FILE_API")
+    CORE.data[KEY_SERVER_DEFINES] = defines
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
 
 @coroutine_with_priority(CoroPriority.WEB_SERVER_BASE)
 async def to_code(config: ConfigType) -> None:
@@ -107,6 +133,12 @@ async def to_code(config: ConfigType) -> None:
     # Default headers added in init(): web_server_idf's StaticVector, or the library's DefaultHeaders
     cg.add_define("WEB_SERVER_DEFAULT_HEADERS_COUNT", 1)
     if CORE.is_esp32:
+        for define in CORE.data.get(KEY_SERVER_DEFINES, ()):
+            cg.add_define(define)
+        if "USE_WEBSERVER_FILE_API" in CORE.data.get(KEY_SERVER_DEFINES, ()):
+            from esphome.components.esp32 import add_idf_component
+
+            add_idf_component(name="zorxx/multipart-parser", ref="1.0.1")
         return
 
     # ESP32 uses IDF web server (early return above), so this is for other Arduino platforms

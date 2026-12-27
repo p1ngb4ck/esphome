@@ -361,9 +361,7 @@ void IsoMounter::finished_(IsoImageStorage *image, StorageError err) {
   }
   ESP_LOGI(TAG, "'%s' mounted at '%s' ('%s', %u index bytes)", image->image_path(), image->get_mount_path(),
            image->index().label(), static_cast<unsigned>(image->index().bytes()));
-#ifdef USE_STORAGE_CHANGE_FEED
   global_storage_registry->note_dir_changed("");
-#endif
 }
 
 StorageError IsoMounter::unmount(const char *path) {
@@ -385,9 +383,7 @@ StorageError IsoMounter::unmount(IsoImageStorage *image) {
   global_storage_registry->unregister_storage(image);
   image->release();
   this->slots_[slot] = nullptr;
-#ifdef USE_STORAGE_CHANGE_FEED
   global_storage_registry->note_dir_changed("");
-#endif
   ESP_LOGI(TAG, "'%s' unmounted from '%s'", image->image_path(), image->get_mount_path());
   this->destroy_later_(image);
   return StorageError::STORAGE_ERROR_OK;

@@ -45,9 +45,14 @@ beyond what they state. `.ai/storage-interface.md` maps the drivers, their capab
   `FilesystemStorage` (open / read / read_dma / write / seek / tell / sync), `NetworkStorage` (connect / disconnect /
   read_chunk / write_chunk / truncate, `write_done()` when a written file is complete), `OpticalStorage`
   (read-only, `is_emulated()`, `has_medium()`).
-- `StorageRegistry`: `size()` / `get(i)`, `for_each*`, `resolve_path`, `build_path`, registered / unregistered /
+- `StorageRegistry`: a list that grows when a storage registers and shrinks when it unregisters (one pointer each;
+  runtime storages such as network shares never meet a full registry; `set_device_count()` only reserves the build's
+  count); the `for_each*` walks run over a copy of the list taken at the call. `size()` / `get(i)`, `for_each*`,
+  `resolve_path`, `build_path`, registered / unregistered /
   quiesce callbacks, the change feed (`note_dir_changed`, `note_parent_changed`, `change_seq`, `dir_change`; an
-  8-entry ring, `USE_STORAGE_CHANGE_FEED`) - a UI notes its own blocking changes there.
+  8-entry ring that exists at run time only: a user takes it with `change_feed_acquire()`, it is freed with its
+  last user's `change_feed_release()`; without a user and without a dir-changed listener a note does nothing,
+  `change_feed_wanted()` tells a caller before it builds a path) - a UI notes its own blocking changes there.
 - Free helpers: `exists`, `file_size`, `alloc_dma_capable`, `read_file` / `write_file` / `append_file`, `copy` /
   `move`, `remove_recursive`.
 
@@ -81,11 +86,14 @@ without callback: `NOT_READY` = pool full (`max_pending`), `INVALID_ARGS` = path
 ## TransferBuffer (transfer_buffer.h)
 
 `global_transfer_buffer->try_acquire(need)` / `release()`: one owner at a time, PSRAM, DMA-capable on the ESP32-P4.
-`nullptr` means "stream in chunks instead", never an error. Borrow it for one operation and give it back.
+`nullptr` means "stream in chunks instead", never an error. Borrow it for one operation and give it back: the memory
+exists only between the two calls.
 
 ## Writing a driver
 
 Derive from the matching class (`FilesystemStorage`, `NetworkStorage`, `RawStorage`, ...), register in `setup()`,
 call `request_storage_device()` (and `request_storage_worker()` when the driver uses the worker) in `to_code()`,
 report capabilities honestly (`IO_TASK_SAFE` only when the driver can be entered from the worker task), register
-the mount path for the FAT volume count. Unregister when the medium goes away.
+the mount path for the FAT volume count. Unregister when the medium goes away. A storage made at run time (a network
+share of network_shares) registers when it is made and unregisters before it is destroyed; its mount point must fit
+`STORAGE_VFS_PATH_MAX - STORAGE_PATH_MAX - 1` characters (network_shares refuses a longer one).

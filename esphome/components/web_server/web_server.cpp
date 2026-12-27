@@ -1,4 +1,5 @@
 #include "web_server.h"
+#include "web_tabs.h"
 
 #include <algorithm>
 #ifdef USE_WEBSERVER
@@ -26,6 +27,15 @@
 #ifdef USE_LOGGER
 #include "esphome/components/logger/logger.h"
 #endif
+#if defined(USE_WEBSERVER_MDNS_RUNTIME) && defined(USE_MDNS) && defined(USE_WEBSERVER_PORT)
+#include "esphome/components/mdns/mdns_runtime.h"
+#endif
+#ifdef USE_WEBSERVER_CERT_STORE
+#include "esphome/components/cert_store/cert_store.h"
+#endif
+#ifdef USE_ESP32
+#include <cstring>
+#endif
 
 #ifdef USE_CLIMATE
 #include "esphome/components/climate/climate.h"
@@ -46,7 +56,7 @@
 #include "esphome/components/radio_frequency/radio_frequency.h"
 #endif
 
-#ifdef USE_WEBSERVER_CAPTIVE
+#if defined(USE_WEBSERVER_CAPTIVE) && !defined(USE_ESP32)
 #include "esphome/components/wifi/wifi_component.h"
 #endif
 
@@ -187,6 +197,8 @@ EntityMatchResult UrlMatch::match_entity(EntityBase *entity) const {
   // Internal entities are unreachable by URL unless include_internal is set, as with the native API and MQTT.
   if (!this->include_internal && entity->is_internal())
     return result;
+  if ((global_entity_settings.off(entity) & ENTITY_WEB_OFF) != 0)
+    return result;
 
 #ifdef USE_DEVICES
   Device *entity_device = entity->get_device();
@@ -249,9 +261,30 @@ json::SerializationBuffer<> WebServer::get_config_json() {
 }
 
 void WebServer::setup() {
+  global_entity_settings.sign_on(ENTITY_WEB_OFF, this->publish_all_entities_);
   this->base_->init();
+  note_registration(
+      [](void *base, void *, void *) { static_cast<web_server_base::WebServerBase *>(base)->release(); }, this->base_,
+      this, nullptr);
+  webserver_port_hook = []() -> uint16_t { return USE_WEBSERVER_PORT; };
+  note_registration([](void *, void *, void *) { webserver_port_hook = nullptr; }, this, this, nullptr);
+#if defined(USE_ESP32) && defined(USE_WEBSERVER_AUTH)
+  note_registration(
+      [](void *base, void *, void *) { static_cast<web_server_base::WebServerBase *>(base)->clear_auth(); },
+      this->base_, this, nullptr);
+#endif
+#if defined(USE_WEBSERVER_MDNS_RUNTIME) && defined(USE_MDNS) && defined(USE_WEBSERVER_PORT)
+  if (mdns::add_runtime_service("_http", "_tcp", USE_WEBSERVER_PORT, nullptr, 0)) {
+    note_registration([](void *, void *, void *) { mdns::remove_runtime_service("_http", "_tcp"); }, this, this,
+                      nullptr);
+  }
+#endif
 #ifdef USE_ESP32
   App.add_on_entities_changed_callback([this]() { this->defer("relist", [this]() { this->events_.relist(); }); });
+  App.add_on_entity_event_callback([this](const char *, EntityBase *entity, bool added) {
+    if (!added)
+      this->events_.forget(entity);
+  });
 #endif
 
 #ifdef USE_LOGGER
@@ -260,11 +293,22 @@ void WebServer::setup() {
   }
 #endif
 
+#ifdef USE_WEBSERVER_SORTING
+  global_entity_settings.set_config_group(&WebServer::config_group_, this);
+#endif
+
   this->base_->add_handler(this);
 #ifdef USE_WEBSERVER_CAPTIVE
   // Not-found fallback (outside the auth middleware): the OS captive portal probes hit
   // arbitrary URLs and must get the redirect without credentials.
   this->base_->get_server()->onNotFound([this](AsyncWebServerRequest *request) { this->handle_not_found_(request); });
+#endif
+#ifdef USE_ESP32
+  if (App.packages_loaded()) {
+    this->tls_start_();
+  } else {
+    App.add_on_packages_loaded_callback([this]() { this->tls_start_(); });
+  }
 #endif
 }
 
@@ -274,6 +318,81 @@ void WebServer::send_ping_(uint32_t now) {
   size_t len = buf_append_printf(buf, sizeof(buf), 0, "{\"uptime\":%" PRIu32 "}", uptime_seconds());
   this->events_.try_send_nodefer(buf, len, ESPHOME_PSTR("ping"), now, 30000);
 }
+
+#ifdef USE_ESP32
+void WebServer::set_tls_certificate(const char *name) {
+  std::strncpy(this->tls_name_, name != nullptr ? name : "", sizeof(this->tls_name_) - 1);
+  this->tls_name_[sizeof(this->tls_name_) - 1] = '\0';
+}
+
+void WebServer::tls_start_() {
+#ifdef USE_WEBSERVER_CERT_STORE
+  if (this->cert_store_ == nullptr || this->tls_stopping_ || this->tls_reading_)
+    return;
+  if (this->tls_name_[0] == '\0') {
+    ESP_LOGE(TAG, "HTTPS: no certificate chosen");
+    return;
+  }
+  this->tls_read_(false);
+#endif
+}
+
+void WebServer::tls_release_() {
+#ifdef USE_WEBSERVER_CERT_STORE
+  cert_store::CertStore::free_pem(this->tls_cert_pem_);
+#endif
+  this->tls_cert_pem_ = nullptr;
+  this->tls_cert_len_ = 0;
+}
+
+#ifdef USE_WEBSERVER_CERT_STORE
+void WebServer::tls_read_(bool key) {
+  this->tls_reading_ = true;
+  this->cert_store_->read_pem(this->tls_name_, key ? cert_store::PemKind::KEY : cert_store::PemKind::CERT,
+                              [this, key](storage::StorageError err, char *pem, size_t len) {
+                                this->tls_loaded_(key, err == storage::StorageError::STORAGE_ERROR_OK && pem != nullptr,
+                                                  err == storage::StorageError::STORAGE_ERROR_NOT_READY, pem, len);
+                              });
+}
+
+void WebServer::tls_loaded_(bool key, bool ok, bool busy, char *pem, size_t len) {
+  this->tls_reading_ = false;
+  if (this->tls_stopping_) {
+    cert_store::CertStore::free_pem(pem);
+    this->tls_release_();
+    return;
+  }
+  if (busy) {
+    cert_store::CertStore::free_pem(pem);
+    this->cert_store_->when_idle(this, [this, key]() { this->tls_read_(key); });
+    return;
+  }
+  if (!ok) {
+    ESP_LOGE(TAG, "HTTPS: certificate '%s' not loaded", this->tls_name_);
+    cert_store::CertStore::free_pem(pem);
+    this->tls_release_();
+    return;
+  }
+  if (!key) {
+    this->tls_cert_pem_ = pem;
+    this->tls_cert_len_ = len;
+    this->tls_read_(true);
+    return;
+  }
+  AsyncWebServer *server = this->base_->get_server();
+  const bool started = server != nullptr && server->begin_tls(this->tls_cert_pem_, this->tls_cert_len_ + 1, pem,
+                                                              len + 1, this->tls_port_, this->tls_max_sessions_);
+  cert_store::CertStore::free_pem(pem);
+  this->tls_release_();
+  if (started) {
+    ESP_LOGI(TAG, "HTTPS on port %u", this->tls_port_);
+  } else {
+    ESP_LOGE(TAG, "HTTPS not started on port %u", this->tls_port_);
+  }
+}
+#endif
+#endif
+
 void WebServer::loop() {
   bool keep_looping = this->events_.loop();
   const uint32_t now = App.get_loop_component_start_time();
@@ -293,12 +412,60 @@ void WebServer::loop() {
     this->disable_loop();
 }
 
+#ifdef USE_ESP32
+bool WebServer::teardown() {
 #ifdef USE_WEBSERVER_CAPTIVE
+  if (global_web_server == this)
+    global_web_server = nullptr;
+#endif
+  if (callback_change_begin == nullptr)
+    return true;
+  this->tls_stopping_ = true;
+#ifdef USE_WEBSERVER_CERT_STORE
+  if (this->cert_store_ != nullptr)
+    this->cert_store_->cancel_idle(this);
+  if (this->tls_reading_ && package_stopping)
+    return false;
+#endif
+  this->tls_release_();
+  this->base_->remove_handler(this);
+#ifdef USE_WEBSERVER_TABS
+  this->serve_tab_request_();
+#endif
+  bool busy = this->base_->handler_busy(this);
+#ifdef USE_WEBSERVER_CAPTIVE
+  if (AsyncWebServer *server = this->base_->get_server(); server != nullptr) {
+    server->clear_not_found();
+    busy = busy || server->not_found_in_use();
+  }
+#endif
+  if (this->events_.close_all())
+    busy = true;
+  if (busy)
+    return false;
+  // After the event streams: a stopping server no longer runs their queued close
+  if (AsyncWebServer *server = this->base_->get_server(); server != nullptr && !server->stop_tls())
+    return false;
+  return this->base_->stop_server();
+}
+#endif
+
+#ifdef USE_WEBSERVER_CAPTIVE
+static network::IPAddress soft_ap_ip() {
+#ifdef USE_ESP32
+  if (network::wifi_addon == nullptr || network::wifi_addon->ap_address == nullptr)
+    return {};
+  return network::wifi_addon->ap_address();
+#else
+  return wifi::global_wifi_component->wifi_soft_ap_ip();
+#endif
+}
+
 void WebServer::start_captive() {
   // Avoid repeating the log and enable_loop on a second start
   if (this->dns_.is_running())
     return;
-  network::IPAddress ip = wifi::global_wifi_component->wifi_soft_ap_ip();
+  network::IPAddress ip = soft_ap_ip();
   char ip_buf[network::IP_ADDRESS_BUFFER_SIZE];
   if (!this->dns_.start(ip)) {
     ESP_LOGW(TAG, "AP mode: captive DNS failed to start; open http://%s/ manually", ip.str_to(ip_buf));
@@ -315,7 +482,7 @@ void WebServer::handle_not_found_(AsyncWebServerRequest *request) {
   // the interface resolves its /events and REST paths relative to the page URL.
   if (this->dns_.is_running() && request->method() == HTTP_GET) {
     char ip_buf[network::IP_ADDRESS_BUFFER_SIZE];
-    wifi::global_wifi_component->wifi_soft_ap_ip().str_to(ip_buf);
+    soft_ap_ip().str_to(ip_buf);
     // Captive mode requires port 80 (enforced at validation), so no port suffix
     char location[7 + network::IP_ADDRESS_BUFFER_SIZE + 1];
     buf_append_printf(location, sizeof(location), 0, "http://%s/", ip_buf);
@@ -327,7 +494,6 @@ void WebServer::handle_not_found_(AsyncWebServerRequest *request) {
 #endif
 
 #ifdef USE_LOGGER
-
 void WebServer::on_log(uint8_t level, const char *tag, const char *message, size_t message_len) {
   (void) level;
   (void) tag;
@@ -339,6 +505,10 @@ void WebServer::on_log(uint8_t level, const char *tag, const char *message, size
 }
 #endif
 
+void WebServer::send_event(const char *event, const char *message, size_t length) {
+  this->events_.try_send_nodefer(message, length, event, millis());
+}
+
 void WebServer::dump_config() {
   char addr_buf[network::USE_ADDRESS_BUFFER_SIZE];
   ESP_LOGCONFIG(TAG,
@@ -346,10 +516,16 @@ void WebServer::dump_config() {
                 "  Address: %s:%u",
                 network::get_use_address_to(addr_buf), this->base_->get_port());
 }
-float WebServer::get_setup_priority() const { return setup_priority::WIFI - 1.0f; }
+float WebServer::get_setup_priority() const { return setup_priority::LATE - 1.0f; }
 
 #ifdef USE_WEBSERVER_LOCAL
 void WebServer::handle_index_request(AsyncWebServerRequest *request) {
+#ifdef USE_WEBSERVER_LOCAL_TABS
+  AsyncWebServerResponse *response =
+      request->beginResponse(200, ESPHOME_F("text/html"), this->index_page_, this->index_page_size_);
+  response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("gzip"));
+  request->send(response);
+#else
   AsyncWebServerResponse *response = request->beginResponse(200, ESPHOME_F("text/html"), INDEX_GZ, sizeof(INDEX_GZ));
 #ifdef USE_WEBSERVER_GZIP
   response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("gzip"));
@@ -357,11 +533,12 @@ void WebServer::handle_index_request(AsyncWebServerRequest *request) {
   response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("br"));
 #endif
   request->send(response);
+#endif
 }
 #else
 void WebServer::handle_index_request(AsyncWebServerRequest *request) {
-  AsyncWebServerResponse *response = request->beginResponse(200, ESPHOME_F("text/html"), ESPHOME_WEBSERVER_INDEX_HTML,
-                                                            ESPHOME_WEBSERVER_INDEX_HTML_SIZE);
+  AsyncWebServerResponse *response =
+      request->beginResponse(200, ESPHOME_F("text/html"), this->index_page_, this->index_page_size_);
   // No gzip header here because the HTML file is so small
   request->send(response);
 }
@@ -514,7 +691,8 @@ static void set_json_icon_state_value(JsonObject root, EntityBase *obj, ProgmemS
 }
 
 void WebServer::send_state_event_(void *source, const EntityBase *entity, message_generator_t *generator) {
-  if (!entity->is_internal() || this->include_internal_)
+  if ((!entity->is_internal() || this->include_internal_) &&
+      (global_entity_settings.off(entity) & ENTITY_WEB_OFF) == 0 && this->lists_entity(entity))
     this->events_.deferrable_send_state(source, generator);
 }
 
@@ -2055,6 +2233,10 @@ bool WebServer::canHandle(AsyncWebServerRequest *request) const {
   if (url == ESPHOME_F("/0.js"))
     return true;
 #endif
+#ifdef USE_WEBSERVER_TABS
+  if (method == HTTP_GET && is_tab_url(url.c_str()))
+    return true;
+#endif
 
 #ifdef USE_WEBSERVER_PRIVATE_NETWORK_ACCESS
   if (method == HTTP_OPTIONS && request->hasHeader(ESPHOME_F("Access-Control-Request-Private-Network")))
@@ -2214,6 +2396,13 @@ void WebServer::handleRequest(AsyncWebServerRequest *request) {
   }
 #endif
 
+#ifdef USE_WEBSERVER_TABS
+  if (request->method() == HTTP_GET && is_tab_url(url.c_str())) {
+    this->handle_tabs_request_(request, url.c_str());
+    return;
+  }
+#endif
+
   // Parse URL for component routing
   // Pass HTTP method to disambiguate 3-segment URLs (GET=sub-device state, POST=main device action)
   UrlMatch match = match_url(url.c_str(), url.length(), false, request->method() == HTTP_POST);
@@ -2343,23 +2532,75 @@ void WebServer::handleRequest(AsyncWebServerRequest *request) {
 bool WebServer::isRequestHandlerTrivial() const { return false; }
 
 void WebServer::add_sorting_info_(JsonObject &root, EntityBase *entity) {
+  root[ESPHOME_F("sorting_group")] = global_entity_settings.group_of(entity);
 #ifdef USE_WEBSERVER_SORTING
-  if (this->sorting_entities_.contains(entity)) {
-    root[ESPHOME_F("sorting_weight")] = this->sorting_entities_[entity].weight;
-    if (this->sorting_groups_.contains(this->sorting_entities_[entity].group_id)) {
-      root[ESPHOME_F("sorting_group")] = linked(this->sorting_groups_[this->sorting_entities_[entity].group_id].name);
-    }
+  const auto found = this->sorting_entities_.find(entity);
+  if (found != this->sorting_entities_.end())
+    root[ESPHOME_F("sorting_weight")] = found->second.weight;
+#endif
+}
+
+bool WebServer::send_sorting_groups(GroupSend send, void *session) {
+  const auto announce = [send, session](const char *name, float weight) {
+    json::JsonBuilder builder;
+    JsonObject root = builder.root();
+    root[ESPHOME_F("name")] = name;
+    root[ESPHOME_F("sorting_weight")] = weight;
+    auto message = builder.serialize();
+    return send(session, message.c_str(), message.size());
+  };
+  const EntitySettings &settings = global_entity_settings;
+#ifdef USE_WEBSERVER_SORTING
+  for (auto &group : this->sorting_groups_) {
+    if (!announce(group.second.name.c_str(), group.second.weight))
+      return false;
   }
 #endif
+  const uint8_t users = settings.group_count();
+  for (uint8_t i = 0; i < users; i++) {
+    if (!announce(settings.group_name(i), i))
+      return false;
+  }
+  RAMAllocator<const char *> allocator;
+  const char **names = allocator.allocate(EntitySettings::DEFAULT_GROUPS_MAX);
+  if (names == nullptr)
+    return true;
+  const uint8_t used = settings.default_groups(names, EntitySettings::DEFAULT_GROUPS_MAX, ENTITY_WEB_OFF);
+  bool sent = true;
+  for (uint8_t i = 0; i < used && sent; i++) {
+    bool configured = false;
+#ifdef USE_WEBSERVER_SORTING
+    for (auto &group : this->sorting_groups_)
+      configured = configured || group.second.name == names[i];
+#endif
+    if (!configured)
+      sent = announce(names[i], static_cast<float>(users) + i);
+  }
+  allocator.deallocate(names, EntitySettings::DEFAULT_GROUPS_MAX);
+  return sent;
 }
 
 #ifdef USE_WEBSERVER_SORTING
 void WebServer::add_entity_config(EntityBase *entity, float weight, uint64_t group) {
   this->sorting_entities_[entity] = SortingComponents{weight, group};
+  note_registration(&WebServer::remove_entity_config_, this, entity, nullptr);
+}
+
+void WebServer::remove_entity_config_(void *server, void *entity, void *unused) {
+  static_cast<WebServer *>(server)->sorting_entities_.erase(static_cast<EntityBase *>(entity));
 }
 
 void WebServer::add_sorting_group(uint64_t group_id, const std::string &group_name, float weight) {
   this->sorting_groups_[group_id] = SortingGroup{group_name, weight};
+}
+
+const char *WebServer::config_group_(void *server, const EntityBase *entity) {
+  auto *self = static_cast<WebServer *>(server);
+  const auto found = self->sorting_entities_.find(const_cast<EntityBase *>(entity));
+  if (found == self->sorting_entities_.end())
+    return nullptr;
+  const auto group = self->sorting_groups_.find(found->second.group_id);
+  return group != self->sorting_groups_.end() ? group->second.name.c_str() : nullptr;
 }
 #endif
 

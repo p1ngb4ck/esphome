@@ -48,6 +48,7 @@ static_assert(sizeof(DeferredEvent) == sizeof(void *) + sizeof(message_generator
 
 class AsyncEventSourceResponse : public web_server_base::AsyncStreamResponse {
   friend class AsyncEventSource;
+  friend class ListEntitiesIterator;
 
  public:
   bool try_send_nodefer(const char *message, size_t message_len, ESPHOME_PGM_P event = nullptr, uint32_t id = 0,
@@ -63,10 +64,11 @@ class AsyncEventSourceResponse : public web_server_base::AsyncStreamResponse {
 
   // Main-loop only: sends initial ping/config/sorting_groups, starts entity iterator.
   void start_session_main_loop_();
-  void relist_();
 
   void deq_push_back_with_dedup_(void *source, message_generator_t *message_generator);
   void process_deferred_queue_();
+  void relist_();
+  void forget_(void *source);
   // Not re-entered from a log line and the session is alive after pushing the tail
   bool drain_if_idle_();
   // Push what is left of the chunk in tail_ to the socket
@@ -151,8 +153,10 @@ class AsyncEventSource {
   void deferrable_send_state(void *source, message_generator_t *message_generator);
   /// Returns true if there are sessions remaining (including pending cleanup).
   bool loop();
+  bool close_all();
   bool empty() const { return this->sessions_ == nullptr; }
   void relist();
+  void forget(void *source);
 
  protected:
   // Cold path: move sessions from the pending list into sessions_ and greet each one.

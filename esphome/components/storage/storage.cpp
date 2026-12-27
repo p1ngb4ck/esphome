@@ -15,7 +15,36 @@ static const char *const TAG = "storage";
 
 StorageRegistry *global_storage_registry = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
-#ifdef USE_STORAGE_CHANGE_FEED
+static FlashChipNote *flash_chip_notes = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+void note_flash_chip(FlashChipNote *note) {
+  for (FlashChipNote *known = flash_chip_notes; known != nullptr; known = known->next) {
+    if (known == note)
+      return;
+  }
+  note->next = flash_chip_notes;
+  flash_chip_notes = note;
+  note_registration([](void *, void *noted, void *) { forget_flash_chip(static_cast<FlashChipNote *>(noted)); },
+                    nullptr, note, nullptr);
+}
+
+void forget_flash_chip(FlashChipNote *note) {
+  for (FlashChipNote **link = &flash_chip_notes; *link != nullptr; link = &(*link)->next) {
+    if (*link == note) {
+      *link = note->next;
+      return;
+    }
+  }
+}
+
+bool flash_chip_task_safe(const void *chip) {
+  for (FlashChipNote *known = flash_chip_notes; known != nullptr; known = known->next) {
+    if (known->chip == chip)
+      return known->task_safe;
+  }
+  return true;
+}
+
 // Collapse duplicate slashes and drop any trailing slash, so a directory reaches the change feed
 // in the exact form the browser holds as an openDirs key (what the file API's normalize_vfs_path
 // produces). Callers build mount_path + "/" + rel, which can yield "//" (empty/leading-slash rel)
@@ -40,33 +69,63 @@ static std::string normalize_feed_dir(const std::string &dir) {
   return out;
 }
 
-void StorageRegistry::note_dir_changed(const std::string &dir_raw) {
-  const std::string dir = normalize_feed_dir(dir_raw);
-  // Coalesce bursts into the same directory: bumping the newest entry's seq is enough -- a
-  // client behind it is handed the dir exactly once either way.
-  size_t newest = (this->dir_changes_next_ + DIR_CHANGES_SIZE - 1) % DIR_CHANGES_SIZE;
-  if (this->dir_changes_[newest].seq != 0 && this->dir_changes_[newest].dir == dir) {
-    this->dir_changes_[newest].seq = ++this->change_seq_;
-    this->on_dir_changed_.call(dir);
-    return;
+bool StorageRegistry::change_feed_acquire() {
+  if (this->change_feed_ == nullptr) {
+    ChangeFeed *feed = RAMAllocator<ChangeFeed>().allocate(1);
+    if (feed == nullptr) {
+      ESP_LOGE(TAG, "Change feed: no memory");
+      return false;
+    }
+    this->change_feed_ = ::new (feed) ChangeFeed();
   }
-  auto &e = this->dir_changes_[this->dir_changes_next_];
-  this->dir_changes_next_ = (this->dir_changes_next_ + 1) % DIR_CHANGES_SIZE;
-  e.seq = ++this->change_seq_;
-  e.dir = dir;
+  this->change_feed_->users++;
+  return true;
+}
+
+void StorageRegistry::change_feed_release() {
+  ChangeFeed *feed = this->change_feed_;
+  if (feed == nullptr || --feed->users != 0)
+    return;
+  this->change_feed_ = nullptr;
+  feed->~ChangeFeed();
+  RAMAllocator<ChangeFeed>().deallocate(feed, 1);
+}
+
+const StorageRegistry::DirChange &StorageRegistry::dir_change(size_t index) const {
+  static const DirChange NONE{};
+  if (this->change_feed_ == nullptr || index >= DIR_CHANGES_SIZE)
+    return NONE;
+  return this->change_feed_->entries[index];
+}
+
+void StorageRegistry::note_dir_changed_(const std::string &dir_raw) {
+  const std::string dir = normalize_feed_dir(dir_raw);
+  ChangeFeed *feed = this->change_feed_;
+  if (feed != nullptr) {
+    // Coalesce bursts into the same directory: bumping the newest entry's seq is enough -- a
+    // client behind it is handed the dir exactly once either way.
+    size_t newest = (feed->next + DIR_CHANGES_SIZE - 1) % DIR_CHANGES_SIZE;
+    if (feed->entries[newest].seq != 0 && feed->entries[newest].dir == dir) {
+      feed->entries[newest].seq = ++feed->seq;
+    } else {
+      auto &e = feed->entries[feed->next];
+      feed->next = (feed->next + 1) % DIR_CHANGES_SIZE;
+      e.seq = ++feed->seq;
+      e.dir = dir;
+    }
+  }
   this->on_dir_changed_.call(dir);
 }
 
-void StorageRegistry::note_parent_changed(const std::string &path_raw) {
+void StorageRegistry::note_parent_changed_(const std::string &path_raw) {
   // Normalize first so a trailing or doubled slash cannot split the parent at the wrong place
   // (e.g. "/sd//foo/" must yield "/sd", not "/sd//foo"). note_dir_changed normalizes again,
   // which is harmless.
   const std::string path = normalize_feed_dir(path_raw);
   size_t slash = path.rfind('/');
   // A top-level path's parent is the roots level itself -- the feed's "" marker.
-  this->note_dir_changed(slash == std::string::npos || slash == 0 ? std::string() : path.substr(0, slash));
+  this->note_dir_changed_(slash == std::string::npos || slash == 0 ? std::string() : path.substr(0, slash));
 }
-#endif
 
 StorageError StorageRegistry::register_storage(Storage *s) {
   if (s == nullptr)
@@ -80,14 +139,13 @@ StorageError StorageRegistry::register_storage(Storage *s) {
         return StorageError::STORAGE_ERROR_OK;  // already registered -- idempotent
     }
 
-    if (this->storages_.full()) {
-      // Codegen sizes the registry to the exact configured device count, so hitting this
-      // means a codegen/runtime mismatch -- surface it so the driver can fail loudly.
-      ESP_LOGE(TAG, "Registry full -- increase device count");
-      return StorageError::STORAGE_ERROR_NO_SPACE;
-    }
     this->storages_.push_back(s);
   }
+  note_registration(
+      [](void *registry, void *storage, void *) {
+        static_cast<StorageRegistry *>(registry)->unregister_storage(static_cast<Storage *>(storage));
+      },
+      this, s, nullptr);
 
   // Log regardless of get_info()'s result -- an unmounted-but-registered device (e.g. before
   // its medium is mounted) must still show up, per the get_info() contract on Storage above.
@@ -197,74 +255,50 @@ bool StorageRegistry::is_registered(const Storage *s) const {
   return false;
 }
 
-size_t StorageRegistry::snapshot_(Storage **out) const {
-  size_t n = 0;
-  for (auto *s : this->storages_) {
-    if (n >= STORAGE_MAX_DEVICES) {
-      // codegen sizes STORAGE_MAX_DEVICES to device_count, so a real build never truncates; a
-      // stale or absent define (clang-tidy, IDE) would, and silently dropping devices from every
-      // enumeration is worth one diagnosable line.
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        ESP_LOGE(TAG, "storage snapshot truncated at %u devices -- STORAGE_MAX_DEVICES too small",
-                 (unsigned) STORAGE_MAX_DEVICES);
-      }
-      break;
-    }
-    out[n++] = s;
-  }
-  return n;
-}
+std::vector<Storage *> StorageRegistry::snapshot_() const { return this->storages_; }
 
 void StorageRegistry::for_each(void (*cb)(Storage *s, void *ctx), void *ctx) {
-  Storage *entries[STORAGE_MAX_DEVICES];
-  size_t n = this->snapshot_(entries);
-  for (size_t i = 0; i < n; i++) {
+  const std::vector<Storage *> entries = this->snapshot_();
+  for (size_t i = 0; i < entries.size(); i++) {
     cb(entries[i], ctx);
   }
 }
 
 void StorageRegistry::for_each_filesystem(void (*cb)(FilesystemStorage *s, void *ctx), void *ctx) {
-  Storage *entries[STORAGE_MAX_DEVICES];
-  size_t n = this->snapshot_(entries);
-  for (size_t i = 0; i < n; i++) {
+  const std::vector<Storage *> entries = this->snapshot_();
+  for (size_t i = 0; i < entries.size(); i++) {
     if (entries[i]->get_storage_type() == StorageType::STORAGE_TYPE_FILESYSTEM)
       cb(static_cast<FilesystemStorage *>(entries[i]), ctx);
   }
 }
 
 void StorageRegistry::for_each_raw(void (*cb)(RawStorage *s, void *ctx), void *ctx) {
-  Storage *entries[STORAGE_MAX_DEVICES];
-  size_t n = this->snapshot_(entries);
-  for (size_t i = 0; i < n; i++) {
+  const std::vector<Storage *> entries = this->snapshot_();
+  for (size_t i = 0; i < entries.size(); i++) {
     if (entries[i]->get_storage_type() == StorageType::STORAGE_TYPE_RAW)
       cb(static_cast<RawStorage *>(entries[i]), ctx);
   }
 }
 
 void StorageRegistry::for_each_kv(void (*cb)(KeyValueStorage *s, void *ctx), void *ctx) {
-  Storage *entries[STORAGE_MAX_DEVICES];
-  size_t n = this->snapshot_(entries);
-  for (size_t i = 0; i < n; i++) {
+  const std::vector<Storage *> entries = this->snapshot_();
+  for (size_t i = 0; i < entries.size(); i++) {
     if (entries[i]->get_storage_type() == StorageType::STORAGE_TYPE_KEY_VALUE)
       cb(static_cast<KeyValueStorage *>(entries[i]), ctx);
   }
 }
 
 void StorageRegistry::for_each_network(void (*cb)(NetworkStorage *s, void *ctx), void *ctx) {
-  Storage *entries[STORAGE_MAX_DEVICES];
-  size_t n = this->snapshot_(entries);
-  for (size_t i = 0; i < n; i++) {
+  const std::vector<Storage *> entries = this->snapshot_();
+  for (size_t i = 0; i < entries.size(); i++) {
     if (entries[i]->get_storage_type() == StorageType::STORAGE_TYPE_NETWORK)
       cb(static_cast<NetworkStorage *>(entries[i]), ctx);
   }
 }
 
 void StorageRegistry::for_each_path_based(void (*cb)(PathStorage *s, void *ctx), void *ctx) {
-  Storage *entries[STORAGE_MAX_DEVICES];
-  size_t n = this->snapshot_(entries);
-  for (size_t i = 0; i < n; i++) {
+  const std::vector<Storage *> entries = this->snapshot_();
+  for (size_t i = 0; i < entries.size(); i++) {
     StorageType type = entries[i]->get_storage_type();
     if (type == StorageType::STORAGE_TYPE_FILESYSTEM) {
       cb(static_cast<FilesystemStorage *>(entries[i]), ctx);
@@ -275,9 +309,8 @@ void StorageRegistry::for_each_path_based(void (*cb)(PathStorage *s, void *ctx),
 }
 
 void StorageRegistry::for_each_path_based(void (*cb)(PathStorage *s, StorageType type, void *ctx), void *ctx) {
-  Storage *entries[STORAGE_MAX_DEVICES];
-  size_t n = this->snapshot_(entries);
-  for (size_t i = 0; i < n; i++) {
+  const std::vector<Storage *> entries = this->snapshot_();
+  for (size_t i = 0; i < entries.size(); i++) {
     StorageType type = entries[i]->get_storage_type();
     if (type == StorageType::STORAGE_TYPE_FILESYSTEM) {
       cb(static_cast<FilesystemStorage *>(entries[i]), type, ctx);
@@ -626,7 +659,7 @@ StorageError write_file(NetworkStorage *storage, const char *path, const uint8_t
     total_written += bytes_transferred;
     App.feed_wdt();
   }
-  return StorageError::STORAGE_ERROR_OK;
+  return storage->write_done(path, total_written);
 }
 
 StorageError read_file(PathStorage *storage, const char *path, RamBuffer &out, size_t *size) {
@@ -707,7 +740,7 @@ StorageError append_file(NetworkStorage *storage, const char *path, const uint8_
     total_written += bytes_transferred;
     App.feed_wdt();
   }
-  return StorageError::STORAGE_ERROR_OK;
+  return storage->write_done(path, offset + total_written);
 }
 StorageError append_file(PathStorage *storage, const char *path, const uint8_t *data, size_t size) {
   switch (storage->get_storage_type()) {
@@ -804,6 +837,8 @@ static StorageError copy_one_file(PathStorage *src_storage, const char *src_path
     StorageError close_err = dst_fs->close(dst_handle);
     if (err == StorageError::STORAGE_ERROR_OK)
       err = close_err;
+  } else if (err == StorageError::STORAGE_ERROR_OK) {
+    err = dst_net->write_done(dst_path, offset);
   }
   return err;
 }

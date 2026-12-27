@@ -4,6 +4,7 @@
 #include "esphome/core/defines.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/static_task.h"
 #include "esphome/core/string_ref.h"
 #include <esp_http_server.h>
 
@@ -179,11 +180,9 @@ class AsyncWebServerRequest {
   std::string arg(const char *name);
   std::string arg(const std::string &name) { return this->arg(name.c_str()); }
 
-#ifdef USE_WEBSERVER_OTA
   /// Called when the request ends, including early returns.
   // NOLINTNEXTLINE(readability-identifier-naming)
   void onDisconnect(std::function<void()> fn) { this->on_disconnect_ = std::move(fn); }
-#endif
 
   /// sess_ctx is reserved for AsyncStreamResponse: the server's close_fn treats any session context as one.
   operator httpd_req_t *() const { return this->req_; }
@@ -204,15 +203,24 @@ class AsyncWebServerRequest {
   optional<std::string> find_query_value_(const char *name) const;
   std::vector<AsyncWebParameter *> params_;
   std::string post_query_;
-#ifdef USE_WEBSERVER_OTA
   std::function<void()> on_disconnect_;
-#endif
   AsyncWebServerRequest(httpd_req_t *req) : req_(req) {}
   AsyncWebServerRequest(httpd_req_t *req, std::string post_query) : req_(req), post_query_(std::move(post_query)) {}
   void init_response_(AsyncWebServerResponse *rsp, int code, const char *content_type);
 };
 
 class AsyncWebHandler;
+
+using SessionSendFn = int (*)(httpd_handle_t hd, int sockfd, const char *buf, size_t buf_len, int flags);
+SessionSendFn session_send_for(httpd_handle_t hd, int sockfd, SessionSendFn plain);
+/// Timeout result of httpd_req_recv(); HTTPS has its own value for it
+bool is_recv_timeout(int received);
+#ifdef USE_WEBSERVER_CERT_STORE
+// AsyncStreamResponse on a session of begin_tls()
+bool tls_can_stream(int fd);
+bool tls_send_head(httpd_handle_t hd, int fd, const struct iovec *iov, int count);
+ssize_t tls_write(int fd, const struct iovec *iov, int count);
+#endif
 
 class AsyncWebServer {
  public:
@@ -224,11 +232,29 @@ class AsyncWebServer {
     static_assert(
         Callback<void(AsyncWebServerRequest *)>::fits_inline<F>(),
         "pass a non-mutable lambda capturing at most one pointer, such as [this]; keep other state in members");
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
     this->on_not_found_ = Callback<void(AsyncWebServerRequest *)>::create(std::forward<F>(fn));
+    if (callback_change_end != nullptr)
+      callback_change_end();
   }
+  void clear_not_found() {
+    if (this->on_not_found_.fn_ == nullptr)
+      return;
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
+    this->on_not_found_ = Callback<void(AsyncWebServerRequest *)>{};
+    if (callback_change_end != nullptr)
+      callback_change_end();
+  }
+  bool not_found_in_use() const { return this->not_found_in_use_.load() != 0; }
 
   void begin();
   void end();
+  bool stop();
+  bool begin_tls(const char *cert, size_t cert_len, const char *key, size_t key_len, uint16_t port, uint8_t sessions);
+  bool stop_tls();
+  bool tls_running() const { return this->tls_server_ != nullptr; }
 #ifdef USE_WEBSERVER_SSL
   /// PEM certificate and key, not copied; nullptr for plain HTTP. Takes effect at the next begin().
   void set_ssl_credentials(const char *certificate, const char *private_key) {
@@ -239,18 +265,43 @@ class AsyncWebServer {
 
   // NOLINTNEXTLINE(readability-identifier-naming)
   AsyncWebHandler &addHandler(AsyncWebHandler *handler) {
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
     this->handlers_.push_back(handler);
+    if (callback_change_end != nullptr)
+      callback_change_end();
     return *handler;
   }
+  void removeHandler(AsyncWebHandler *handler);
 
   httpd_handle_t get_server() { return this->server_; }
+  bool add_method(http_method method);
+  void remove_method(http_method method);
 
  protected:
+  static constexpr uint8_t EXTRA_METHODS_MAX = 12;
+  http_method extra_methods_[EXTRA_METHODS_MAX]{};
+  uint8_t extra_method_count_{0};
+  void register_method_(httpd_handle_t server, http_method method);
+  struct HandlerUse {
+    ~HandlerUse() {
+      if (this->count != nullptr)
+        this->count->fetch_sub(1);
+    }
+    std::atomic<uint8_t> *count{nullptr};
+  };
   uint16_t port_{};
 #ifdef USE_WEBSERVER_SSL
   uint16_t running_port_{};  // port of the running listener, 0 once httpd frees it
 #endif
   httpd_handle_t server_{};
+  httpd_handle_t tls_server_{};
+  void register_handlers_(httpd_handle_t server);
+  static void tls_stop_task_fn_(void *arg);
+  StaticTask tls_stop_task_;
+  std::atomic<bool> tls_stop_done_{false};
+  std::atomic<bool> tls_stopping_{false};
+  std::atomic<uint8_t> tls_jobs_{0};
 #ifdef USE_WEBSERVER_SSL
   const char *ssl_certificate_{nullptr};
   const char *ssl_private_key_{nullptr};
@@ -260,7 +311,9 @@ class AsyncWebServer {
 #endif
   static esp_err_t request_handler(httpd_req_t *r);
   static esp_err_t request_post_handler(httpd_req_t *r);
-  esp_err_t request_handler_(AsyncWebServerRequest *request) const;
+  AsyncWebHandler *pick_handler_(AsyncWebServerRequest *request, HandlerUse &use,
+                                 Callback<void(AsyncWebServerRequest *)> *not_found = nullptr);
+  esp_err_t request_handler_(AsyncWebServerRequest *request, HandlerUse &use);
   static void safe_close_with_shutdown(httpd_handle_t hd, int sockfd);
   esp_err_t handle_raw_body_(httpd_req_t *r, const char *content_type);
 #if defined(USE_WEBSERVER_OTA) || defined(USE_WEBSERVER_FILE_API)
@@ -271,14 +324,25 @@ class AsyncWebServer {
   struct AsyncUploadJob {
     httpd_req_t *req;      // async request copy; owns the socket until complete()
     std::string boundary;  // copied before handoff — points into the original request otherwise
+    std::atomic<uint8_t> *use_count{nullptr};
+    bool tls{false};
   };
   static void upload_task_trampoline_(void *arg);
   void upload_task_();
+  void wake_upload_task_();
   QueueHandle_t upload_queue_{nullptr};
   TaskHandle_t upload_task_handle_{nullptr};
+  std::atomic<uint8_t> upload_entering_{0};
+  std::atomic<bool> upload_stop_{false};
+  std::atomic<bool> upload_parked_{false};
+  bool upload_woken_{false};
 #endif
+  static void stop_task_fn_(void *arg);
+  StaticTask stop_task_;
+  std::atomic<bool> stop_done_{false};
   std::vector<AsyncWebHandler *> handlers_;
   Callback<void(AsyncWebServerRequest *)> on_not_found_{};
+  std::atomic<uint8_t> not_found_in_use_{0};
 };
 
 class AsyncWebHandler {
@@ -299,6 +363,12 @@ class AsyncWebHandler {
   virtual void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {}
   // NOLINTNEXTLINE(readability-identifier-naming)
   virtual bool isRequestHandlerTrivial() const { return true; }
+  virtual const AsyncWebHandler *wrapped() const { return nullptr; }
+  bool in_use() const { return this->in_use_.load() != 0; }
+
+ protected:
+  friend class AsyncWebServer;
+  std::atomic<uint8_t> in_use_{0};
 };
 
 /// A response that keeps its connection open and is written from the main loop, such as an event stream or
@@ -314,7 +384,7 @@ class AsyncStreamResponse {
   /// Httpd task, once. Sends the status line (for example HTTPD_200), Content-Type, headers, the default headers
   /// and body (a C string or null, sent as is), then makes this object the session context. A chunked response
   /// passes {"Transfer-Encoding", "chunked"} as its first header and frames each chunk itself. On an HTTPS server
-  /// it answers 501 instead and the stream never attaches.
+  /// with set_ssl_credentials() it answers 501 and never attaches.
   void begin(AsyncWebServerRequest *request, const char *status, const char *content_type,
              std::span<const HttpHeader> headers, const char *body = nullptr);
 

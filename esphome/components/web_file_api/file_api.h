@@ -12,13 +12,12 @@
 #include "esphome/components/web_server_base/web_server_base.h"
 #include "esphome/core/component.h"
 #include "esphome/core/static_task.h"
-#ifdef USE_WEBSERVER_FILE_EXPLORER
-#include "file_explorer.h"
-#endif
+#include "esphome/core/string_ref.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include <atomic>
 #include <functional>
 #include <string>
 
@@ -27,17 +26,30 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include "esphome/components/storage/transfer_buffer.h"
+#include "safe_save.h"
 
-#ifdef USE_WEBSERVER_FILE_BROWSER
-// Gzipped browser module, embedded by codegen from file_browser.js. Global namespace on
-// purpose: add_resource_as_progmem() defines the constexpr symbol at global scope in
-// main.cpp -- this extern declaration (visible there via this header) is what gives that
-// definition external linkage, same pattern as web_server.h's CSS/JS_INCLUDE symbols.
-extern const uint8_t ESPHOME_WEBSERVER_FILE_BROWSER_JS[] PROGMEM;
-extern const size_t ESPHOME_WEBSERVER_FILE_BROWSER_JS_SIZE;
-#endif
+namespace esphome::webdav_server {
+class WebDavHandler;
+}
 
-namespace esphome::web_server {
+namespace esphome::web_file_api {
+
+struct WebAsset {
+  const uint8_t *data{nullptr};
+  size_t size{0};
+  const char *content_type{nullptr};
+  const char *storage_path{nullptr};
+  bool gzipped{false};
+};
+
+class WebAssetSource {
+ public:
+  virtual bool find_asset(StringRef url, WebAsset &asset) const = 0;
+
+ protected:
+  friend class WebServerFileApi;
+  WebAssetSource *next_source_{nullptr};
+};
 
 // REST file operations on top of the storage interface, served under /files/* as part of the
 // existing web_server (same port, same auth once web_server grows one -- not a separate page).
@@ -49,24 +61,25 @@ namespace esphome::web_server {
 // a semaphore until the loop ran the operation. Chunked transfers (download/upload) repeat
 // that per chunk, which is exactly the loop-sliced pacing the storage design prescribes.
 class WebServerFileApi : public Component, public AsyncWebHandler {
+  friend class webdav_server::WebDavHandler;
+
  public:
   void setup() override;
   // Upload callbacks marshal all storage work through run_on_loop_(), so the multipart
   // body may be received on the web server's async upload task instead of the httpd task.
   bool supportsAsyncUpload() const override { return true; }
   void loop() override;
+  bool teardown() override;
+  void on_safe_shutdown() override { this->rebooting_ = true; }
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::WIFI - 1.0f; }
 
   void set_web_server_base(web_server_base::WebServerBase *base) { this->base_ = base; }
-#ifdef USE_WEBSERVER_FILE_EXPLORER
-  // The advanced browser's assets are served from this handler rather than from one of their
-  // own: the URLs sit next to /files/*, the dependency is guaranteed by codegen (the explorer
-  // is only ever emitted inside the file_api block), and it keeps the handler chain -- walked
-  // by every request -- one entry shorter. Same shape as the simple browser's
-  // /file_browser.js above.
-  void set_file_explorer(FileExplorerAssets *fe) { this->file_explorer_ = fe; }
-#endif
+  void add_asset_source(WebAssetSource *source);
+  void remove_asset_source(WebAssetSource *source);
+  bool asset_source_idle() const {
+    return !this->base_->handler_busy(this) && this->asset_jobs_.load() == 0;
+  }
   void set_max_dir_entries(uint16_t n) { this->max_dir_entries_ = n; }
   // Optional single-storage scoping (mirrors http_file_api's storage_id option): when set,
   // only paths under this storage's mount path are served.
@@ -76,6 +89,8 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   void set_enable_list(bool enable) { this->enable_list_ = enable; }
   void set_enable_read(bool enable) { this->enable_read_ = enable; }
   void set_enable_write(bool enable) { this->enable_write_ = enable; }
+  static void set_transfer_chunk(uint32_t bytes);
+  static uint32_t transfer_chunk();
   void set_enable_delete(bool enable) { this->enable_delete_ = enable; }
   void set_enable_mount(bool enable) { this->enable_mount_ = enable; }
   void set_enable_format(bool enable) { this->enable_format_ = enable; }
@@ -103,6 +118,7 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   void handle_list_(AsyncWebServerRequest *request);
   void handle_stat_(AsyncWebServerRequest *request);
   void handle_download_(AsyncWebServerRequest *request);
+  void start_download_(AsyncWebServerRequest *request, const std::string &path, bool want_inline);
   void handle_mkdir_(AsyncWebServerRequest *request);
   void handle_delete_(AsyncWebServerRequest *request);
   void handle_copy_move_(AsyncWebServerRequest *request, bool is_move);
@@ -121,18 +137,15 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   // Sends a 403 with a small JSON body; `what` names the disallowed operation group for the log.
   void send_forbidden_(AsyncWebServerRequest *request, const char *what);
   void handle_upload_response_(AsyncWebServerRequest *request);
-  // Atomically publish a finished upload: rename the temp sibling to its final name (a
-  // same-directory rename is atomic); overwrite is remove-then-rename. Main-loop-only.
-  static storage::StorageError publish_upload_(storage::PathStorage *ps, const char *temp, const char *final_path,
-                                               bool overwrite);
 
   static void send_error_(AsyncWebServerRequest *request, storage::StorageError err);
   static int http_status_for_(storage::StorageError err);
 
+  bool find_asset_(StringRef url, WebAsset &asset) const;
+  static void undo_asset_source_(void *api, void *source, void *unused);
+
   web_server_base::WebServerBase *base_{nullptr};
-#ifdef USE_WEBSERVER_FILE_EXPLORER
-  FileExplorerAssets *file_explorer_{nullptr};
-#endif
+  WebAssetSource *asset_sources_{nullptr};
   storage::PathStorage *scoped_storage_{nullptr};
   uint16_t max_dir_entries_{64};
   // All default true: an instance constructed without explicit setters (shouldn't happen via
@@ -144,7 +157,15 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   bool enable_mount_{true};
   bool enable_format_{false};
   bool enable_unmount_{true};
-  SemaphoreHandle_t op_done_{nullptr};
+  bool rebooting_{false};
+  struct LoopOp {
+    std::function<void()> *op;
+    TaskHandle_t waiter;
+    std::atomic<bool> done;
+    LoopOp *next;
+  };
+  void run_loop_ops_();
+  std::atomic<LoopOp *> loop_ops_{nullptr};
 
   // Everything this component does in loop() -- walking a directory transfer, draining a staged
   // upload -- only happens when Application's component phase runs, and that phase is gated
@@ -181,7 +202,7 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
 #endif
 
   // Per-request upload state. httpd serves uploads sequentially per handler instance; a
-  // concurrent second upload is rejected with NOT_READY (active_ guard) instead of
+  // concurrent second upload is refused with NOT_READY instead of
   // interleaving handles.
   // --- Async download pipeline. The one-and-only httpd server task hands finished-
   // validated downloads to a single bounded transfer task via httpd_req_async_handler_begin(),
@@ -214,9 +235,9 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     bool gzip{false};
   };
   static constexpr size_t DL_QUEUE_DEPTH = 4;
-  static constexpr size_t DL_CHUNK = 64 * 1024;
+  static uint32_t transfer_chunk_;
   void pump_download_(DownloadJob *job);
-  void dl_read_start_(storage::StreamHandle stream, uint8_t *buf, size_t *got, storage::StorageError *err);
+  void dl_read_start_(storage::StreamHandle stream, uint8_t *buf, size_t len, size_t *got, storage::StorageError *err);
   // Issues one worker stream call (begin_read/read_chunk/end_read) on the main loop and blocks the
   // transfer task until its completion callback fires. All download file I/O goes through the
   // worker this way -- never a direct storage call.
@@ -226,18 +247,28 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   static const char *content_type_for(const char *name);
   static void download_task_trampoline_(void *arg);
   void download_task_();
+  void upload_end_(const AsyncWebServerRequest *request);
+  bool swap_refused_(AsyncWebServerRequest *from, AsyncWebServerRequest *to);
   QueueHandle_t dl_queue_{nullptr};
   StaticTask dl_task_;
+  std::atomic<uint8_t> dl_jobs_{0};
+  std::atomic<uint8_t> asset_jobs_{0};
+  std::atomic<bool> dl_stop_{false};
+  std::atomic<bool> dl_parked_{false};
+  std::atomic<uint8_t> pending_ops_{0};
+  bool change_feed_held_{false};
 
+  SafeSave saves_;
+
+  // The request upload_ belongs to
+  std::atomic<AsyncWebServerRequest *> upload_request_{nullptr};
+  // Three tasks receive uploads (HTTP, HTTPS, upload task), one owns upload_
+  std::atomic<AsyncWebServerRequest *> upload_refused_[2]{};
   struct UploadState {
-    bool active{false};
     storage::PathStorage *storage{nullptr};
     storage::StreamHandle stream{};
     bool stream_open{false};
-    // The upload streams into rel_path (a temp sibling) and is atomically rename()d to
-    // final_path at completion, so a watcher (e.g. the module loader) never observes a
-    // half-written file.
-    char rel_path[storage::STORAGE_PATH_MAX]{};
+    uint8_t save{SafeSave::NONE};
     char final_path[storage::STORAGE_PATH_MAX]{};
     bool overwrite{false};
     uint64_t offset{0};
@@ -250,6 +281,15 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     // main-loop hop per chunk; nullptr keeps the plain streaming path.
     uint8_t *staged{nullptr};
     size_t staged_cap{0};
+    uint8_t *window{nullptr};
+    size_t window_half{0};
+    size_t window_fill{0};
+    uint8_t window_index{0};
+    bool window_inflight{false};
+    bool window_own{false};
+    size_t window_size{0};
+    TaskHandle_t window_task{nullptr};
+    storage::StorageError window_result{storage::StorageError::STORAGE_ERROR_OK};
 #endif
   } upload_{};
 
@@ -267,14 +307,21 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     bool stream_open{false};
     bool writing{false};   // a worker write_chunk is in flight
     bool closing{false};   // a worker end_write is in flight
-    char rel_path[storage::STORAGE_PATH_MAX]{};
+    bool publishing{false};
+    uint8_t save{SafeSave::NONE};
     char final_path[storage::STORAGE_PATH_MAX]{};
     bool overwrite{false};
     const uint8_t *data{nullptr};
     size_t total{0};
     size_t done{0};
+    size_t chunk_max{0};
+    uint8_t *own{nullptr};
+    size_t own_size{0};
+    bool on_task{false};
     storage::StorageError result{storage::StorageError::STORAGE_ERROR_OK};
   } flush_{};
+  void pump_flush_();
+  void buffer_release_(uint8_t *own, size_t size);
   uint32_t flush_job_counter_{0};
   // A finished staged-upload flush lives only in the single flush_ slot, which the next upload
   // overwrites. Keep the last few results here so a late /files/job poll still resolves a
@@ -293,9 +340,12 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   // Publishes a drained staged upload (rename temp -> final, change note, cache) once the worker
   // end_write has completed. Runs on the main loop (from the flush completion callback).
   void finalize_flush_();
+  void finish_flush_();
+  storage::StorageError window_hand_();
+  void window_wait_();
 #endif
 };
 
-}  // namespace esphome::web_server
+}
 
 #endif  // USE_WEBSERVER_FILE_API && USE_ESP_IDF

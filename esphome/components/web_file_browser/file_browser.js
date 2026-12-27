@@ -801,6 +801,7 @@
     setInterval(() => { if (!document.hidden) pollChanges().catch(() => {}); }, CHANGE_POLL_MS);
 
   const attach = () => {
+    if (window.ESPH_TABS && window.ESPH_TABS.add("files", "Files", card)) return;
     const app = document.querySelector("esp-app");
     // Place the card right below the entity table, ABOVE the (growing) log. The v3 app
     // renders inside an open shadow root; fall back to appending after <esp-app> (and retry

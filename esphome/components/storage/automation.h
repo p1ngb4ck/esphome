@@ -11,6 +11,7 @@
 #include "esphome/core/defines.h"
 
 #include "storage.h"
+#include "bench.h"
 #ifdef USE_STORAGE_WORKER
 #include "storage_worker.h"  // global_storage_worker -- async file/raw ops (fire-and-forget actions)
 #endif
@@ -627,6 +628,40 @@ template<typename... Ts> class FormatAction : public Action<Ts...> {
  protected:
   Storage *target_;
   Trigger<std::string> complete_trigger_;
+};
+
+template<typename... Ts> class BenchStepsClearAction : public Action<Ts...> {
+ public:
+  explicit BenchStepsClearAction(std::vector<bench::Step> *steps) : steps_(steps) {}
+  void play(const Ts &...x) override {
+    if (this->steps_ != nullptr)
+      std::vector<bench::Step>().swap(*this->steps_);
+  }
+
+ protected:
+  std::vector<bench::Step> *steps_;
+};
+
+template<typename... Ts> class BenchStepSetAction : public Action<Ts...> {
+ public:
+  explicit BenchStepSetAction(std::vector<bench::Step> *steps) : steps_(steps) {}
+  TEMPLATABLE_VALUE(std::string, key)
+  TEMPLATABLE_VALUE(std::string, name)
+  TEMPLATABLE_VALUE(std::string, state)
+  TEMPLATABLE_VALUE(std::string, detail)
+  void play(const Ts &...x) override {
+    if (this->steps_ == nullptr || !this->key_.has_value())
+      return;
+    const std::string key = this->key_.value(x...);
+    if (key.empty())
+      return;
+    bench::step_set(*this->steps_, key, this->name_.has_value() ? this->name_.value(x...) : std::string(),
+                    this->state_.has_value() ? bench::state_from(this->state_.value(x...)) : bench::STEP_PENDING,
+                    this->detail_.has_value() ? this->detail_.value(x...) : std::string());
+  }
+
+ protected:
+  std::vector<bench::Step> *steps_;
 };
 
 }  // namespace esphome::storage

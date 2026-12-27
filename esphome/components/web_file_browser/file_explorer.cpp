@@ -4,14 +4,15 @@
 #include <cstring>
 
 #include "esphome/components/storage/storage.h"
+#include "esphome/components/web_server/web_server.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 namespace esphome {
-namespace web_server {
+namespace web_file_browser {
 
-static const char *const TAG = "web_server.file_explorer";
+static const char *const TAG = "web_file_browser";
 
 // How often a storage-backed asset is retried while its storage is not mounted yet. Long
 // enough that a card that never appears costs nothing, short enough that a card inserted by
@@ -24,6 +25,10 @@ static constexpr size_t READ_CHUNK = 4096;
 
 
 void FileExplorerAssets::setup() {
+  if (this->web_server_ != nullptr && this->tab_.id != nullptr)
+    this->web_server_->add_tab(&this->tab_);
+  if (this->file_api_ != nullptr && this->asset_count_ != 0)
+    this->file_api_->add_asset_source(this);
   bool all = true;
   for (size_t i = 0; i < this->asset_count_; i++) {
     Asset &a = this->assets_[i];
@@ -69,6 +74,44 @@ void FileExplorerAssets::loop() {
   }
 #endif
   this->finish_if_complete_();
+}
+
+bool FileExplorerAssets::teardown() {
+  if (callback_change_begin == nullptr)
+    return true;
+  if (this->web_server_ != nullptr)
+    this->web_server_->remove_tab(&this->tab_);
+  if (this->file_api_ != nullptr)
+    this->file_api_->remove_asset_source(this);
+  if (this->rebooting_)
+    return true;
+#ifdef USE_STORAGE_WORKER
+  if (this->loading_ != NO_LOAD || this->closing_ != 0)
+    return false;
+#endif
+  if (this->web_server_ != nullptr && this->web_server_->tab_busy(&this->tab_))
+    return false;
+  if (this->file_api_ != nullptr && !this->file_api_->asset_source_idle())
+    return false;
+  RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
+#ifdef USE_STORAGE_WORKER
+  if (this->pending_buf_ != nullptr) {
+    allocator.deallocate(this->pending_buf_, this->pending_len_);
+    this->pending_buf_ = nullptr;
+    this->pending_len_ = 0;
+    this->pending_off_ = 0;
+  }
+#endif
+  for (size_t i = 0; i < this->asset_count_; i++) {
+    Asset &asset = this->assets_[i];
+    if (asset.psram == nullptr)
+      continue;
+    allocator.deallocate(asset.psram, asset.len);
+    asset.psram = nullptr;
+    asset.len = 0;
+  }
+  this->ready_ = false;
+  return true;
 }
 
 bool FileExplorerAssets::load_from_flash_(Asset &asset) {
@@ -202,7 +245,9 @@ void FileExplorerAssets::abandon_load_(const char *reason, storage::StorageError
   }
   if (this->stream_open_) {
     // Release the pool slot even after a failed chunk, as end_read()'s contract demands.
-    storage::global_storage_worker->end_read(this->stream_, [](storage::StorageError) {});
+    if (storage::global_storage_worker->end_read(this->stream_, [this](storage::StorageError) { this->closing_--; }) ==
+        storage::StorageError::STORAGE_ERROR_OK)
+      this->closing_++;
     this->stream_open_ = false;
   }
   if (this->pending_buf_ != nullptr) {
@@ -236,6 +281,18 @@ const FileExplorerAssets::Asset *FileExplorerAssets::find(StringRef url) const {
   return nullptr;
 }
 
+bool FileExplorerAssets::find_asset(StringRef url, web_file_api::WebAsset &asset) const {
+  const Asset *found = this->find(url);
+  if (found == nullptr)
+    return false;
+  asset.data = found->psram;
+  asset.size = found->len;
+  asset.content_type = found->content_type;
+  asset.gzipped = found->gzipped;
+  asset.storage_path = found->flash == nullptr ? found->storage_path : nullptr;
+  return true;
+}
+
 void FileExplorerAssets::dump_config() {
   ESP_LOGCONFIG(TAG, "File explorer assets:");
   for (size_t i = 0; i < this->asset_count_; i++) {
@@ -245,7 +302,7 @@ void FileExplorerAssets::dump_config() {
   }
 }
 
-}  // namespace web_server
-}  // namespace esphome
+}
+}
 
 #endif  // USE_WEBSERVER_FILE_EXPLORER && USE_ESP_IDF

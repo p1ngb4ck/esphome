@@ -12,7 +12,9 @@
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 
+#include <atomic>
 #include <functional>
 #include "esphome/components/storage/storage_worker.h"
 #include <string>
@@ -42,6 +44,8 @@ namespace esphome::web_server {
 class WebServerRawApi : public Component, public AsyncWebHandler {
  public:
   void setup() override;
+  bool teardown() override;
+  void on_safe_shutdown() override { this->rebooting_ = true; }
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
 
@@ -57,11 +61,12 @@ class WebServerRawApi : public Component, public AsyncWebHandler {
 
  protected:
   void submit_and_answer_(
-      AsyncWebServerRequest *request,
+      AsyncWebServerRequest *request, storage::RawStorage *device,
       std::function<storage::StorageError(storage::TransferJob *, storage::CompletionCallback &&)> &&submit);
   // Runs `op` on the main loop and blocks the calling (httpd) task until it completed. Returns
   // false on timeout -- the op may still run later, so it must only touch state that stays valid.
   bool run_on_loop_(std::function<void()> &&op, uint32_t timeout_ms = 10000);
+  storage::StorageError worker_await_(std::function<storage::StorageError(storage::CompletionCallback)> &&call);
 
   // Resolves the ?device= parameter against the registry (honoring the optional scope).
   storage::RawStorage *find_device_(AsyncWebServerRequest *request);
@@ -94,12 +99,21 @@ class WebServerRawApi : public Component, public AsyncWebHandler {
   web_server_base::WebServerBase *base_{nullptr};
   storage::RawStorage *scoped_device_{nullptr};
   bool enable_write_{false};
-  SemaphoreHandle_t op_done_{nullptr};
+  uint8_t pending_jobs_{0};
+  bool rebooting_{false};
+  struct LoopOp {
+    std::function<void()> *op;
+    TaskHandle_t waiter;
+    std::atomic<bool> done;
+    LoopOp *next;
+  };
+  void run_loop_ops_();
+  std::atomic<LoopOp *> loop_ops_{nullptr};
 
   // In-flight /raw/write. The body arrives in chunks on the httpd task; each is written at
   // address_ + index, so nothing is buffered beyond the chunk itself.
+  std::atomic<const AsyncWebServerRequest *> write_request_{nullptr};
   struct WriteState {
-    bool active{false};
     bool failed{false};
     storage::RawStorage *device{nullptr};
     uint64_t address{0};

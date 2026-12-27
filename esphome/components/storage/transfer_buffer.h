@@ -14,10 +14,10 @@
 
 namespace esphome::storage {
 
-// Optional PSRAM staging arena for file transfers. Consumers (web_server file_api today,
-// media/image prefetch later) borrow the whole buffer with single-owner semantics and give
-// it back when done. Purely additive: when the buffer is absent, unallocated, busy or too
-// small, every consumer falls back to its plain streaming path -- no behavior depends on it.
+// Optional PSRAM staging buffer for file transfers. Consumers borrow it with single-owner
+// semantics and give it back when done; its memory exists only while it is borrowed. Purely
+// additive: when the buffer is disabled, busy, too small or PSRAM is short, every consumer
+// falls back to its plain streaming path -- no behavior depends on it.
 class TransferBuffer : public Component {
  public:
   void setup() override;
@@ -28,20 +28,17 @@ class TransferBuffer : public Component {
   // remains the only (graceful) guard.
   void set_override_limit(bool v) { this->override_limit_ = v; }
 
-  // Single-owner borrow, callable from any task (atomic claim). Returns the buffer base
-  // when `need` fits and the buffer is free, nullptr otherwise -- callers must treat a
+  // Single-owner borrow, callable from any task (atomic claim). Allocates and returns `need`
+  // bytes when they fit and nobody holds the buffer, nullptr otherwise -- callers must treat a
   // nullptr as "stream instead", never as an error.
   uint8_t *try_acquire(size_t need);
   void release();
-  size_t capacity() const { return this->buf_ != nullptr ? this->size_ : 0; }
-  // True only when the arena is DMA-capable PSRAM (S3/P4). Consumers that want to DMA out of the
-  // buffer must check this; on other chips the arena is memcpy-staging only.
-  bool is_dma_capable() const { return this->dma_capable_; }
+  size_t capacity() const { return this->usable_ ? this->size_ : 0; }
 
  protected:
   size_t size_{0};
   bool override_limit_{false};
-  bool dma_capable_{false};
+  bool usable_{false};
   uint8_t *buf_{nullptr};
   std::atomic<bool> busy_{false};
 };

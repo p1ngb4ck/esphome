@@ -249,6 +249,20 @@ void WebServerOTAComponent::setup() {
   base->add_handler(this);
 }
 
+#ifdef USE_ESP32
+bool WebServerOTAComponent::teardown() {
+  auto *base = web_server_base::global_web_server_base;
+  if (base == nullptr || callback_change_begin == nullptr)
+    return true;
+  base->remove_handler(this);
+  if (base->handler_busy(this))
+    return false;
+  if (this->ota_backend_)
+    this->abort_session_();
+  return true;
+}
+#endif
+
 void WebServerOTAComponent::dump_config() { ESP_LOGCONFIG(TAG, "Web Server OTA"); }
 
 }  // namespace esphome::web_server

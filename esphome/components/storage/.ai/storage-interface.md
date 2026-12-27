@@ -32,6 +32,8 @@ Everything here is our own code unless a claim is tagged with an esp-idf source.
   by DMA (no bounce). Hint for consumers to allocate the destination DMA-capable. (added this effort)
 - `STORAGE_CAP_DMA_D2D      = 1<<2` — device→device DMA, no intermediate buffer, via an endpoint
   (not yet implemented; no driver can honor it — SDMMC/USB DMA to memory, not peripheral→peripheral).
+- `STORAGE_CAP_RENAME       = 1<<3` — rename() moves a file in place, without copying its data (SD, USB, flash
+  partition, LittleFS, NFS, SMB, FTP; not S3, TFTP, optical).
 - Default 0: a driver opts in only after a verified real path. Contract: never advertise a cap the
   code does not honor.
 
@@ -40,7 +42,8 @@ Everything here is our own code unless a claim is tagged with an esp-idf source.
 - `for_each[_filesystem/_raw/_kv/_network/_path_based]`, `get(i)`/`size()`. storage.h:497
 - `register/unregister/quiesce_storage` with drain contract (no in-flight call on return);
   `is_registered`; hotplug callbacks `on_registered/unregistered/quiesce`. storage.h:466
-- Optional dir-change feed (`USE_STORAGE_CHANGE_FEED`). storage.h:531
+- Dir-change feed, run-time: acquired by a user (`change_feed_acquire()`), freed with its last user
+  (`change_feed_release()`), no define; `change_feed_wanted()` is the cheap test before a note. storage.h:635
 - `global_storage_registry`.
 
 ## StorageWorker (`storage_worker.h:455`) — async, `USE_STORAGE_WORKER`
@@ -127,9 +130,10 @@ loop-sliced. Two engines share one queue. Completions ALWAYS fire on the main lo
   the component's loop, enabled from the task. Actions `usb_cdrom.eject` / `usb_cdrom.load` (mount_path optional).
 
 ## TransferBuffer (`transfer_buffer.h`) — optional, `USE_STORAGE_TRANSFER_BUFFER`
-- Single-owner PSRAM staging arena; `try_acquire(need)`/`release()`; `capacity()`; `is_dma_capable()`.
+- Single-owner PSRAM staging buffer; `try_acquire(need)`/`release()`; `capacity()` (the most one can borrow).
+- Exists only while borrowed (2026-12-19): `try_acquire` allocates `need`, `release` frees it; nothing at setup.
 - DMA-capable ONLY on S3/P4 (`MALLOC_CAP_SPIRAM|MALLOC_CAP_DMA`), else plain external RAM
-  (memcpy staging). transfer_buffer.cpp:49-55. Purely additive: absent/busy/small → consumer streams.
+  (memcpy staging). Purely additive: absent/busy/no room → consumer streams.
 - `global_transfer_buffer`.
 
 ## Free helpers (`storage.cpp`)

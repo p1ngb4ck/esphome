@@ -14,8 +14,11 @@
 #include "esphome/components/storage/storage_worker.h"
 #endif
 
+#include "esphome/components/web_file_api/file_api.h"
+#include "esphome/components/web_server/web_tabs.h"
+
 namespace esphome {
-namespace web_server {
+namespace web_file_browser {
 
 // Serves the advanced file browser's assets, always out of PSRAM.
 //
@@ -33,7 +36,7 @@ namespace web_server {
 // Either way the load happens ONCE and every request is served straight from the PSRAM buffer;
 // the serve path never reads storage. (When there is no PSRAM to preload into, the file API
 // falls back to streaming a storage-backed asset from the medium per request.)
-class FileExplorerAssets : public Component {
+class FileExplorerAssets : public Component, public web_file_api::WebAssetSource {
  public:
   // One asset: a URL, its type, and where its bytes come from.
   struct Asset {
@@ -49,8 +52,23 @@ class FileExplorerAssets : public Component {
 
   void setup() override;
   void loop() override;
+  bool teardown() override;
+  void on_safe_shutdown() override { this->rebooting_ = true; }
   float get_setup_priority() const override { return setup_priority::LATE; }
   void dump_config() override;
+  void set_file_api(web_file_api::WebServerFileApi *api) { this->file_api_ = api; }
+  void set_web_server(web_server::WebServer *server) { this->web_server_ = server; }
+  void set_tab(const char *id, const char *title, const char *url, uint8_t order) {
+    this->tab_.id = id;
+    this->tab_.title = title;
+    this->tab_.url = url;
+    this->tab_.order = order;
+  }
+  void set_tab_script(const uint8_t *script, size_t size) {
+    this->tab_.script = script;
+    this->tab_.script_size = size;
+  }
+  bool find_asset(StringRef url, web_file_api::WebAsset &asset) const override;
 
   // Codegen emits one call per asset; the array it points at is a static in the generated
   // code, so this object never owns it.
@@ -89,8 +107,13 @@ class FileExplorerAssets : public Component {
   void abandon_load_(const char *reason, storage::StorageError err);
 #endif
 
+  bool rebooting_{false};
   Asset *assets_{nullptr};
   size_t asset_count_{0};
+  web_file_api::WebServerFileApi *file_api_{nullptr};
+  web_server::WebServer *web_server_{nullptr};
+  web_server::WebTab tab_{};
+  uint8_t closing_{0};
   bool ready_{false};
   // Only set once, so a storage that never appears does not log on every loop.
   bool warned_pending_{false};
@@ -112,7 +135,7 @@ class FileExplorerAssets : public Component {
 #endif
 };
 
-}  // namespace web_server
-}  // namespace esphome
+}
+}
 
 #endif  // USE_WEBSERVER_FILE_EXPLORER && USE_ESP_IDF

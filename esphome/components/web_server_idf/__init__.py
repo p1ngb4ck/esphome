@@ -137,6 +137,14 @@ async def to_code(config: ConfigType) -> None:
 # platform) OR USE_WEBSERVER_FILE_API (set by web_server -> file_api, whose
 # /files/upload handler drives the same parser); skip it only when neither
 # consumer is configured.
-FILTER_SOURCE_FILES = filter_source_files_from_defines(
+_define_filter = filter_source_files_from_defines(
     {"multipart.cpp": ("USE_WEBSERVER_OTA", "USE_WEBSERVER_FILE_API")}
 )
+
+
+def FILTER_SOURCE_FILES() -> list[str]:
+    from esphome.components.package_manager.build import KEY_PLACEMENT
+
+    if DOMAIN in CORE.data.get(KEY_PLACEMENT, {}).get("users", {}):
+        return []
+    return _define_filter()

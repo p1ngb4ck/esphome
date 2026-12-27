@@ -29,10 +29,12 @@ from esphome.const import (
     CONF_ID,
     CONF_INDEX,
     CONF_KEY,
+    CONF_NAME,
     CONF_ON_ERROR,
     CONF_ON_VALUE,
     CONF_PATH,
     CONF_SIZE,
+    CONF_STATE,
     CONF_TO,
 )
 from esphome.core import CORE, ID, CoroPriority, EsphomeError, coroutine_with_priority
@@ -311,6 +313,10 @@ def request_storage_device() -> None:
     _get_data().device_count += 1
 
 
+def requested_storage_devices() -> int:
+    return _get_data().device_count
+
+
 def request_path_length(length: int) -> None:
     """Called by each storage driver's to_code() with the longest relative path it can carry.
 
@@ -331,6 +337,23 @@ def request_fatfs_path_length() -> None:
     API bound that matches, and one who has no FATFS driver at all is unaffected.
     """
     _get_data().fatfs_path_bound = True
+
+
+_FATFS_SD_SOURCES = ["diskio/diskio_sdmmc.c", "vfs/vfs_fat_sdmmc.c"]
+_FATFS_FLASH_SOURCES = [
+    "diskio/diskio_bdl.c",
+    "diskio/diskio_rawflash.c",
+    "diskio/diskio_wl.c",
+    "vfs/vfs_fat_bdl.c",
+    "vfs/vfs_fat_spiflash.c",
+]
+
+
+def fatfs_package_libs(sd_card: bool) -> list[dict]:
+    libs = [{"lib": "fatfs", "exclude": [*_FATFS_SD_SOURCES, *_FATFS_FLASH_SOURCES]}]
+    if sd_card:
+        libs.append({"lib": "fatfs", "package": "fatfs_sd", "sources": _FATFS_SD_SOURCES})
+    return libs
 
 
 def validate_mount_path(value: str) -> str:
@@ -555,13 +578,17 @@ async def to_code(config: ConfigType) -> None:
         cg.add(mounter.set_mount_path(iso[CONF_MOUNT_PATH]))
         cg.add(mounter.set_max_images(iso[CONF_MAX_IMAGES]))
 
-    device_count = _get_data().device_count
-    cg.add(var.set_device_count(device_count))
+    @coroutine_with_priority(CoroPriority.FINAL)
+    async def _emit_device_count():
+        device_count = _get_data().device_count
+        cg.add(var.set_device_count(device_count))
+        if device_count > 0:
+            cg.add_define("USE_STORAGE_MAX_DEVICES", device_count)
+
     # Compile-time bound for the enumeration snapshot in StorageRegistry::for_each*. Only emit it
     # when a driver registered a device; with none (every tests/components/storage/ config) storage.h
     # keeps its own >0 fallback, so the header's "fallback unreachable in real builds" stays true.
-    if device_count > 0:
-        cg.add_define("USE_STORAGE_MAX_DEVICES", device_count)
+    CORE.add_job(_emit_device_count)
 
     cg.add(cg.RawExpression(f"{storage_ns}::global_storage_registry = {var}"))
 
@@ -1506,21 +1533,15 @@ async def raw_erase_action_to_code(
 
 
 # ---- file_system option (sd_storage / usb_storage) --------------------------------------
-# The option does not exist without esp32 enable_exfat: without exFAT the filesystem is
-# always FAT32, there is nothing to choose and nothing to probe -- the mount path stays
-# exactly as it is today. With exFAT enabled the option appears with default "auto"
-# (FatFs' own boot-sector detection inside f_mount); an explicit fat32/exfat probes the
-# medium BEFORE the mount and reformats first on mismatch, so the one mount that happens
-# is already on the requested filesystem.
 CONF_FILE_SYSTEM = "file_system"
 FILE_SYSTEM_AUTO = "auto"
 FILE_SYSTEM_FAT32 = "fat32"
 FILE_SYSTEM_EXFAT = "exfat"
 
-FILE_SYSTEM_SCHEMA_ENTRY = cv.Optional(CONF_FILE_SYSTEM)
-validate_file_system_value = cv.one_of(
-    FILE_SYSTEM_AUTO, FILE_SYSTEM_FAT32, FILE_SYSTEM_EXFAT, lower=True
-)
+FILE_SYSTEM_VALUES = {FILE_SYSTEM_AUTO: 0, FILE_SYSTEM_FAT32: 1, FILE_SYSTEM_EXFAT: 2}
+
+FILE_SYSTEM_SCHEMA_ENTRY = cv.Optional(CONF_FILE_SYSTEM, default=FILE_SYSTEM_AUTO)
+validate_file_system_value = cv.enum(FILE_SYSTEM_VALUES, lower=True)
 
 
 def _esp32_exfat_enabled(fconf) -> bool:
@@ -1540,7 +1561,7 @@ def _esp32_exfat_enabled(fconf) -> bool:
 
 def final_validate_file_system(config) -> None:
     """Reject the option outright when exFAT is not compiled in."""
-    if CONF_FILE_SYSTEM not in config:
+    if config.get(CONF_FILE_SYSTEM, FILE_SYSTEM_AUTO) == FILE_SYSTEM_AUTO:
         return
     if not _esp32_exfat_enabled(fv.full_config.get()):
         raise cv.Invalid(
@@ -1557,8 +1578,7 @@ async def file_system_to_code(var, config) -> None:
 
     cg.add_define("USE_STORAGE_FILE_SYSTEM_SELECT")
     fs = config.get(CONF_FILE_SYSTEM, FILE_SYSTEM_AUTO)
-    value = {FILE_SYSTEM_AUTO: 0, FILE_SYSTEM_FAT32: 1, FILE_SYSTEM_EXFAT: 2}[fs]
-    cg.add(var.set_requested_file_system(value))
+    cg.add(var.set_requested_file_system(FILE_SYSTEM_VALUES[fs]))
 
 
 _ISO_MOUNT_ACTION_SCHEMA = cv.Schema(
@@ -1613,4 +1633,60 @@ async def iso_unmount_action_to_code(
         await automation.build_automation(
             var.get_complete_trigger(), [(cg.std_string, "x")], on_complete
         )
+    return var
+
+
+CONF_STEPS = "steps"
+CONF_DETAIL = "detail"
+
+BenchStepsClearAction = storage_ns.class_("BenchStepsClearAction", automation.Action)
+BenchStepSetAction = storage_ns.class_("BenchStepSetAction", automation.Action)
+
+
+async def _bench_steps(config: ConfigType) -> cg.RawExpression:
+    glob = await cg.get_variable(config[CONF_STEPS])
+    return cg.RawExpression(f"&{glob}->value()")
+
+
+@automation.register_action(
+    "storage.bench.steps_clear",
+    BenchStepsClearAction,
+    cv.maybe_simple_value(
+        cv.Schema({cv.Required(CONF_STEPS): cv.use_id(globals_.GlobalsComponent)}),
+        key=CONF_STEPS,
+    ),
+    synchronous=True,
+)
+async def bench_steps_clear_to_code(
+    config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args: list
+):
+    return cg.new_Pvariable(action_id, template_arg, await _bench_steps(config))
+
+
+@automation.register_action(
+    "storage.bench.step_set",
+    BenchStepSetAction,
+    cv.Schema(
+        {
+            cv.Required(CONF_STEPS): cv.use_id(globals_.GlobalsComponent),
+            cv.Required(CONF_KEY): cv.templatable(cv.string),
+            cv.Optional(CONF_NAME): cv.templatable(cv.string),
+            cv.Optional(CONF_STATE): cv.templatable(cv.string),
+            cv.Optional(CONF_DETAIL): cv.templatable(cv.string),
+        }
+    ),
+    synchronous=True,
+)
+async def bench_step_set_to_code(
+    config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args: list
+):
+    var = cg.new_Pvariable(action_id, template_arg, await _bench_steps(config))
+    for key, setter in (
+        (CONF_KEY, var.set_key),
+        (CONF_NAME, var.set_name),
+        (CONF_STATE, var.set_state),
+        (CONF_DETAIL, var.set_detail),
+    ):
+        if (value := config.get(key)) is not None:
+            cg.add(setter(await cg.templatable(value, args, cg.std_string)))
     return var

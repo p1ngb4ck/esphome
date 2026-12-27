@@ -11,12 +11,14 @@
 #include "esphome/core/component.h"
 #include "esphome/core/entity_base.h"
 #include "esphome/core/entity_includes.h"
+#include "esphome/core/controller_registry.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/progmem.h"
 #ifdef USE_LOGGER
 #include "esphome/components/logger/logger.h"
 #endif
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <string>
@@ -36,19 +38,16 @@ extern const uint8_t ESPHOME_WEBSERVER_JS_INCLUDE[] PROGMEM;
 extern const size_t ESPHOME_WEBSERVER_JS_INCLUDE_SIZE;
 #endif
 
-#ifdef USE_WEBSERVER_FILE_BROWSER
-// See file_api.h — declared here as well so main.cpp (which always includes this header)
-// gives the codegen-emitted constexpr definition external linkage.
-extern const uint8_t ESPHOME_WEBSERVER_FILE_BROWSER_JS[] PROGMEM;
-extern const size_t ESPHOME_WEBSERVER_FILE_BROWSER_JS_SIZE;
-#endif
-
-#ifdef USE_WEBSERVER_PACKAGE_API
-extern const uint8_t ESPHOME_WEBSERVER_PACKAGES_JS[] PROGMEM;
-extern const size_t ESPHOME_WEBSERVER_PACKAGES_JS_SIZE;
+#ifdef USE_ESP32
+namespace esphome::cert_store {
+class CertStore;
+}
 #endif
 
 namespace esphome::web_server {
+
+struct WebTab;
+using GroupSend = bool (*)(void *session, const char *message, size_t length);
 
 // Every platform cuts a log event here: nothing a browser log view needs is longer, and it bounds
 // the tail a stalled client keeps.
@@ -121,7 +120,13 @@ enum JsonDetail { DETAIL_ALL, DETAIL_STATE };
  * under the '/light/...', '/sensor/...', ... URLs. A full documentation for this API
  * can be found under https://esphome.io/web-api/.
  */
-class WebServer final : public Component, public AsyncWebHandler {
+class WebServer final : public Component,
+                        public AsyncWebHandler
+#ifdef USE_CONTROLLER_REGISTRY
+    ,
+                        public RuntimeController
+#endif
+{
  public:
   WebServer(web_server_base::WebServerBase *base);
 
@@ -152,17 +157,61 @@ class WebServer final : public Component, public AsyncWebHandler {
    * @param expose_log.
    */
   void set_expose_log(bool expose_log) { this->expose_log_ = expose_log; }
+  void set_publish_all_entities(bool publish_all_entities) { this->publish_all_entities_ = publish_all_entities; }
+#if defined(USE_ESP32) && defined(USE_WEBSERVER_AUTH)
+  void set_port(uint16_t port) { this->base_->set_port(port); }
+  void set_auth_username(const char *username) { this->base_->set_auth_username(username); }
+  void set_auth_password(const char *password) { this->base_->set_auth_password(password); }
+#endif
+#ifdef USE_ESP32
+  void set_tls_certificate(const char *name);
+  void set_tls_port(uint16_t port) { this->tls_port_ = port; }
+  void set_tls_max_sessions(uint8_t sessions) { this->tls_max_sessions_ = sessions; }
+  void set_cert_store(cert_store::CertStore *store) { this->cert_store_ = store; }
+#endif
 
   // ========== INTERNAL METHODS ==========
   // (In most use cases you won't need these)
   /// Setup the internal web server and register handlers.
   void setup() override;
   void loop() override;
+#ifdef USE_ESP32
+  bool teardown() override;
+#endif
 
   void dump_config() override;
 
 #ifdef USE_LOGGER
   void on_log(uint8_t level, const char *tag, const char *message, size_t message_len);
+#endif
+  void send_event(const char *event, const char *message, size_t length);
+  bool send_sorting_groups(GroupSend send, void *session);
+  bool lists_entity(const EntityBase *entity) const {
+#ifdef USE_WEBSERVER_TABS
+#ifdef USE_DEVICES
+    if (entity->get_device() != nullptr)
+      return true;
+#endif
+    return this->config_holder_ == nullptr || entity->get_entity_category() != ENTITY_CATEGORY_CONFIG;
+#else
+    return true;
+#endif
+  }
+  void set_index_page(const uint8_t *page, size_t size) {
+    this->index_page_ = page;
+    this->index_page_size_ = size;
+  }
+#ifdef USE_WEBSERVER_TABS
+  void set_tabs_script(const uint8_t *script, size_t size) {
+    this->tabs_script_ = script;
+    this->tabs_script_size_ = size;
+  }
+  void set_tab_strip(bool strip) { this->tab_strip_ = strip; }
+  void add_tab(WebTab *tab);
+  void remove_tab(WebTab *tab);
+  bool tab_busy(const WebTab *tab) const;
+  void hold_config_entities(const void *holder);
+  void release_config_entities(const void *holder);
 #endif
 
   /// MQTT setup priority.
@@ -424,6 +473,7 @@ class WebServer final : public Component, public AsyncWebHandler {
 
 #ifdef USE_WEBSERVER_SORTING
   void add_entity_config(EntityBase *entity, float weight, uint64_t group);
+  static void remove_entity_config_(void *server, void *entity, void *unused);
   void add_sorting_group(uint64_t group_id, const std::string &group_name, float weight);
 
   std::map<EntityBase *, SortingComponents> sorting_entities_;
@@ -435,6 +485,23 @@ class WebServer final : public Component, public AsyncWebHandler {
  protected:
   // Declared here so it packs into the padding after include_internal_
   bool expose_log_{true};
+  const uint8_t *index_page_{nullptr};
+  size_t index_page_size_{0};
+  bool publish_all_entities_{true};
+#ifdef USE_ESP32
+  void tls_start_();
+  void tls_read_(bool key);
+  void tls_loaded_(bool key, bool ok, bool busy, char *pem, size_t len);
+  void tls_release_();
+  cert_store::CertStore *cert_store_{nullptr};
+  char *tls_cert_pem_{nullptr};
+  size_t tls_cert_len_{0};
+  char tls_name_[32]{};
+  uint16_t tls_port_{443};
+  uint8_t tls_max_sessions_{4};
+  bool tls_reading_{false};
+  bool tls_stopping_{false};
+#endif
 
   // Out of line so the per-domain update callbacks stay small
   // source stays the concrete entity pointer, since the generators cast it back to that type
@@ -524,6 +591,34 @@ class WebServer final : public Component, public AsyncWebHandler {
 #endif
 #ifdef USE_WEBSERVER_JS_INCLUDE
   const char *js_include_{nullptr};
+#endif
+#ifdef USE_WEBSERVER_SORTING
+  static const char *config_group_(void *server, const EntityBase *entity);
+#endif
+#ifdef USE_WEBSERVER_TABS
+  static void undo_tab_(void *server, void *tab, void *unused);
+  static void undo_hold_(void *server, void *holder, void *unused);
+  void handle_tabs_request_(AsyncWebServerRequest *request, const char *url);
+  WebTab *tabs_{nullptr};
+  const uint8_t *tabs_script_{nullptr};
+  size_t tabs_script_size_{0};
+  const void *config_holder_{nullptr};
+  // One for the HTTP task, one for the HTTPS task
+  std::atomic<const WebTab *> tab_serving_[2]{};
+  struct TabRequest {
+    TaskHandle_t waiter;
+    const char *url;
+    bool list;
+    char *text;
+    size_t text_size;
+    const WebTab *found;
+    std::atomic<const WebTab *> *serving;
+    std::atomic<bool> done;
+    TabRequest *next;
+  };
+  void serve_tab_request_();
+  std::atomic<TabRequest *> tab_request_{nullptr};
+  bool tab_strip_{true};
 #endif
 
  private:
