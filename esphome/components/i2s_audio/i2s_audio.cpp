@@ -70,6 +70,11 @@ int I2SAudioComponent::claim_port_() const {
 void I2SAudioComponent::setup() {
 #ifdef USE_I2S_AUDIO_NVS
   this->apply_nvs_();
+  if (this->enabled_ && this->claim_port_() < 0) {
+    ESP_LOGE(TAG, "I2S bus LRCLK %d BCLK %d: no free I2S port, not started", this->lrclk_pin_, this->bclk_pin_);
+    this->mark_failed();
+    return;
+  }
 #endif
 #ifdef USE_I2S_AUDIO_FULL_DUPLEX
   if (!this->is_full_duplex())
@@ -105,6 +110,33 @@ void I2SAudioComponent::setup() {
     this->mark_failed();
   }
 #endif
+}
+
+bool I2SAudioComponent::teardown() {
+#ifdef USE_I2S_AUDIO_FULL_DUPLEX
+  if (this->rx_in_use_ || this->tx_in_use_)
+    return false;
+#endif
+  if (!this->lock_.try_lock())
+    return false;
+#ifdef USE_I2S_AUDIO_FULL_DUPLEX
+  if (this->tx_handle_ != nullptr) {
+    i2s_del_channel(this->tx_handle_);
+    this->tx_handle_ = nullptr;
+  }
+  if (this->rx_handle_ != nullptr) {
+    i2s_del_channel(this->rx_handle_);
+    this->rx_handle_ = nullptr;
+  }
+#endif
+#ifdef USE_I2S_AUDIO_NVS
+  if (this->port_ >= 0) {
+    claimed_ports &= ~(1 << this->port_);
+    this->port_ = -1;
+  }
+#endif
+  this->lock_.unlock();
+  return true;
 }
 
 #ifdef USE_I2S_AUDIO_FULL_DUPLEX

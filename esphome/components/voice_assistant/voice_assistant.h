@@ -11,6 +11,7 @@
 #include "esphome/components/audio/audio_transfer_buffer.h"
 #include "esphome/components/ring_buffer/ring_buffer.h"
 #include "esphome/components/api/api_pb2.h"
+#include "esphome/components/api/voice_assistant_bridge.h"
 #include "esphome/components/microphone/microphone_source.h"
 #ifdef USE_MEDIA_PLAYER
 #include "esphome/components/media_player/media_player.h"
@@ -110,12 +111,6 @@ struct Timer {
   }
 };
 
-struct WakeWord {
-  std::string id;
-  std::string wake_word;
-  std::vector<std::string> trained_languages;
-};
-
 #ifdef USE_VOICE_ASSISTANT_WAKE_WORD_AUDIO
 struct WakeWordDetection {
   std::string id;
@@ -126,12 +121,6 @@ struct WakeWordDetection {
 };
 #endif
 
-struct Configuration {
-  std::vector<WakeWord> available_wake_words;
-  std::vector<std::string> active_wake_words;
-  uint32_t max_active_wake_words;
-};
-
 #ifdef USE_MEDIA_PLAYER
 enum class MediaPlayerResponseState : uint8_t {
   IDLE,
@@ -141,16 +130,28 @@ enum class MediaPlayerResponseState : uint8_t {
 };
 #endif
 
-class VoiceAssistant final : public Component {
+class VoiceAssistant final : public Component, public api::VoiceAssistantBridge {
  public:
   VoiceAssistant();
+  ~VoiceAssistant();
 
   void loop() override;
   void setup() override;
+  bool teardown() override {
+    if (!this->safe_mode_suspend()) {
+      this->loop();
+      if (this->state_ != State::IDLE)
+        return false;
+    }
+    this->deallocate_buffers_();
+    this->socket_.reset();
+    this->udp_socket_running_ = false;
+    return true;
+  }
   float get_setup_priority() const override;
-  void start_streaming();
-  void start_streaming(struct sockaddr_storage *addr, uint16_t port);
-  void failed_to_start();
+  void start_streaming() override;
+  void start_streaming(struct sockaddr_storage *addr, uint16_t port) override;
+  void failed_to_start() override;
 
   void set_microphone_source(microphone::MicrophoneSource *mic_source) { this->mic_source_ = mic_source; }
   void set_microphone_source2(microphone::MicrophoneSource *mic_source2) { this->mic_source2_ = mic_source2; }
@@ -179,7 +180,7 @@ class VoiceAssistant final : public Component {
     return LEGACY_INITIAL_VERSION;
   }
 
-  uint32_t get_feature_flags() const {
+  uint32_t get_feature_flags() const override {
     uint32_t flags = 0;
     flags |= VoiceAssistantFeature::FEATURE_VOICE_ASSISTANT;
     flags |= VoiceAssistantFeature::FEATURE_API_AUDIO;
@@ -212,12 +213,15 @@ class VoiceAssistant final : public Component {
   void request_start(bool continuous, bool silence_detection);
   void request_stop();
 
-  void on_event(const api::VoiceAssistantEventResponse &msg);
-  void on_audio(const api::VoiceAssistantAudio &msg);
-  void on_timer_event(const api::VoiceAssistantTimerEventResponse &msg);
-  void on_announce(const api::VoiceAssistantAnnounceRequest &msg);
-  void on_set_configuration(const std::vector<std::string> &active_wake_words);
-  const Configuration &get_configuration();
+  bool safe_mode_suspend() override;
+  void safe_mode_resume() override { this->safe_stop_requested_ = false; }
+
+  void on_event(const api::VoiceAssistantEventResponse &msg) override;
+  void on_audio(const api::VoiceAssistantAudio &msg) override;
+  void on_timer_event(const api::VoiceAssistantTimerEventResponse &msg) override;
+  void on_announce(const api::VoiceAssistantAnnounceRequest &msg) override;
+  void on_set_configuration(const std::vector<std::string> &active_wake_words) override;
+  const Configuration &get_configuration() override;
 
   bool is_running() const { return this->state_ != State::IDLE; }
   void set_continuous(bool continuous) { this->continuous_ = continuous; }
@@ -269,8 +273,8 @@ class VoiceAssistant final : public Component {
   }
 #endif
 
-  void client_subscription(api::APIConnection *client, bool subscribe, uint32_t flags = 0);
-  api::APIConnection *get_api_connection() const { return this->api_client_; }
+  void client_subscription(api::APIConnection *client, bool subscribe, uint32_t flags = 0) override;
+  api::APIConnection *get_api_connection() const override { return this->api_client_; }
 
   void set_wake_word(const std::string &wake_word) { this->wake_word_ = wake_word; }
 
@@ -481,6 +485,7 @@ class VoiceAssistant final : public Component {
   // Changes whenever api_client_ does, so a deferred event of an earlier subscription is dropped
   uint8_t client_generation_{0};
   bool continuous_{false};
+  bool safe_stop_requested_{false};
   // A pipeline was requested and on_end has not fired for it yet
   bool end_pending_{false};
   // Set on RUN_START; cleared by RUN_END, the next start or an unsubscribe

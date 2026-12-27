@@ -5,6 +5,7 @@
 #include "../i2s_audio.h"
 #include "dc_offset_filter.h"
 
+#include "esphome/components/i2s_audio_isr/i2s_audio_isr.h"
 #include "esphome/components/microphone/microphone.h"
 #include "esphome/core/component.h"
 
@@ -13,18 +14,19 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
-#include <atomic>
-
 namespace esphome::i2s_audio {
 
 class I2SAudioMicrophone final : public I2SAudioIn, public microphone::Microphone, public Component {
  public:
+  ~I2SAudioMicrophone();
   void setup() override;
   void dump_config() override;
   void start() override;
   void stop() override;
 
   void loop() override;
+  void on_shutdown() override { this->teardown(); }
+  bool teardown() override;
 
   void set_correct_dc_offset(bool correct_dc_offset) { this->correct_dc_offset_ = correct_dc_offset; }
 
@@ -67,24 +69,12 @@ class I2SAudioMicrophone final : public I2SAudioIn, public microphone::Microphon
 
   static void mic_task(void *params);
 
-  /// @brief Records the byte count and time of each DMA buffer the driver queues for reading.
-  static bool i2s_on_recv_cb(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx);
-  /// @brief Counts a buffer the driver dropped because the task fell behind; it will never be read.
-  static bool i2s_on_recv_q_ovf_cb(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx);
-
   SemaphoreHandle_t active_listeners_semaphore_{nullptr};
   EventGroupHandle_t event_group_{nullptr};
 
   TaskHandle_t task_handle_{nullptr};
 
-  // Written by the DMA interrupt and read by the mic task, under dma_lock_. Since the channel was enabled: the bytes
-  // received (wrapping), and the time the newest buffer was received, or 0 if none has been.
-  portMUX_TYPE dma_lock_ = portMUX_INITIALIZER_UNLOCKED;
-  uint32_t dma_bytes_received_{0};
-  int64_t dma_receive_time_us_{0};
-  // Buffers dropped from the driver's full queue since the channel was enabled, wrapping. The interrupt is its only
-  // writer, so it needs no lock.
-  std::atomic<uint32_t> dma_buffers_dropped_{0};
+  i2s_audio_isr::RxState *isr_state_{nullptr};
 
   // Bytes the mic task has read since the channel was enabled, wrapping. A full duplex channel can stay enabled
   // across microphone sessions, so this outlives the task.

@@ -54,9 +54,12 @@ class SpeakerMediaPlayer final : public Component,
 #endif
 {
  public:
+  ~SpeakerMediaPlayer();
   float get_setup_priority() const override { return esphome::setup_priority::PROCESSOR; }
   void setup() override;
   void loop() override;
+  void on_shutdown() override;
+  bool teardown() override;
 
 #ifdef USE_OTA_STATE_LISTENER
   void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *comp) override;
@@ -90,6 +93,14 @@ class SpeakerMediaPlayer final : public Component,
     this->media_format_ = media_format;
   }
 
+  void set_media_device_volume(bool device_volume) { this->media_device_volume_ = device_volume; }
+  void set_announcement_device_volume(bool device_volume) { this->announcement_device_volume_ = device_volume; }
+  template<typename Router> void follow_device_volume(Router *router) {
+    router->add_on_device_volume_callback([this](float volume) { this->device_volume_changed(volume); });
+    this->device_volume_ = router->device_volume();
+  }
+  void device_volume_changed(float volume);
+
 #ifdef USE_SPEAKER_MEDIA_PLAYER_MUTE_CALLBACK
   /// Called on the main loop with the new mute state
   template<typename F> void add_on_mute_callback(F &&callback) { this->mute_callback_.add(std::forward<F>(callback)); }
@@ -114,7 +125,12 @@ class SpeakerMediaPlayer final : public Component,
   void set_volume_(float volume, bool publish = true);
 
   /// @brief Remaps a volume to the configured limits and sends it to the speakers.
-  void apply_speaker_volume_(float volume);
+  void apply_speaker_volume_(float volume, bool to_devices = true);
+  float bounded_volume_(float volume) const;
+  float player_volume_(float bounded_volume) const;
+  void notify_volume_(float volume);
+  void restore_volume_(float volume);
+  bool take_device_volume_();
 
   /// @brief Returns a callable that sends a volume to the speakers, for announcement_volume_ to apply its changes.
   auto speaker_volume_applier_() {
@@ -129,9 +145,7 @@ class SpeakerMediaPlayer final : public Component,
   /// @brief Saves the current volume and mute state to the flash for restoration.
   void save_volume_restore_state_();
 
-  /// Returns true if the media player has only the announcement pipeline defined, false if both the announcement and
-  /// media pipelines are defined.
-  inline bool single_pipeline_() { return (this->media_speaker_ == nullptr); }
+  inline bool announcement_only_() { return (this->media_speaker_ == nullptr); }
 
   /// Stops the media pipeline and polls until stopped to unpause it, avoiding an audible glitch.
   void stop_and_unpause_media_();
@@ -158,7 +172,7 @@ class SpeakerMediaPlayer final : public Component,
   bool announcement_item_failed_{false};
   uint32_t announcement_playlist_delay_ms_{0};
 
-  QueueHandle_t media_control_command_queue_;
+  QueueHandle_t media_control_command_queue_{nullptr};
 
   std::deque<PlaylistItem> announcement_playlist_;
   std::deque<PlaylistItem> media_playlist_;
@@ -183,6 +197,11 @@ class SpeakerMediaPlayer final : public Component,
 
   float volume_max_;
   float volume_min_;
+
+  float device_volume_{-1.0f};
+  bool media_device_volume_{false};
+  bool announcement_device_volume_{false};
+  bool applying_volume_{false};
 
   AnnouncementVolume announcement_volume_;
 

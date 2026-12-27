@@ -569,9 +569,21 @@ async def to_code(config):
         cg.add(var.set_task_stack_in_psram(True))
         psram.request_external_task_stack()
 
-    esp32.add_idf_component(name="espressif/esp-tflite-micro", ref="1.4.4")
+    esp32.add_idf_component(
+        name="espressif/esp-tflite-micro",
+        ref="1.4.4",
+        override_path=esp32.sync_registry_component(
+            "espressif", "esp-tflite-micro", "1.4.4", [("CMakeLists.txt", *esp32.CMAKE_MINIMUM_PATCH)]
+        ),
+    )
     # Pin esp-nn for stable future builds (esp-tflite-micro depends on esp-nn)
-    esp32.add_idf_component(name="espressif/esp-nn", ref="1.6.0")
+    esp32.add_idf_component(
+        name="espressif/esp-nn",
+        ref="1.6.0",
+        override_path=esp32.sync_registry_component(
+            "espressif", "esp-nn", "1.6.0", [("CMakeLists.txt", *esp32.CMAKE_MINIMUM_PATCH)]
+        ),
+    )
 
     esp32.add_idf_component(name="esphome/esp-micro-speech-features", ref="1.2.3")
 

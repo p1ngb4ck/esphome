@@ -128,7 +128,7 @@ void I2SAudioSpeaker::run_speaker_task() {
   std::unique_ptr<audio::RingBufferAudioSource> audio_source;
 
   // Assembles a DMA buffer that cannot be written straight from the ring buffer, so it still goes out in one write
-  RAMAllocator<uint8_t> staging_allocator(RAMAllocator<uint8_t>::PREFER_INTERNAL);
+  RAMAllocator<uint8_t> staging_allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
   uint8_t *staging_buffer = staging_allocator.allocate(dma_buffer_bytes);
   // Staging bytes that may be non-zero; everything past them is silence
   size_t staging_dirty_bytes = 0;
@@ -177,8 +177,10 @@ void I2SAudioSpeaker::run_speaker_task() {
   if (successful_setup) {
     // Register the on_sent callback BEFORE enabling the channel so the very first transmitted buffer
     // generates a queued event that pairs with the first preloaded silence record.
-    const i2s_event_callbacks_t callbacks = {.on_sent = i2s_on_sent_cb};
-    i2s_channel_register_event_callback(this->tx_handle_, &callbacks, this);
+    this->isr_state_->event_queue = this->i2s_event_queue_;
+    this->isr_state_->records_queue = this->write_records_queue_;
+    const i2s_event_callbacks_t callbacks = {.on_sent = i2s_audio_isr::tx_on_sent};
+    i2s_channel_register_event_callback(this->tx_handle_, &callbacks, this->isr_state_);
 
     if (i2s_channel_enable(this->tx_handle_) != ESP_OK) {
       ESP_LOGV(TAG, "Failed to enable I2S channel");

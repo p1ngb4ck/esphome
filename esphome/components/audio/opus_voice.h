@@ -2,12 +2,16 @@
 
 #include "esphome/core/defines.h"
 
-#ifdef USE_AUDIO_OPUS_SUPPORT
+#ifdef USE_ESP32
 
 #include <cstddef>
 #include <cstdint>
 
 namespace esphome::audio {
+
+struct AudioCodecInfo;
+
+bool opus_voice_available();
 
 class OpusVoiceEncoder {
  public:
@@ -22,6 +26,7 @@ class OpusVoiceEncoder {
 
  protected:
   void *encoder_{nullptr};
+  const AudioCodecInfo *codec_{nullptr};
   size_t frame_samples_{0};
   uint8_t channels_{1};
 };
@@ -36,6 +41,7 @@ class OpusVoiceDecoder {
 
  protected:
   void *decoder_{nullptr};
+  const AudioCodecInfo *codec_{nullptr};
 };
 
 }

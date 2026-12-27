@@ -38,6 +38,7 @@ from esphome.types import ConfigType
 
 CODEOWNERS = ["@jesserockz"]
 DEPENDENCIES = ["esp32"]
+AUTO_LOAD = ["i2s_audio_isr"]
 DOMAIN = "i2s_audio"
 MULTI_CONF = True
 
@@ -368,12 +369,13 @@ def add_speaker_dma_defines() -> None:
 
     A flash erase (an NVS page rollover, say) stalls code run from flash for 20 to 70 ms, so the queue covers most of
     that. Code run from PSRAM keeps going, so a 24 ms queue only has to cover scheduling delays.
+    A full duplex bus keeps the long queue: the microphone shares it, and a lost buffer breaks echo cancellation.
     """
     data = _get_data()
     if data.speaker_dma_defines_added:
         return
     data.speaker_dma_defines_added = True
-    from_psram = execute_from_psram()
+    from_psram = execute_from_psram() and not data.full_duplex_buses
     cg.add_define("I2S_AUDIO_SPEAKER_DMA_BUFFER_DURATION_MS", 8 if from_psram else 10)
     cg.add_define("I2S_AUDIO_SPEAKER_DMA_BUFFERS_COUNT", 3 if from_psram else 5)
     cg.add_define("I2S_AUDIO_SPDIF_DMA_BUFFERS_COUNT", 6 if from_psram else 15)

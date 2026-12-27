@@ -59,6 +59,21 @@ void ResamplerSpeaker::dump_config() {
   }
 }
 
+void ResamplerSpeaker::check_output_taken_() {
+#ifdef USE_AUDIO_DEVICES
+  const bool taken = this->active_ < this->outputs_.size() &&
+                     this->audio_devices_->output_in_use(this->outputs_[this->active_].key, this);
+  if (taken == this->output_taken_)
+    return;
+  this->output_taken_ = taken;
+  if (taken) {
+    this->output_taken_trigger_.trigger();
+  } else {
+    this->output_free_trigger_.trigger();
+  }
+#endif
+}
+
 void ResamplerSpeaker::setup() {
   this->event_group_ = xEventGroupCreate();
   if (this->event_group_ == nullptr) {
@@ -67,20 +82,41 @@ void ResamplerSpeaker::setup() {
     return;
   }
 
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_) {
+    if (this->preference_key_ != 0)
+      this->load_preference_();
+    this->output_speaker_ = nullptr;
+    this->pending_speaker_ = nullptr;
+    this->disable_loop();
+    if (this->audio_devices_ != nullptr) {
+      this->audio_devices_->add_on_volume_callback([this](uint32_t key) {
+        if (this->output_speaker_ == nullptr || key != this->output_active_key())
+          return;
+        this->volume_ = this->audio_devices_->volume(key);
+        this->device_volume_callback_.call(this->volume_);
+      });
+      this->audio_devices_->add_on_use_callback([this]() { this->check_output_taken_(); });
+      this->joining_ = true;
+      this->audio_devices_->add_output_user(this);
+      this->joining_ = false;
+      if (!this->audio_devices_->boot_phase())
+        this->devices_settled();
+    }
+    return;
+  }
+#endif
+
   if (this->outputs_.empty() && this->groups_.empty()) {
     this->outputs_.push_back({this->output_speaker_, "", 0, this->target_sample_rate_,
                               this->passthrough_bits_per_sample_ ? static_cast<uint8_t>(0) : this->target_bits_per_sample_,
                               0, 0});
   }
-  if (this->preference_key_ != 0 && this->outputs_.size() + this->groups_.size() > 1) {
-    this->pref_ = global_preferences->make_preference<uint32_t>(this->preference_key_);
-    uint32_t stored = 0;
-    if (this->pref_.load(&stored))
-      this->wanted_key_ = stored;
-  }
+  if (this->preference_key_ != 0 && this->outputs_.size() + this->groups_.size() > 1)
+    this->load_preference_();
   this->output_speaker_ = nullptr;
   if (!this->outputs_.empty()) {
-    size_t index = 0;
+    size_t index = this->default_output_ < this->outputs_.size() ? this->default_output_ : 0;
     for (size_t i = 0; i < this->outputs_.size(); i++) {
       if (this->outputs_[i].key == this->wanted_key_)
         index = i;
@@ -96,10 +132,22 @@ void ResamplerSpeaker::setup() {
   this->disable_loop();
 }
 
+void ResamplerSpeaker::load_preference_() {
+  if (this->preference_loaded_)
+    return;
+  this->preference_loaded_ = true;
+  this->pref_ = global_preferences->make_preference<uint32_t>(this->preference_key_);
+  uint32_t stored = 0;
+  if (this->pref_.load(&stored))
+    this->wanted_key_ = stored;
+}
+
 void ResamplerSpeaker::hook_(speaker::Speaker *speaker) {
-  if (std::find(this->hooked_.begin(), this->hooked_.end(), speaker) != this->hooked_.end())
+  if (speaker == nullptr || std::find(this->hooked_.begin(), this->hooked_.end(), speaker) != this->hooked_.end())
     return;
   this->hooked_.push_back(speaker);
+  void *const scope = registration_scope;
+  registration_scope = this;
   speaker->add_audio_output_callback([this, speaker](uint32_t new_frames, int64_t write_timestamp) {
     if (this->output_speaker_ != speaker)
       return;
@@ -114,6 +162,7 @@ void ResamplerSpeaker::hook_(speaker::Speaker *speaker) {
       this->audio_output_callback_(new_frames, write_timestamp);
     }
   });
+  registration_scope = scope;
 }
 
 size_t ResamplerSpeaker::index_of_(const speaker::Speaker *speaker) const {
@@ -126,14 +175,29 @@ size_t ResamplerSpeaker::index_of_(const speaker::Speaker *speaker) const {
 
 void ResamplerSpeaker::add_group_output(size_t group, speaker::Speaker *speaker, const char *name, uint32_t key,
                                         uint32_t sample_rate, uint8_t bits_per_sample, uint8_t channels) {
-  if (group >= this->groups_.size() || this->index_of_(speaker) != this->outputs_.size())
+  if (group >= this->groups_.size())
     return;
-  const Group &g = this->groups_[group];
+  this->insert_output_(speaker, name, key, sample_rate, bits_per_sample, channels, this->groups_[group].order);
+}
+
+void ResamplerSpeaker::add_runtime_output(speaker::Speaker *speaker, const char *name, uint32_t key,
+                                          uint32_t sample_rate, uint8_t bits_per_sample, uint8_t channels,
+                                          int16_t position) {
+  if (this->preference_key_ != 0)
+    this->load_preference_();
+  this->insert_output_(speaker, name, key, sample_rate, bits_per_sample, channels,
+                       position < 0 ? this->next_order_ : static_cast<uint8_t>(position * 2));
+}
+
+void ResamplerSpeaker::insert_output_(speaker::Speaker *speaker, const char *name, uint32_t key, uint32_t sample_rate,
+                                      uint8_t bits_per_sample, uint8_t channels, uint8_t order) {
+  if (this->index_of_(speaker) != this->outputs_.size())
+    return;
   size_t position = 0;
-  while (position < this->outputs_.size() && this->outputs_[position].order <= g.order)
+  while (position < this->outputs_.size() && this->outputs_[position].order <= order)
     position++;
   this->outputs_.insert(this->outputs_.begin() + position,
-                        {speaker, name, key, sample_rate, bits_per_sample, channels, g.order});
+                        {speaker, name, key, sample_rate, bits_per_sample, channels, order, true});
   this->hook_(speaker);
   ESP_LOGI(TAG, "Output added: %s", name);
   if (this->output_speaker_ == nullptr) {
@@ -162,7 +226,7 @@ void ResamplerSpeaker::remove_output(speaker::Speaker *speaker) {
     speaker::Speaker *fallback = this->outputs_.empty() ? nullptr : this->outputs_[0].speaker;
     this->pending_speaker_ = fallback;
     this->switch_pending_ = true;
-    if (this->state_ == speaker::STATE_RUNNING || this->state_ == speaker::STATE_STARTING) {
+    if (this->is_running() || this->state_ == speaker::STATE_STARTING) {
       this->restart_after_switch_ = fallback != nullptr;
       this->waiting_for_output_ = false;
       this->enter_stopping_state_();
@@ -177,6 +241,145 @@ void ResamplerSpeaker::remove_output(speaker::Speaker *speaker) {
   }
   this->outputs_changed_callback_.call();
 }
+
+void ResamplerSpeaker::forget_output(speaker::Speaker *speaker) {
+  this->remove_output(speaker);
+  std::erase(this->hooked_, speaker);
+}
+
+#ifdef USE_AUDIO_DEVICES
+float ResamplerSpeaker::device_volume() const {
+  if (!this->use_devices_ || this->audio_devices_ == nullptr || this->output_speaker_ == nullptr)
+    return -1.0f;
+  return this->audio_devices_->volume(this->output_active_key());
+}
+
+void ResamplerSpeaker::output_added(audio_devices::OutputDevice *device, speaker::Speaker *speaker) {
+  if (speaker == nullptr || this->index_of_(speaker) != this->outputs_.size())
+    return;
+  const audio_devices::OutputFormat format = device->device_format();
+  const char *name = device->device_name();
+  this->outputs_.push_back({speaker, name, device->device_key(), format.sample_rate, format.bits_per_sample,
+                            format.channels, 0, true, static_cast<uint8_t>(device->device_type()),
+                            device->device_available()});
+  this->hook_(speaker);
+  ESP_LOGI(TAG, "Output added: %s", name);
+  this->active_ = this->index_of_(this->output_speaker_);
+  this->outputs_changed_callback_.call();
+  this->consider_output_(this->index_of_(speaker));
+}
+
+void ResamplerSpeaker::output_removed(audio_devices::OutputDevice *device, speaker::Speaker *speaker) {
+  const size_t index = this->index_of_(speaker);
+  if (index == this->outputs_.size())
+    return;
+  ESP_LOGI(TAG, "Output gone: %s", this->outputs_[index].name);
+  const bool was_target = this->target_output_() == speaker;
+  this->outputs_.erase(this->outputs_.begin() + index);
+  this->active_ = this->index_of_(this->output_speaker_);
+  this->outputs_changed_callback_.call();
+  if (was_target)
+    this->route_to_(this->fallback_output_());
+  this->active_ = this->index_of_(this->output_speaker_);
+}
+
+void ResamplerSpeaker::output_available(audio_devices::OutputDevice *device, speaker::Speaker *speaker,
+                                        bool available) {
+  const size_t index = this->index_of_(speaker);
+  if (index == this->outputs_.size() || this->outputs_[index].available == available)
+    return;
+  this->outputs_[index].available = available;
+  if (available) {
+    this->consider_output_(index);
+  } else if (this->target_output_() == speaker) {
+    this->route_to_(this->fallback_output_());
+  }
+}
+
+void ResamplerSpeaker::devices_settled() {
+  if (this->target_output_() == nullptr)
+    this->route_to_(this->fallback_output_());
+  const bool arrived = this->bluetooth_arrived_;
+  this->bluetooth_arrived_ = false;
+  if (!arrived || this->audio_devices_ == nullptr || !this->audio_devices_->bluetooth_autoswitch())
+    return;
+  for (const Output &output : this->outputs_) {
+    if (output.type != audio_devices::DEVICE_BLUETOOTH || !output.available)
+      continue;
+    if (this->target_output_() != output.speaker)
+      this->route_to_(output.speaker);
+    return;
+  }
+}
+
+speaker::Speaker *ResamplerSpeaker::fallback_output_() const {
+  if (this->audio_devices_ == nullptr || this->audio_devices_->boot_phase())
+    return nullptr;
+  speaker::Speaker *best = nullptr;
+  uint8_t best_rank = UINT8_MAX;
+  for (const Output &output : this->outputs_) {
+    if (!output.available)
+      continue;
+    if (this->wanted_key_ != 0 && output.key == this->wanted_key_)
+      return output.speaker;
+    const uint8_t rank = this->audio_devices_->rank(static_cast<audio_devices::DeviceType>(output.type));
+    if (best == nullptr || rank < best_rank) {
+      best = output.speaker;
+      best_rank = rank;
+    }
+  }
+  return best;
+}
+
+void ResamplerSpeaker::consider_output_(size_t index) {
+  if (index >= this->outputs_.size())
+    return;
+  const Output &output = this->outputs_[index];
+  speaker::Speaker *target = this->target_output_();
+  if (!output.available || target == output.speaker || this->audio_devices_ == nullptr)
+    return;
+  bool take = this->wanted_key_ != 0 && output.key == this->wanted_key_;
+  if (!take && (this->joining_ || this->audio_devices_->boot_phase())) {
+    if (output.type == audio_devices::DEVICE_BLUETOOTH)
+      this->bluetooth_arrived_ = true;
+    return;
+  }
+  if (!take && target == nullptr)
+    take = true;
+  if (!take) {
+    const size_t at = this->index_of_(target);
+    const bool listed = at < this->outputs_.size();
+    take = this->audio_devices_->takes_appeared(
+        static_cast<audio_devices::DeviceType>(output.type),
+        listed ? static_cast<audio_devices::DeviceType>(this->outputs_[at].type) : audio_devices::DEVICE_OTHER,
+        listed && this->wanted_key_ != 0 && this->outputs_[at].key == this->wanted_key_);
+  }
+  if (take)
+    this->route_to_(output.speaker);
+}
+
+void ResamplerSpeaker::route_to_(speaker::Speaker *speaker) {
+  this->pending_speaker_ = speaker;
+  if (speaker == this->output_speaker_ && !this->switch_pending_)
+    return;
+  this->switch_pending_ = true;
+  if (this->is_running() || this->state_ == speaker::STATE_STARTING) {
+    this->restart_after_switch_ = speaker != nullptr;
+    this->waiting_for_output_ = false;
+    this->enter_stopping_state_();
+  } else if (this->state_ == speaker::STATE_STOPPED) {
+    this->take_pending_output_();
+  }
+  this->enable_loop();
+}
+#else
+float ResamplerSpeaker::device_volume() const { return -1.0f; }
+void ResamplerSpeaker::output_added(audio_devices::OutputDevice *device, speaker::Speaker *speaker) {}
+void ResamplerSpeaker::output_removed(audio_devices::OutputDevice *device, speaker::Speaker *speaker) {}
+void ResamplerSpeaker::output_available(audio_devices::OutputDevice *device, speaker::Speaker *speaker,
+                                        bool available) {}
+void ResamplerSpeaker::devices_settled() {}
+#endif
 
 void ResamplerSpeaker::loop() {
   uint32_t event_group_bits = xEventGroupGetBits(this->event_group_);
@@ -365,6 +568,16 @@ void ResamplerSpeaker::loop() {
       }
       break;
   }
+  const bool running = (this->state_ != speaker::STATE_STOPPED && !this->waiting_for_output_) ||
+                       this->restart_after_format_ || (this->switch_pending_ && this->restart_after_switch_);
+  if (running != this->running_reported_) {
+    this->running_reported_ = running;
+    this->running_callback_.call(running);
+#ifdef USE_AUDIO_DEVICES
+    if (this->use_devices_ && this->audio_devices_ != nullptr)
+      this->audio_devices_->use_changed();
+#endif
+  }
 }
 
 void ResamplerSpeaker::set_start_error_(esp_err_t err) {
@@ -387,7 +600,7 @@ size_t ResamplerSpeaker::play(const uint8_t *data, size_t length, TickType_t tic
     xEventGroupClearBits(this->event_group_, ResamplingEventGroupBits::TASK_COMMAND_FINISH);
 
   size_t bytes_written = 0;
-  if (this->state_ == speaker::STATE_RUNNING && this->audio_stream_info_ != this->started_info_) {
+  if (this->is_running() && this->audio_stream_info_ != this->started_info_) {
     if (!this->format_changed_.exchange(true))
       this->enable_loop_soon_any_context();
     vTaskDelay(ticks_to_wait);
@@ -429,6 +642,15 @@ void ResamplerSpeaker::select_output(size_t index) {
   if (index >= this->outputs_.size())
     return;
   this->wanted_key_ = this->outputs_[index].key;
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_) {
+    if (this->preference_key_ != 0)
+      this->pref_.save(&this->wanted_key_);
+    if (this->outputs_[index].available)
+      this->route_to_(this->outputs_[index].speaker);
+    return;
+  }
+#endif
   if (this->preference_key_ != 0 && this->outputs_.size() + this->groups_.size() > 1)
     this->pref_.save(&this->wanted_key_);
   this->switch_to_(this->outputs_[index].speaker);
@@ -439,7 +661,7 @@ void ResamplerSpeaker::switch_to_(speaker::Speaker *speaker) {
   if (speaker == this->output_speaker_ && !this->switch_pending_)
     return;
   this->switch_pending_ = true;
-  if (this->state_ == speaker::STATE_RUNNING || this->state_ == speaker::STATE_STARTING) {
+  if (this->is_running() || this->state_ == speaker::STATE_STARTING) {
     this->restart_after_switch_ = true;
     this->waiting_for_output_ = false;
     this->enter_stopping_state_();
@@ -453,8 +675,17 @@ void ResamplerSpeaker::take_pending_output_() {
   this->apply_output_(this->pending_speaker_);
   if (this->output_speaker_ == nullptr) {
     ESP_LOGI(TAG, "Output: none");
+#ifdef USE_AUDIO_DEVICES
+    if (this->use_devices_ && this->audio_devices_ != nullptr)
+      this->audio_devices_->use_changed();
+#endif
     return;
   }
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_ && this->audio_devices_ != nullptr) {
+    this->volume_ = this->audio_devices_->volume(this->output_key(this->active_));
+  } else
+#endif
   if (this->volume_set_)
     this->output_speaker_->set_volume(this->volume_);
   if (this->mute_set_)
@@ -462,12 +693,22 @@ void ResamplerSpeaker::take_pending_output_() {
   this->output_speaker_->set_pause_state(pause);
   ESP_LOGI(TAG, "Output: %s", this->output_name(this->active_));
   this->output_callback_.call(this->active_);
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_ && this->audio_devices_ != nullptr) {
+    this->device_volume_callback_.call(this->volume_);
+    this->audio_devices_->use_changed();
+  }
+#endif
 }
 
 void ResamplerSpeaker::apply_output_(speaker::Speaker *speaker) {
   const size_t index = this->index_of_(speaker);
   if (index == this->outputs_.size()) {
     this->output_speaker_ = nullptr;
+#ifdef USE_AUDIO_DEVICES
+    if (this->use_devices_)
+      this->active_ = index;
+#endif
     return;
   }
   const Output &output = this->outputs_[index];
@@ -554,7 +795,7 @@ bool ResamplerSpeaker::has_unhandled_writes_() const {
 }
 
 bool ResamplerSpeaker::has_unplayed_audio() const {
-  return this->has_unhandled_writes_() || !this->output_speaker_->is_played_out();
+  return this->has_unhandled_writes_() || (this->output_speaker_ != nullptr && !this->output_speaker_->is_played_out());
 }
 
 void ResamplerSpeaker::set_mute_state(bool mute_state) {
@@ -634,7 +875,6 @@ void ResamplerSpeaker::resample_task(void *params) {
       audio::AudioResamplerState resampler_state = resampler->resample(true, &ms_differential);
       if (resampler_state == audio::AudioResamplerState::FINISHED) {
         this_resampler->drained_ring_writes_.store(ring_writes, std::memory_order_release);
-        // finish(): the input is used up, so the task ends
         if (event_bits & ResamplingEventGroupBits::TASK_COMMAND_FINISH)
           break;
         resampler_state = resampler->resample(false, &ms_differential);

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 namespace esphome::mixer_speaker {
 
@@ -68,6 +69,18 @@ static bool create_event_group(EventGroupHandle_t &event_group, Component *compo
   return true;
 }
 
+static OutputTether *make_output_tether(void *target) {
+  RAMAllocator<OutputTether> allocator(RAMAllocator<OutputTether>::ALLOC_EXTERNAL);
+  OutputTether *memory = allocator.allocate(1);
+  if (memory == nullptr) {
+    ESP_LOGE(TAG, "No PSRAM for an output hook");
+    return nullptr;
+  }
+  OutputTether *tether = ::new (memory) OutputTether();
+  tether->target.store(target, std::memory_order_release);
+  return tether;
+}
+
 void SourceSpeaker::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "Mixer Source Speaker\n"
@@ -88,6 +101,23 @@ void SourceSpeaker::setup() {
   // Start with loop disabled since we begin in STATE_STOPPED with no pending commands
   this->disable_loop();
 
+  if (this->parent_->is_runtime()) {
+    OutputTether *tether = make_output_tether(this);
+    if (tether == nullptr) {
+      this->mark_failed();
+      return;
+    }
+    this->tether_ = tether;
+    note_registration(&output_tether_unhooked, tether, reinterpret_cast<void *>(&output_tether_unhooked), tether);
+    this->parent_->get_output_speaker()->add_audio_output_callback(
+        [tether](uint32_t new_frames, int64_t write_timestamp) {
+          auto *source = static_cast<SourceSpeaker *>(tether->target.load(std::memory_order_acquire));
+          if (source != nullptr)
+            source->count_output_(new_frames, write_timestamp);
+        });
+    return;
+  }
+
   this->parent_->get_output_speaker()->add_audio_output_callback([this](uint32_t new_frames, int64_t write_timestamp) {
     // First, drain the playback delay (frames in pipeline before this source started contributing)
     uint32_t delay_to_drain = atomic_subtract_clamped(this->playback_delay_frames_, new_frames);
@@ -101,6 +131,18 @@ void SourceSpeaker::setup() {
       }
     }
   });
+}
+
+void SourceSpeaker::count_output_(uint32_t new_frames, int64_t write_timestamp) {
+  uint32_t delay_to_drain = atomic_subtract_clamped(this->playback_delay_frames_, new_frames);
+  uint32_t remaining_frames = new_frames - delay_to_drain;
+
+  if (remaining_frames > 0) {
+    uint32_t speakers_playback_frames = atomic_subtract_clamped(this->pending_playback_frames_, remaining_frames);
+    if (speakers_playback_frames > 0) {
+      this->audio_output_callback_(speakers_playback_frames, write_timestamp);
+    }
+  }
 }
 
 void SourceSpeaker::loop() {
@@ -246,6 +288,7 @@ void SourceSpeaker::send_command_(uint32_t command_bit, bool wake_loop) {
       App.wake_loop_threadsafe();
     }
   }
+  this->parent_->wake_driver_();
 }
 
 void SourceSpeaker::start() { this->send_command_(SOURCE_SPEAKER_COMMAND_START, true); }
@@ -319,6 +362,7 @@ bool SourceSpeaker::get_mute_state() { return this->parent_->get_output_speaker(
 void SourceSpeaker::set_volume(float volume) {
   this->volume_ = volume;
   this->parent_->get_output_speaker()->set_volume(volume);
+  this->parent_->volume_set_(volume);
 }
 
 float SourceSpeaker::get_volume() { return this->parent_->get_output_speaker()->get_volume(); }
@@ -370,6 +414,23 @@ void MixerSpeaker::setup() {
     return;
   }
 
+  if (this->runtime_) {
+    OutputTether *tether = make_output_tether(this);
+    if (tether == nullptr) {
+      this->mark_failed();
+      return;
+    }
+    this->tether_ = tether;
+    note_registration(&output_tether_unhooked, tether, reinterpret_cast<void *>(&output_tether_unhooked), tether);
+    this->output_speaker_->add_audio_output_callback([tether](uint32_t new_frames, int64_t write_timestamp) {
+      auto *mixer = static_cast<MixerSpeaker *>(tether->target.load(std::memory_order_acquire));
+      if (mixer != nullptr)
+        atomic_subtract_clamped(mixer->frames_in_pipeline_, new_frames);
+    });
+    this->disable_loop();
+    return;
+  }
+
   // Register callback to track frames in the output pipeline
   this->output_speaker_->add_audio_output_callback([this](uint32_t new_frames, int64_t write_timestamp) {
     atomic_subtract_clamped(this->frames_in_pipeline_, new_frames);
@@ -377,6 +438,59 @@ void MixerSpeaker::setup() {
 
   // Start with loop disabled since no task is running and no commands are pending
   this->disable_loop();
+}
+
+bool MixerSpeaker::add_runtime_source_speaker(SourceSpeaker *source_speaker) {
+  if (!this->runtime_ || source_speaker == nullptr || this->task_.is_created())
+    return false;
+  for (SourceSpeaker *listed : this->source_speakers_) {
+    if (listed == source_speaker)
+      return true;
+  }
+  const size_t count = this->source_speakers_.size();
+  if (count == this->source_speakers_.capacity()) {
+    RAMAllocator<SourceSpeaker *> allocator(RAMAllocator<SourceSpeaker *>::ALLOC_EXTERNAL);
+    SourceSpeaker **storage = allocator.allocate(count + 1);
+    if (storage == nullptr) {
+      ESP_LOGE(TAG, "No PSRAM for the input list");
+      return false;
+    }
+    for (size_t i = 0; i < count; i++)
+      storage[i] = this->source_speakers_[i];
+    SourceSpeaker **old = this->runtime_storage_;
+    this->source_speakers_.clear();
+    this->source_speakers_.init(std::span<SourceSpeaker *>(storage, count + 1));
+    for (size_t i = 0; i < count; i++) {
+      SourceSpeaker *listed = storage[i];
+      this->source_speakers_.push_back(listed);
+    }
+    this->runtime_storage_ = storage;
+    if (old != nullptr)
+      allocator.deallocate(old, count);
+  }
+  this->source_speakers_.push_back(source_speaker);
+  return true;
+}
+
+bool MixerSpeaker::remove_runtime_source_speaker(SourceSpeaker *source_speaker) {
+  if (!this->runtime_ || this->task_.is_created())
+    return false;
+  const size_t count = this->source_speakers_.size();
+  size_t index = 0;
+  while (index < count && this->source_speakers_[index] != source_speaker)
+    index++;
+  if (index == count)
+    return true;
+  if (!source_speaker->is_stopped())
+    return false;
+  for (size_t i = index + 1; i < count; i++)
+    this->runtime_storage_[i - 1] = this->runtime_storage_[i];
+  this->source_speakers_.clear();
+  for (size_t i = 0; i + 1 < count; i++) {
+    SourceSpeaker *listed = this->runtime_storage_[i];
+    this->source_speakers_.push_back(listed);
+  }
+  return true;
 }
 
 void MixerSpeaker::loop() {

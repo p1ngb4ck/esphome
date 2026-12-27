@@ -1,10 +1,26 @@
 #include "audio.h"
 
+#ifdef USE_ESP32
+#include "audio_codec.h"
+#endif
+
 #include "esphome/core/helpers.h"
 
 #include <cstring>
 
 namespace esphome::audio {
+
+static bool can_decode(AudioFileType type) {
+#ifdef USE_AUDIO_AAC_SUPPORT
+  if (type == AudioFileType::AAC)
+    return true;
+#endif
+#ifdef USE_ESP32
+  return audio_codec_available(type);
+#else
+  return false;
+#endif
+}
 
 // Euclidean's algorithm for finding the greatest common divisor
 static uint32_t gcd(uint32_t a, uint32_t b) {
@@ -43,26 +59,16 @@ bool AudioStreamInfo::operator==(const AudioStreamInfo &rhs) const {
 
 const char *audio_file_type_to_string(AudioFileType file_type) {
   switch (file_type) {
-#ifdef USE_AUDIO_AAC_SUPPORT
     case AudioFileType::AAC:
       return "AAC";
-#endif
-#ifdef USE_AUDIO_FLAC_SUPPORT
     case AudioFileType::FLAC:
       return "FLAC";
-#endif
-#ifdef USE_AUDIO_MP3_SUPPORT
     case AudioFileType::MP3:
       return "MP3";
-#endif
-#ifdef USE_AUDIO_OPUS_SUPPORT
     case AudioFileType::OPUS:
       return "OPUS";
-#endif
-#ifdef USE_AUDIO_WAV_SUPPORT
     case AudioFileType::WAV:
       return "WAV";
-#endif
     default:
       return "unknown";
   }
@@ -71,54 +77,42 @@ const char *audio_file_type_to_string(AudioFileType file_type) {
 AudioFileType detect_audio_file_type(const char *content_type, const char *url) {
   // Try Content-Type header first
   if (content_type != nullptr && content_type[0] != '\0') {
-#ifdef USE_AUDIO_MP3_SUPPORT
-    if (strcasecmp(content_type, "mp3") == 0 || strcasecmp(content_type, "audio/mp3") == 0 ||
-        strcasecmp(content_type, "audio/mpeg") == 0) {
+    if ((strcasecmp(content_type, "mp3") == 0 || strcasecmp(content_type, "audio/mp3") == 0 ||
+         strcasecmp(content_type, "audio/mpeg") == 0) &&
+        can_decode(AudioFileType::MP3)) {
       return AudioFileType::MP3;
     }
-#endif
-#ifdef USE_AUDIO_WAV_SUPPORT
-    if (strcasecmp(content_type, "audio/wav") == 0) {
+    if (strcasecmp(content_type, "audio/wav") == 0 && can_decode(AudioFileType::WAV)) {
       return AudioFileType::WAV;
     }
-#endif
-#ifdef USE_AUDIO_FLAC_SUPPORT
-    if (strcasecmp(content_type, "audio/flac") == 0 || strcasecmp(content_type, "audio/x-flac") == 0) {
+    if ((strcasecmp(content_type, "audio/flac") == 0 || strcasecmp(content_type, "audio/x-flac") == 0) &&
+        can_decode(AudioFileType::FLAC)) {
       return AudioFileType::FLAC;
     }
-#endif
-#ifdef USE_AUDIO_OPUS_SUPPORT
     // Match "audio/ogg" with a codecs parameter containing "opus"
     // Valid forms: audio/ogg;codecs=opus, audio/ogg; codecs="opus", etc.
     // Plain "audio/ogg" without opus is not matched (almost always Ogg Vorbis)
-    if (strncasecmp(content_type, "audio/ogg", 9) == 0 && str_endswith_ignore_case(content_type + 9, "opus")) {
+    if (strncasecmp(content_type, "audio/ogg", 9) == 0 && str_endswith_ignore_case(content_type + 9, "opus") &&
+        can_decode(AudioFileType::OPUS)) {
       return AudioFileType::OPUS;
     }
-#endif
   }
 
   // Fallback to URL extension
   if (url != nullptr && url[0] != '\0') {
-#ifdef USE_AUDIO_WAV_SUPPORT
-    if (str_endswith_ignore_case(url, ".wav")) {
+    if (str_endswith_ignore_case(url, ".wav") && can_decode(AudioFileType::WAV)) {
       return AudioFileType::WAV;
     }
-#endif
-#ifdef USE_AUDIO_MP3_SUPPORT
-    if (str_endswith_ignore_case(url, ".mp3")) {
+    if (str_endswith_ignore_case(url, ".mp3") && can_decode(AudioFileType::MP3)) {
       return AudioFileType::MP3;
     }
-#endif
-#ifdef USE_AUDIO_FLAC_SUPPORT
-    if (str_endswith_ignore_case(url, ".flac")) {
+    if (str_endswith_ignore_case(url, ".flac") && can_decode(AudioFileType::FLAC)) {
       return AudioFileType::FLAC;
     }
-#endif
-#ifdef USE_AUDIO_OPUS_SUPPORT
-    if (str_endswith_ignore_case(url, ".opus") || str_endswith_ignore_case(url, ".ogg")) {
+    if ((str_endswith_ignore_case(url, ".opus") || str_endswith_ignore_case(url, ".ogg")) &&
+        can_decode(AudioFileType::OPUS)) {
       return AudioFileType::OPUS;
     }
-#endif
 #ifdef USE_AUDIO_AAC_SUPPORT
     if (str_endswith_ignore_case(url, ".aac") || str_endswith_ignore_case(url, ".m4a")) {
       return AudioFileType::AAC;

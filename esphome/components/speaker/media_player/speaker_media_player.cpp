@@ -9,6 +9,8 @@
 #include "esphome/components/ota/ota_backend.h"
 #endif
 
+#include <cmath>
+
 namespace esphome::speaker {
 
 // Framework:
@@ -70,10 +72,10 @@ void SpeakerMediaPlayer::setup() {
 
   VolumeRestoreState volume_restore_state;
   if (this->pref_.load(&volume_restore_state)) {
-    this->set_volume_(volume_restore_state.volume);
+    this->restore_volume_(volume_restore_state.volume);
     this->set_mute_state_(volume_restore_state.is_muted);
   } else {
-    this->set_volume_(this->volume_initial_);
+    this->restore_volume_(this->volume_initial_);
     this->set_mute_state_(false);
   }
 
@@ -81,16 +83,18 @@ void SpeakerMediaPlayer::setup() {
   ota::get_global_ota_callback()->add_global_state_listener(this);
 #endif
 
-  this->announcement_pipeline_ =
-      make_unique<AudioPipeline>(this->announcement_speaker_, this->buffer_size_, this->task_stack_in_psram_, "ann",
-                                 ANNOUNCEMENT_PIPELINE_TASK_PRIORITY);
+  if (this->announcement_speaker_ != nullptr) {
+    this->announcement_pipeline_ =
+        make_unique<AudioPipeline>(this->announcement_speaker_, this->buffer_size_, this->task_stack_in_psram_, "ann",
+                                   ANNOUNCEMENT_PIPELINE_TASK_PRIORITY);
 
-  if (this->announcement_pipeline_ == nullptr) {
-    ESP_LOGE(TAG, "Failed to create announcement pipeline");
-    this->mark_failed();
+    if (this->announcement_pipeline_ == nullptr) {
+      ESP_LOGE(TAG, "Failed to create announcement pipeline");
+      this->mark_failed();
+    }
   }
 
-  if (!this->single_pipeline_()) {
+  if (this->media_speaker_ != nullptr) {
     this->media_pipeline_ = make_unique<AudioPipeline>(this->media_speaker_, this->buffer_size_,
                                                        this->task_stack_in_psram_, "med", MEDIA_PIPELINE_TASK_PRIORITY);
 
@@ -100,7 +104,44 @@ void SpeakerMediaPlayer::setup() {
     }
   }
 
+  audio::audio_codec_leave_callbacks().add([this](audio::AudioFileType type, bool *busy) {
+    for (AudioPipeline *pipeline : {this->media_pipeline_.get(), this->announcement_pipeline_.get()}) {
+      if (pipeline != nullptr && !pipeline->leave_codec(type))
+        *busy = true;
+    }
+  });
+
   ESP_LOGI(TAG, "Set up speaker media player");
+}
+
+SpeakerMediaPlayer::~SpeakerMediaPlayer() {
+  if (this->media_control_command_queue_ == nullptr)
+    return;
+  MediaCallCommand media_command;
+  while (xQueueReceive(this->media_control_command_queue_, &media_command, 0) == pdTRUE) {
+    if (media_command.url.has_value())
+      delete media_command.url.value();
+  }
+  vQueueDelete(this->media_control_command_queue_);
+}
+
+void SpeakerMediaPlayer::on_shutdown() {
+  this->cancel_interval(UNPAUSE_MEDIA_INTERVAL_ID);
+  this->cancel_interval(UNPAUSE_ANNOUNCEMENT_INTERVAL_ID);
+  this->cancel_timeout(NEXT_ANNOUNCEMENT_TIMEOUT_ID);
+  this->cancel_timeout(NEXT_MEDIA_TIMEOUT_ID);
+  this->announcement_playlist_.clear();
+  this->media_playlist_.clear();
+  this->teardown();
+}
+
+bool SpeakerMediaPlayer::teardown() {
+  bool done = true;
+  if (this->media_pipeline_ != nullptr)
+    done = this->media_pipeline_->teardown() && done;
+  if (this->announcement_pipeline_ != nullptr)
+    done = this->announcement_pipeline_->teardown() && done;
+  return done;
 }
 
 void SpeakerMediaPlayer::set_playlist_delay_ms(AudioPipelineType pipeline_type, uint32_t delay_ms) {
@@ -138,7 +179,17 @@ void SpeakerMediaPlayer::watch_media_commands_() {
   if (xQueueReceive(this->media_control_command_queue_, &media_command, 0) == pdTRUE) {
     bool enqueue = media_command.enqueue.has_value() && media_command.enqueue.value();
 
+    const bool announce =
+        this->announcement_only_() || (media_command.announce.has_value() && media_command.announce.value());
+
     if (media_command.url.has_value() || media_command.file.has_value()) {
+      if (announce && this->announcement_pipeline_ == nullptr) {
+        if (media_command.url.has_value()) {
+          delete media_command.url.value();
+        }
+        ESP_LOGW(TAG, "No announcement pipeline: the announcement is not played");
+        return;
+      }
 #ifdef USE_SPEAKER_MEDIA_PLAYER_ON_OFF
       if (this->state == media_player::MEDIA_PLAYER_STATE_OFF) {
         this->state = media_player::MEDIA_PLAYER_STATE_ON;
@@ -155,7 +206,7 @@ void SpeakerMediaPlayer::watch_media_commands_() {
       }
       playlist_item.is_announcement = media_command.is_announcement;
 
-      if (this->single_pipeline_() || (media_command.announce.has_value() && media_command.announce.value())) {
+      if (announce) {
         if (!enqueue) {
           // Enqueued items switch the volume in loop() when they start
           this->announcement_volume_.item_started(media_command.is_announcement,
@@ -241,10 +292,9 @@ void SpeakerMediaPlayer::watch_media_commands_() {
           // Pipelines do not stop immediately after calling the stop command, so confirm its stopped before unpausing.
           // This avoids an audible short segment playing after receiving the stop command in a paused state.
 #ifdef USE_SPEAKER_MEDIA_PLAYER_ON_OFF
-          if (this->single_pipeline_() || (media_command.announce.has_value() && media_command.announce.value()) ||
-              (this->is_turn_off_ && this->announcement_pipeline_state_ != AudioPipelineState::STOPPED)) {
+          if (announce || (this->is_turn_off_ && this->announcement_pipeline_state_ != AudioPipelineState::STOPPED)) {
 #else
-          if (this->single_pipeline_() || (media_command.announce.has_value() && media_command.announce.value())) {
+          if (announce) {
 #endif
             if (this->announcement_pipeline_ != nullptr) {
               this->cancel_timeout(NEXT_ANNOUNCEMENT_TIMEOUT_ID);
@@ -301,22 +351,22 @@ void SpeakerMediaPlayer::watch_media_commands_() {
           this->publish_state();
           break;
         case media_player::MEDIA_PLAYER_COMMAND_REPEAT_ONE:
-          if (this->single_pipeline_() || (media_command.announce.has_value() && media_command.announce.value())) {
+          if (announce) {
             this->announcement_repeat_one_ = true;
           } else {
             this->media_repeat_one_ = true;
           }
           break;
         case media_player::MEDIA_PLAYER_COMMAND_REPEAT_OFF:
-          if (this->single_pipeline_() || (media_command.announce.has_value() && media_command.announce.value())) {
+          if (announce) {
             this->announcement_repeat_one_ = false;
           } else {
             this->media_repeat_one_ = false;
           }
           break;
         case media_player::MEDIA_PLAYER_COMMAND_CLEAR_PLAYLIST:
-          if (this->single_pipeline_() || (media_command.announce.has_value() && media_command.announce.value())) {
-            if (this->announcement_playlist_.empty()) {
+          if (announce) {
+            if (this->announcement_pipeline_ != nullptr && this->announcement_playlist_.empty()) {
               this->announcement_playlist_.resize(1);
             }
           } else {
@@ -388,7 +438,7 @@ void SpeakerMediaPlayer::loop() {
   if (this->announcement_pipeline_state_ != AudioPipelineState::STOPPED) {
     this->state = media_player::MEDIA_PLAYER_STATE_ANNOUNCING;
   } else {
-    if (!this->announcement_playlist_.empty()) {
+    if (this->announcement_pipeline_ != nullptr && !this->announcement_playlist_.empty()) {
       uint32_t timeout_ms = 0;
       if (this->announcement_item_failed_) {
         // Drop the item that failed, even with repeat enabled; otherwise it is restarted as soon as the pipeline
@@ -440,7 +490,7 @@ void SpeakerMediaPlayer::loop() {
       } else if (this->media_pipeline_state_ == AudioPipelineState::PLAYING) {
         this->state = media_player::MEDIA_PLAYER_STATE_PLAYING;
       } else if (this->media_pipeline_state_ == AudioPipelineState::STOPPED) {
-        if (!media_playlist_.empty()) {
+        if (this->media_pipeline_ != nullptr && !media_playlist_.empty()) {
           uint32_t timeout_ms = 0;
           if (this->media_item_failed_) {
             // Drop the item that failed, even with repeat enabled; otherwise it is restarted as soon as the pipeline
@@ -524,7 +574,7 @@ void SpeakerMediaPlayer::play_file(const audio::AudioFile *media_file, bool anno
 
   media_command.file = media_file;
   media_command.is_announcement = announcement;
-  media_command.announce = this->single_pipeline_() || announcement;
+  media_command.announce = this->announcement_only_() || announcement;
   media_command.enqueue = enqueue;
   xQueueSend(this->media_control_command_queue_, &media_command, portMAX_DELAY);
 }
@@ -539,7 +589,7 @@ void SpeakerMediaPlayer::control(const media_player::MediaPlayerCall &call) {
 
   auto ann = call.get_announcement();
   media_command.is_announcement = ann.has_value() && *ann;
-  media_command.announce = this->single_pipeline_() || media_command.is_announcement;
+  media_command.announce = this->announcement_only_() || media_command.is_announcement;
 
   const auto &media_url = call.get_media_url();
   if (media_url.has_value()) {
@@ -580,8 +630,11 @@ void SpeakerMediaPlayer::control(const media_player::MediaPlayerCall &call) {
 
 media_player::MediaPlayerTraits SpeakerMediaPlayer::get_traits() {
   auto traits = media_player::MediaPlayerTraits();
-  if (!this->single_pipeline_()) {
+  if (!this->announcement_only_()) {
     traits.set_supports_pause(true);
+  }
+  if (this->announcement_speaker_ == nullptr) {
+    traits.clear_feature_flags(media_player::MediaPlayerEntityFeature::MEDIA_ANNOUNCE);
   }
 #ifdef USE_SPEAKER_MEDIA_PLAYER_ON_OFF
   traits.set_supports_turn_off_on(true);
@@ -592,7 +645,7 @@ media_player::MediaPlayerTraits SpeakerMediaPlayer::get_traits() {
   }
   if (this->media_format_.has_value()) {
     traits.get_supported_formats().push_back(this->media_format_.value());
-  } else if (this->single_pipeline_() && this->announcement_format_.has_value()) {
+  } else if (this->announcement_only_() && this->announcement_format_.has_value()) {
     // Only one pipeline is defined, so use the announcement format (if configured) for the default purpose
     media_player::MediaPlayerSupportedFormat media_format = this->announcement_format_.value();
     media_format.purpose = media_player::MediaPlayerFormatPurpose::PURPOSE_DEFAULT;
@@ -637,6 +690,10 @@ void SpeakerMediaPlayer::set_volume_(float volume, bool publish) {
     this->save_volume_restore_state_();
   }
 
+  this->notify_volume_(volume);
+}
+
+void SpeakerMediaPlayer::notify_volume_([[maybe_unused]] float volume) {
 #ifdef USE_SPEAKER_MEDIA_PLAYER_VOLUME_CALLBACK
   if (!this->volume_callback_.empty()) {
     this->defer([this, volume]() { this->volume_callback_.call(volume); });
@@ -644,20 +701,67 @@ void SpeakerMediaPlayer::set_volume_(float volume, bool publish) {
 #endif
 }
 
-void SpeakerMediaPlayer::apply_speaker_volume_(float volume) {
+float SpeakerMediaPlayer::bounded_volume_(float volume) const {
   // Remap the volume to fit within the configured limits. An effectively zero volume is passed through as zero so
   // the speaker silences it, otherwise volume_min would make it audible.
-  float bounded_volume = (volume < SILENT_VOLUME_THRESHOLD)
-                             ? 0.0f
-                             : remap<float, float>(volume, 0.0f, 1.0f, this->volume_min_, this->volume_max_);
+  return (volume < SILENT_VOLUME_THRESHOLD)
+             ? 0.0f
+             : remap<float, float>(volume, 0.0f, 1.0f, this->volume_min_, this->volume_max_);
+}
 
-  if (this->media_speaker_ != nullptr) {
+float SpeakerMediaPlayer::player_volume_(float bounded_volume) const {
+  if (bounded_volume < SILENT_VOLUME_THRESHOLD)
+    return 0.0f;
+  const float range = this->volume_max_ - this->volume_min_;
+  if (range <= 0.0f)
+    return 1.0f;
+  return clamp((bounded_volume - this->volume_min_) / range, 0.0f, 1.0f);
+}
+
+void SpeakerMediaPlayer::apply_speaker_volume_(float volume, bool to_devices) {
+  const float bounded_volume = this->bounded_volume_(volume);
+
+  this->applying_volume_ = true;
+  if (this->media_speaker_ != nullptr && (to_devices || !this->media_device_volume_)) {
     this->media_speaker_->set_volume(bounded_volume);
   }
 
-  if (this->announcement_speaker_ != nullptr) {
+  if (this->announcement_speaker_ != nullptr && (to_devices || !this->announcement_device_volume_)) {
     this->announcement_speaker_->set_volume(bounded_volume);
   }
+  this->applying_volume_ = false;
+}
+
+void SpeakerMediaPlayer::restore_volume_(float volume) {
+  if (!this->media_device_volume_ && !this->announcement_device_volume_) {
+    this->set_volume_(volume);
+    return;
+  }
+  this->volume = volume;
+  this->take_device_volume_();
+  this->apply_speaker_volume_(this->volume, false);
+  this->notify_volume_(this->volume);
+}
+
+bool SpeakerMediaPlayer::take_device_volume_() {
+  if (this->device_volume_ < 0.0f)
+    return false;
+  const float volume = this->player_volume_(this->device_volume_);
+  if (std::fabs(volume - this->volume) < 0.001f)
+    return false;
+  this->volume = volume;
+  return true;
+}
+
+void SpeakerMediaPlayer::device_volume_changed(float volume) {
+  this->device_volume_ = volume;
+  if (!this->is_ready() || this->applying_volume_ || this->announcement_volume_.is_active() ||
+      !this->take_device_volume_())
+    return;
+  this->apply_speaker_volume_(this->volume, false);
+  this->save_volume_restore_state_();
+  this->publish_state();
+  this->notify_volume_(this->volume);
 }
 
 void SpeakerMediaPlayer::set_announcement_volume(float announcement_volume) {

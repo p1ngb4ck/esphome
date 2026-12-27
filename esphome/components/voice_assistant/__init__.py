@@ -18,6 +18,7 @@ from esphome.types import ConfigType
 
 AUTO_LOAD = ["audio", "ring_buffer", "socket"]
 DEPENDENCIES = ["api", "microphone"]
+PACKAGE_CORE_DEFINES = ("USE_VOICE_ASSISTANT",)
 
 CODEOWNERS = ["@jesserockz", "@kahrendt"]
 DOMAIN = "voice_assistant"

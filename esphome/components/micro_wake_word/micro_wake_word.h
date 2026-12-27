@@ -52,6 +52,10 @@ class MicroWakeWord final : public Component
   void start();
   void stop();
 
+  bool safe_mode_suspend() override;
+  void safe_mode_resume() override;
+  bool teardown() override;
+
   bool is_running() const { return this->state_ != State::STOPPED; }
 
   void set_features_step_size(uint8_t step_size) { this->features_step_size_ = step_size; }
@@ -143,6 +147,8 @@ class MicroWakeWord final : public Component
 
   // The last start() or stop() request; loop() moves the state toward it
   bool want_running_{false};
+  bool safe_suspended_{false};
+  bool safe_resume_{false};
 
   bool stop_after_detection_;
 

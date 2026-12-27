@@ -9,7 +9,14 @@ namespace esphome::resampler {
 static const char *const TAG = "resampler.select";
 
 void OutputSelect::setup() {
-  this->parent_->add_on_output_callback([this](size_t index) { this->publish_state(index); });
+  this->parent_->add_on_output_callback([this](size_t index) {
+    if (index < this->parent_->output_count()) {
+      this->publish_state(index);
+    } else {
+      this->set_has_state(false);
+      this->publish_options();
+    }
+  });
   this->parent_->add_on_outputs_changed_callback([this]() { this->publish_options_(); });
   this->publish_options_();
 }
@@ -20,9 +27,10 @@ void OutputSelect::publish_options_() {
   for (size_t i = 0; i < this->parent_->output_count(); i++)
     options.push_back(this->parent_->output_name(i));
   this->traits.set_options(options);
-  if (this->parent_->output_count() != 0) {
+  if (this->parent_->active_output() < this->parent_->output_count()) {
     this->publish_state(this->parent_->active_output());
   } else {
+    this->set_has_state(false);
     this->publish_options();
   }
 }

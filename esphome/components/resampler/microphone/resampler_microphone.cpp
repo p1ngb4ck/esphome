@@ -8,23 +8,13 @@
 #include <algorithm>
 #include <new>
 
-#ifdef USE_RESAMPLER_MICROPHONE_AEC
-#include "esphome/core/hal.h"
-
-#include <esp_aec.h>
-#include <esp_heap_caps.h>
-#endif
-
 namespace esphome::resampler {
 
 ESPHOME_LOG_TAG(TAG, "resampler.microphone");
 
 // Duration of audio the resampler converts per step; longer source chunks are processed in several steps
 static constexpr uint32_t BUFFER_DURATION_MS = 16;
-#ifdef USE_RESAMPLER_MICROPHONE_AEC
-static constexpr uint32_t AEC_TASK_STACK_SIZE = 8192;
-static constexpr UBaseType_t AEC_TASK_PRIORITY = 18;
-#endif
+static constexpr size_t MONO_STEP_FRAMES = 128;
 
 void ResamplerMicrophone::setup() {
   if (!this->sources_.empty()) {
@@ -43,6 +33,10 @@ void ResamplerMicrophone::setup() {
         audio::AudioStreamInfo(this->groups_[0].bits_per_sample,
                                this->output_channels_(__builtin_popcount(this->groups_[0].channels)),
                                this->target_sample_rate_);
+#ifdef USE_AUDIO_DEVICES
+  } else if (this->use_devices_) {
+    this->audio_stream_info_ = audio::AudioStreamInfo(16, this->output_channels_(1), this->target_sample_rate_);
+#endif
   }
 
   if (this->preference_key_ != 0) {
@@ -51,22 +45,46 @@ void ResamplerMicrophone::setup() {
     if (this->pref_.load(&stored))
       this->wanted_key_ = stored;
   }
-  microphone::MicrophoneSource *initial = this->sources_.empty() ? nullptr : this->sources_[0].source;
+  microphone::MicrophoneSource *initial = nullptr;
+  if (!this->sources_.empty())
+    initial = this->sources_[this->default_source_ < this->sources_.size() ? this->default_source_ : 0].source;
   for (const Source &source : this->sources_) {
     this->hook_(source.source);
     if (this->wanted_key_ != 0 && source.key == this->wanted_key_)
       initial = source.source;
   }
-  this->active_.store(initial);
+  this->activate_(initial);
 
   this->disable_loop();
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_ && this->audio_devices_ != nullptr) {
+    this->joining_ = true;
+    this->audio_devices_->add_input_user(this);
+    this->joining_ = false;
+    if (!this->audio_devices_->boot_phase())
+      this->devices_settled();
+  }
+#endif
 }
 
 void ResamplerMicrophone::hook_(microphone::MicrophoneSource *source) {
+  void *const scope = registration_scope;
+  registration_scope = source;
+  note_registration(&ResamplerMicrophone::unhooked_, this, reinterpret_cast<void *>(&ResamplerMicrophone::unhooked_),
+                    source);
   source->add_data_callback([this, source](const microphone::AudioCapture &capture) {
     if (this->active_.load() == source)
       this->process_audio_(source, capture.data, capture.capture_time_us);
   });
+  registration_scope = scope;
+}
+
+void ResamplerMicrophone::unhooked_(void *target, void *first, void *second) {
+  auto *self = static_cast<ResamplerMicrophone *>(target);
+  for (Source &made : self->made_) {
+    if (made.source == second)
+      made.unhooked = true;
+  }
 }
 
 size_t ResamplerMicrophone::index_of_(const microphone::MicrophoneSource *source) const {
@@ -86,9 +104,22 @@ void ResamplerMicrophone::add_group_source(size_t group, microphone::Microphone 
   if (group >= this->groups_.size())
     return;
   const Group &g = this->groups_[group];
+  this->add_made_source_(mic, name, key, g.bits_per_sample, g.gain_factor, g.channels, g.order);
+}
+
+void ResamplerMicrophone::add_runtime_source(microphone::Microphone *mic, const char *name, uint32_t key,
+                                             uint8_t bits_per_sample, int32_t gain_factor, uint8_t channels,
+                                             int16_t position) {
+  this->add_made_source_(mic, name, key, bits_per_sample, gain_factor, channels,
+                         position < 0 ? this->next_order_ : static_cast<uint8_t>(position * 2));
+}
+
+void ResamplerMicrophone::add_made_source_(microphone::Microphone *mic, const char *name, uint32_t key,
+                                           uint8_t bits_per_sample, int32_t gain_factor, uint8_t channels,
+                                           uint8_t order) {
   microphone::MicrophoneSource *source = nullptr;
   for (const Source &made : this->made_) {
-    if (made.mic == mic && made.order == g.order)
+    if (made.mic == mic && made.order == order)
       source = made.source;
   }
   if (source == nullptr) {
@@ -98,26 +129,186 @@ void ResamplerMicrophone::add_group_source(size_t group, microphone::Microphone 
       ESP_LOGE(TAG, "No PSRAM for source %s", name);
       return;
     }
-    source = new (mem) microphone::MicrophoneSource(mic, g.bits_per_sample, g.gain_factor, false);
+    source = new (mem) microphone::MicrophoneSource(mic, bits_per_sample, gain_factor, false);
     for (uint8_t channel = 0; channel < 8; channel++) {
-      if (g.channels & (1u << channel))
+      if (channels & (1u << channel))
         source->add_channel(channel);
     }
     this->hook_(source);
-    this->made_.push_back({source, mic, name, key, g.order});
+    this->made_.push_back({source, mic, name, key, order});
   }
   if (this->index_of_(source) != this->sources_.size())
     return;
   size_t position = 0;
-  while (position < this->sources_.size() && this->sources_[position].order <= g.order)
+  while (position < this->sources_.size() && this->sources_[position].order <= order)
     position++;
-  this->sources_.insert(this->sources_.begin() + position, {source, mic, name, key, g.order});
+  this->sources_.insert(this->sources_.begin() + position, {source, mic, name, key, order});
   ESP_LOGI(TAG, "Source added: %s", name);
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_)
+    return;
+#endif
   if (!this->wanted_none_ &&
       (key == this->wanted_key_ || (this->active_.load() == nullptr && this->sources_.size() == 1)))
     this->switch_source_(source);
   this->sources_changed_callback_.call();
 }
+
+#ifdef USE_AUDIO_DEVICES
+size_t ResamplerMicrophone::index_of_mic_(const microphone::Microphone *mic) const {
+  for (size_t i = 0; i < this->sources_.size(); i++) {
+    if (this->sources_[i].mic == mic)
+      return i;
+  }
+  return this->sources_.size();
+}
+
+void ResamplerMicrophone::input_added(audio_devices::InputDevice *device) {
+  microphone::Microphone *mic = device->device_microphone();
+  if (mic == nullptr || this->index_of_mic_(mic) != this->sources_.size())
+    return;
+  const char *name = device->device_name();
+  const uint8_t bits = device->device_bits();
+  if (bits != this->audio_stream_info_.get_bits_per_sample()) {
+    ESP_LOGE(TAG, "Source %s gives %u bits, %u needed", name, static_cast<unsigned>(bits),
+             static_cast<unsigned>(this->audio_stream_info_.get_bits_per_sample()));
+    return;
+  }
+  uint8_t mask = device->device_channel_mask();
+  const int8_t reference = device->device_reference_channel();
+  const bool cancels = this->devices_aec_mode_ >= 0 && reference >= 0 && reference < 8;
+  if (cancels)
+    mask |= static_cast<uint8_t>(1u << reference);
+  this->add_made_source_(mic, name, device->device_key(), bits, device->device_gain(), mask, this->next_order_);
+  const size_t index = this->index_of_mic_(mic);
+  if (index == this->sources_.size())
+    return;
+  Source &entry = this->sources_[index];
+  entry.source->set_gain_factor(device->device_gain());
+  entry.type = static_cast<uint8_t>(device->device_type());
+  entry.available = device->device_available();
+  if (cancels) {
+    entry.aec_mode = this->devices_aec_mode_;
+    entry.aec_filter = this->devices_aec_filter_;
+    entry.aec_reference = static_cast<uint8_t>(__builtin_popcount(mask & ((1u << reference) - 1u)));
+  }
+  this->sources_changed_callback_.call();
+  this->consider_source_(this->index_of_mic_(mic));
+}
+
+void ResamplerMicrophone::unlist_source_(microphone::Microphone *mic) {
+  const size_t index = this->index_of_mic_(mic);
+  if (index == this->sources_.size() || mic == nullptr)
+    return;
+  microphone::MicrophoneSource *source = this->sources_[index].source;
+  ESP_LOGI(TAG, "Source gone: %s", this->sources_[index].name);
+  this->sources_.erase(this->sources_.begin() + index);
+  this->sources_changed_callback_.call();
+  if (this->active_.load() == source)
+    this->switch_source_(this->fallback_source_());
+}
+
+void ResamplerMicrophone::input_removed(audio_devices::InputDevice *device) {
+  this->unlist_source_(device->device_microphone());
+}
+
+void ResamplerMicrophone::input_forgotten(microphone::Microphone *mic) {
+  this->unlist_source_(mic);
+  this->forget_source(mic);
+}
+
+void ResamplerMicrophone::input_available(audio_devices::InputDevice *device, bool available) {
+  const size_t index = this->index_of_mic_(device->device_microphone());
+  if (index == this->sources_.size() || this->sources_[index].available == available)
+    return;
+  this->sources_[index].available = available;
+  if (available) {
+    this->consider_source_(index);
+  } else if (this->active_.load() == this->sources_[index].source) {
+    this->switch_source_(this->fallback_source_());
+  }
+}
+
+void ResamplerMicrophone::input_gain(audio_devices::InputDevice *device, int32_t gain) {
+  microphone::Microphone *mic = device->device_microphone();
+  if (mic == nullptr)
+    return;
+  for (const Source &made : this->made_) {
+    if (made.mic == mic)
+      made.source->set_gain_factor(gain);
+  }
+}
+
+void ResamplerMicrophone::devices_settled() {
+  if (!this->wanted_none_ && this->active_.load() == nullptr)
+    this->switch_source_(this->fallback_source_());
+  const bool arrived = this->bluetooth_arrived_;
+  this->bluetooth_arrived_ = false;
+  if (!arrived || this->wanted_none_ || this->audio_devices_ == nullptr ||
+      !this->audio_devices_->bluetooth_autoswitch())
+    return;
+  for (const Source &entry : this->sources_) {
+    if (entry.type != audio_devices::DEVICE_BLUETOOTH || !entry.available)
+      continue;
+    if (this->active_.load() != entry.source)
+      this->switch_source_(entry.source);
+    return;
+  }
+}
+
+microphone::MicrophoneSource *ResamplerMicrophone::fallback_source_() const {
+  if (this->audio_devices_ == nullptr || this->audio_devices_->boot_phase() || this->wanted_none_)
+    return nullptr;
+  microphone::MicrophoneSource *best = nullptr;
+  uint8_t best_rank = UINT8_MAX;
+  for (const Source &entry : this->sources_) {
+    if (!entry.available)
+      continue;
+    if (this->wanted_key_ != 0 && entry.key == this->wanted_key_)
+      return entry.source;
+    const uint8_t rank = this->audio_devices_->rank(static_cast<audio_devices::DeviceType>(entry.type));
+    if (best == nullptr || rank < best_rank) {
+      best = entry.source;
+      best_rank = rank;
+    }
+  }
+  return best;
+}
+
+void ResamplerMicrophone::consider_source_(size_t index) {
+  if (index >= this->sources_.size() || this->audio_devices_ == nullptr)
+    return;
+  const Source &entry = this->sources_[index];
+  microphone::MicrophoneSource *active = this->active_.load();
+  if (!entry.available || this->wanted_none_ || active == entry.source)
+    return;
+  bool take = this->wanted_key_ != 0 && entry.key == this->wanted_key_;
+  if (!take && (this->joining_ || this->audio_devices_->boot_phase())) {
+    if (entry.type == audio_devices::DEVICE_BLUETOOTH)
+      this->bluetooth_arrived_ = true;
+    return;
+  }
+  if (!take && active == nullptr)
+    take = true;
+  if (!take) {
+    const size_t at = this->index_of_(active);
+    const bool listed = at < this->sources_.size();
+    take = this->audio_devices_->takes_appeared(
+        static_cast<audio_devices::DeviceType>(entry.type),
+        listed ? static_cast<audio_devices::DeviceType>(this->sources_[at].type) : audio_devices::DEVICE_OTHER,
+        listed && this->wanted_key_ != 0 && this->sources_[at].key == this->wanted_key_);
+  }
+  if (take)
+    this->switch_source_(entry.source);
+}
+#else
+void ResamplerMicrophone::input_added(audio_devices::InputDevice *device) {}
+void ResamplerMicrophone::input_removed(audio_devices::InputDevice *device) {}
+void ResamplerMicrophone::input_forgotten(microphone::Microphone *mic) {}
+void ResamplerMicrophone::input_available(audio_devices::InputDevice *device, bool available) {}
+void ResamplerMicrophone::input_gain(audio_devices::InputDevice *device, int32_t gain) {}
+void ResamplerMicrophone::devices_settled() {}
+#endif
 
 void ResamplerMicrophone::remove_source(microphone::Microphone *mic) {
   size_t index = 0;
@@ -131,6 +322,26 @@ void ResamplerMicrophone::remove_source(microphone::Microphone *mic) {
   if (this->active_.load() == source)
     this->switch_source_(this->sources_.empty() ? nullptr : this->sources_[0].source);
   this->sources_changed_callback_.call();
+}
+
+void ResamplerMicrophone::forget_source(microphone::Microphone *mic) {
+  this->remove_source(mic);
+  RAMAllocator<microphone::MicrophoneSource> allocator(RAMAllocator<microphone::MicrophoneSource>::ALLOC_EXTERNAL);
+  for (size_t i = 0; i < this->made_.size();) {
+    if (this->made_[i].mic != mic) {
+      i++;
+      continue;
+    }
+    microphone::MicrophoneSource *source = this->made_[i].source;
+    undo_registration_scope(source);
+    if (!this->made_[i].unhooked && mic != nullptr && !mic->is_stopped()) {
+      i++;
+      continue;
+    }
+    source->~MicrophoneSource();
+    allocator.deallocate(source, 1);
+    this->made_.erase(this->made_.begin() + i);
+  }
 }
 
 void ResamplerMicrophone::dump_config() {
@@ -156,6 +367,10 @@ void ResamplerMicrophone::set_source(int index) {
   }
   if (this->preference_key_ != 0)
     this->pref_.save(&this->wanted_key_);
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_ && next != nullptr && !this->sources_[index].available)
+    return;
+#endif
   this->switch_source_(next);
 }
 
@@ -172,10 +387,17 @@ void ResamplerMicrophone::switch_source_(microphone::MicrophoneSource *next) {
       next->start();
     this->state_ = microphone::STATE_STARTING;
   }
-  this->active_.store(next);
+  this->activate_(next);
   ESP_LOGD(TAG, "Source %d", this->get_source());
   this->source_callback_.call(this->get_source());
   this->enable_loop();
+}
+
+void ResamplerMicrophone::activate_(microphone::MicrophoneSource *source) {
+  const size_t index = this->index_of_(source);
+  const bool cancels = index < this->sources_.size() && this->sources_[index].aec_mode >= 0;
+  this->active_reference_.store(cancels ? static_cast<int8_t>(this->sources_[index].aec_reference & 1) : -1);
+  this->active_.store(source);
 }
 
 void ResamplerMicrophone::set_target_format(uint32_t sample_rate, uint8_t num_channels) {
@@ -201,6 +423,39 @@ void ResamplerMicrophone::stop() {
   this->enable_loop();
 }
 
+ResamplerMicrophone::~ResamplerMicrophone() {
+  RAMAllocator<microphone::MicrophoneSource> allocator(RAMAllocator<microphone::MicrophoneSource>::ALLOC_EXTERNAL);
+  for (const Source &made : this->made_) {
+    made.source->~MicrophoneSource();
+    allocator.deallocate(made.source, 1);
+  }
+}
+
+bool ResamplerMicrophone::teardown() {
+  this->active_listeners_ = 0;
+  this->loop();
+  if (this->state_ != microphone::STATE_STOPPED)
+    return false;
+  if (this->echo_canceller_ != nullptr && this->echo_canceller_->loaded())
+    return false;
+  if (this->processing_.exchange(true))
+    return false;
+#ifdef USE_AUDIO_DEVICES
+  if (this->use_devices_ && this->audio_devices_ != nullptr)
+    this->audio_devices_->remove_input_user(this);
+#endif
+  for (const Source &source : this->sources_)
+    undo_registration_scope(source.source);
+  for (const Source &made : this->made_)
+    undo_registration_scope(made.source);
+  this->active_.store(nullptr);
+  this->resampler_.reset();
+  this->resampler_ready_ = false;
+  std::vector<uint8_t>().swap(this->output_buffer_);
+  this->processing_.store(false);
+  return true;
+}
+
 void ResamplerMicrophone::loop() {
   microphone::MicrophoneSource *source = this->active_source_();
   if (this->active_listeners_ == 0) {
@@ -209,16 +464,13 @@ void ResamplerMicrophone::loop() {
         source->stop();
       this->state_ = microphone::STATE_STOPPED;
     }
-#ifdef USE_RESAMPLER_MICROPHONE_AEC
-    if (!this->aec_update_())
+    if (this->echo_canceller_ != nullptr && !this->echo_canceller_->update())
       return;
-#endif
     this->disable_loop();
     return;
   }
-#ifdef USE_RESAMPLER_MICROPHONE_AEC
-  this->aec_update_();
-#endif
+  if (this->echo_canceller_ != nullptr)
+    this->echo_canceller_->update();
 
   switch (this->state_) {
     case microphone::STATE_STOPPED:
@@ -301,16 +553,33 @@ void ResamplerMicrophone::process_audio_(microphone::MicrophoneSource *source, s
 void ResamplerMicrophone::process_chunk_(microphone::MicrophoneSource *source, std::span<const uint8_t> data,
                                          int64_t capture_time_us) {
   const audio::AudioStreamInfo input_stream_info = source->get_audio_stream_info();
-#ifdef USE_RESAMPLER_MICROPHONE_AEC
-  if (source == this->aec_source_.load()) {
-    this->aec_input_(input_stream_info, data, capture_time_us);
+  if (this->echo_canceller_ != nullptr &&
+      this->echo_canceller_->input(source, input_stream_info, data, capture_time_us))
     return;
-  }
-#endif
   if (this->emitting_.exchange(true))
     return;
-  this->emit_(input_stream_info, data.data(), data.size(), true, capture_time_us);
+  const int8_t reference = this->active_reference_.load();
+  if (reference >= 0 && input_stream_info.get_channels() == 2 && input_stream_info.get_bits_per_sample() == 16) {
+    this->emit_microphone_only_(input_stream_info, data, static_cast<uint8_t>(reference));
+  } else {
+    this->emit_(input_stream_info, data.data(), data.size(), true, capture_time_us);
+  }
   this->emitting_.store(false);
+}
+
+void ResamplerMicrophone::emit_microphone_only_(const audio::AudioStreamInfo &input_stream_info,
+                                                std::span<const uint8_t> data, uint8_t reference) {
+  const audio::AudioStreamInfo mono_stream_info(16, 1, input_stream_info.get_sample_rate());
+  const auto *samples = reinterpret_cast<const int16_t *>(data.data());
+  const size_t frames = data.size() / (2 * sizeof(int16_t));
+  int16_t mono[MONO_STEP_FRAMES];
+  for (size_t done = 0; done < frames;) {
+    const size_t step = std::min(frames - done, MONO_STEP_FRAMES);
+    for (size_t i = 0; i < step; i++)
+      mono[i] = samples[2 * (done + i) + (1 - reference)];
+    this->emit_(mono_stream_info, reinterpret_cast<const uint8_t *>(mono), step * sizeof(int16_t), false, 0);
+    done += step;
+  }
 }
 
 void ResamplerMicrophone::publish_source_(const uint8_t *data, size_t len, int64_t capture_time_us) {
@@ -331,7 +600,7 @@ void ResamplerMicrophone::emit_(const audio::AudioStreamInfo &input_stream_info,
     this->num_channels_ = this->pending_num_channels_;
     reinit = true;
   }
-  if (reinit || input_stream_info != this->input_stream_info_) {
+  if (reinit || !this->resampler_ready_ || input_stream_info != this->input_stream_info_) {
     this->init_resampler_(input_stream_info);
   }
   if (!this->resampler_ready_) {
@@ -399,125 +668,6 @@ void ResamplerMicrophone::emit_(const audio::AudioStreamInfo &input_stream_info,
     }
   }
 }
-
-#ifdef USE_RESAMPLER_MICROPHONE_AEC
-bool ResamplerMicrophone::aec_wanted_() const {
-  if (this->active_listeners_ == 0 || this->state_ == microphone::STATE_STOPPED || this->aec_failed_)
-    return false;
-  const size_t index = this->index_of_(this->active_.load());
-  return index < this->sources_.size() && this->sources_[index].aec_mode >= 0;
-}
-
-void ResamplerMicrophone::aec_release_() {
-  aec_destroy(static_cast<aec_handle_t *>(this->aec_));
-  this->aec_ = nullptr;
-  this->aec_ring_.reset();
-  heap_caps_free(this->aec_in_);
-  heap_caps_free(this->aec_mic_);
-  heap_caps_free(this->aec_ref_);
-  heap_caps_free(this->aec_out_);
-  this->aec_in_ = this->aec_mic_ = this->aec_ref_ = this->aec_out_ = nullptr;
-  this->aec_stopping_ = false;
-  this->aec_stop_.store(false);
-  this->aec_parked_.store(false);
-}
-
-bool ResamplerMicrophone::aec_update_() {
-  microphone::MicrophoneSource *active = this->active_.load();
-  if (this->active_listeners_ == 0)
-    this->aec_failed_ = false;
-  const bool wanted = this->aec_wanted_();
-  if (this->aec_ != nullptr && (this->aec_stopping_ || !wanted || this->aec_source_.load() != active)) {
-    if (!this->aec_stopping_) {
-      if (this->processing_.exchange(true))
-        return false;
-      this->aec_source_.store(nullptr);
-      this->processing_.store(false);
-      this->aec_stopping_ = true;
-      this->aec_stop_.store(true);
-      xTaskNotifyGive(this->aec_task_.get_handle());
-    }
-    if (!this->aec_parked_.load() || !this->aec_task_.deallocate())
-      return false;
-    this->aec_release_();
-    ESP_LOGD(TAG, "Echo cancellation unloaded");
-  }
-  if (!wanted || this->aec_ != nullptr)
-    return true;
-  const Source &source = this->sources_[this->index_of_(active)];
-  aec_handle_t *handle = aec_create(16000, source.aec_filter, 1, static_cast<aec_mode_t>(source.aec_mode));
-  if (handle == nullptr) {
-    ESP_LOGE(TAG, "No memory for echo cancellation");
-    this->aec_failed_ = true;
-    return true;
-  }
-  this->aec_ = handle;
-  this->aec_frame_ = static_cast<size_t>(aec_get_chunksize(handle));
-  const size_t bytes = this->aec_frame_ * sizeof(int16_t);
-  const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-  this->aec_in_ = static_cast<int16_t *>(heap_caps_aligned_alloc(16, 2 * bytes, caps));
-  this->aec_mic_ = static_cast<int16_t *>(heap_caps_aligned_alloc(16, bytes, caps));
-  this->aec_ref_ = static_cast<int16_t *>(heap_caps_aligned_alloc(16, bytes, caps));
-  this->aec_out_ = static_cast<int16_t *>(heap_caps_aligned_alloc(16, bytes, caps));
-  this->aec_ring_ = ring_buffer::RingBuffer::create(16000 * 2 * sizeof(int16_t) / 10);
-  this->aec_reference_ = source.aec_reference;
-  this->aec_stop_.store(false);
-  this->aec_parked_.store(false);
-  if (this->aec_in_ == nullptr || this->aec_mic_ == nullptr || this->aec_ref_ == nullptr ||
-      this->aec_out_ == nullptr || this->aec_ring_ == nullptr ||
-      !this->aec_task_.create(aec_task_entry_, "mic_aec", AEC_TASK_STACK_SIZE, this, AEC_TASK_PRIORITY, false,
-                              LOOP_TASK_CORE)) {
-    ESP_LOGE(TAG, "No memory for echo cancellation");
-    this->aec_release_();
-    this->aec_failed_ = true;
-    return true;
-  }
-  this->aec_source_.store(active);
-  ESP_LOGD(TAG, "Echo cancellation loaded (%u samples per frame)", static_cast<unsigned>(this->aec_frame_));
-  return true;
-}
-
-void ResamplerMicrophone::aec_input_(const audio::AudioStreamInfo &input_stream_info, std::span<const uint8_t> data,
-                                     int64_t capture_time_us) {
-  if (input_stream_info.get_sample_rate() != 16000 || input_stream_info.get_bits_per_sample() != 16 ||
-      input_stream_info.get_channels() != 2) {
-    if (this->emitting_.exchange(true))
-      return;
-    this->emit_(input_stream_info, data.data(), data.size(), true, capture_time_us);
-    this->emitting_.store(false);
-    return;
-  }
-  this->aec_ring_->write(data.data(), data.size());
-  xTaskNotifyGive(this->aec_task_.get_handle());
-}
-
-void ResamplerMicrophone::aec_task_entry_(void *param) { static_cast<ResamplerMicrophone *>(param)->aec_run_(); }
-
-void ResamplerMicrophone::aec_run_() {
-  const audio::AudioStreamInfo mono_stream_info(16, 1, 16000);
-  const size_t frame_bytes = this->aec_frame_ * 2 * sizeof(int16_t);
-  const uint8_t ref = this->aec_reference_ & 1;
-  while (!this->aec_stop_.load()) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    while (!this->aec_stop_.load() && this->aec_ring_->available() >= frame_bytes) {
-      this->aec_ring_->read(this->aec_in_, frame_bytes, 0);
-      for (size_t i = 0; i < this->aec_frame_; i++) {
-        this->aec_mic_[i] = this->aec_in_[2 * i + (1 - ref)];
-        this->aec_ref_[i] = this->aec_in_[2 * i + ref];
-      }
-      aec_process(static_cast<const aec_handle_t *>(this->aec_), this->aec_mic_, this->aec_ref_, this->aec_out_);
-      if (this->emitting_.exchange(true))
-        continue;
-      this->emit_(mono_stream_info, reinterpret_cast<const uint8_t *>(this->aec_out_),
-                  this->aec_frame_ * sizeof(int16_t), false, 0);
-      this->emitting_.store(false);
-    }
-  }
-  this->aec_parked_.store(true);
-  this->enable_loop_soon_any_context();
-  vTaskSuspend(nullptr);
-}
-#endif
 
 }  // namespace esphome::resampler
 

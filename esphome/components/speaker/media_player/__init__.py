@@ -13,6 +13,7 @@ from esphome.components import (
     socket,
     speaker,
 )
+from esphome.components.audio_devices import CONF_AUDIO_DEVICES_ID
 from esphome.components.const import (
     CONF_ANNOUNCEMENT_VOLUME,
     CONF_BITRATE,
@@ -29,11 +30,13 @@ from esphome.const import (
     CONF_NUM_CHANNELS,
     CONF_ON_TURN_OFF,
     CONF_ON_TURN_ON,
+    CONF_PLATFORM,
     CONF_SAMPLE_RATE,
     CONF_SPEAKER,
     CONF_TASK_STACK_IN_PSRAM,
     CONF_VOLUME,
 )
+from esphome.core import CORE
 from esphome.types import ConfigType
 
 AUTO_LOAD = ["audio"]
@@ -138,7 +141,7 @@ def _request_high_performance_networking(config):
 CONFIG_SCHEMA = cv.All(
     media_player.media_player_schema(SpeakerMediaPlayer).extend(
         {
-            cv.Required(CONF_ANNOUNCEMENT_PIPELINE): PIPELINE_SCHEMA,
+            cv.Optional(CONF_ANNOUNCEMENT_PIPELINE): PIPELINE_SCHEMA,
             cv.Optional(CONF_MEDIA_PIPELINE): PIPELINE_SCHEMA,
             cv.Optional(CONF_BUFFER_SIZE, default=1000000): cv.int_range(
                 min=4000, max=4000000
@@ -162,6 +165,7 @@ CONFIG_SCHEMA = cv.All(
         }
     ),
     cv.only_on_esp32,
+    cv.has_at_least_one_key(CONF_ANNOUNCEMENT_PIPELINE, CONF_MEDIA_PIPELINE),
     _validate_repeated_speaker,
     _consume_reader_sockets,
     _request_high_performance_networking,
@@ -180,55 +184,17 @@ FINAL_VALIDATE_SCHEMA = cv.All(
 )
 
 
-async def to_code(config):
-    if CONF_ON_TURN_OFF in config or CONF_ON_TURN_ON in config:
-        cg.add_define("USE_SPEAKER_MEDIA_PLAYER_ON_OFF", True)
-
-    var = await media_player.new_media_player(config)
-    await cg.register_component(var, config)
-
-    ota.request_ota_global_state_listener()
-    # Home Assistant can serve media over TLS 1.3 only
-    esp32.require_mbedtls_tls13()
-
-    cg.add(var.set_buffer_size(config[CONF_BUFFER_SIZE]))
-
-    if config.get(CONF_TASK_STACK_IN_PSRAM):
-        cg.add(var.set_task_stack_in_psram(True))
-        psram.request_external_task_stack()
-
-    cg.add(var.set_volume_increment(config[CONF_VOLUME_INCREMENT]))
-    cg.add(var.set_volume_initial(config[CONF_VOLUME_INITIAL]))
-    cg.add(var.set_volume_max(config[CONF_VOLUME_MAX]))
-    cg.add(var.set_volume_min(config[CONF_VOLUME_MIN]))
-    cg.add_optional(var.set_announcement_volume, config.get(CONF_ANNOUNCEMENT_VOLUME))
-
-    announcement_pipeline_config = config[CONF_ANNOUNCEMENT_PIPELINE]
-    await cg.add_variable(
-        var.set_announcement_speaker, announcement_pipeline_config[CONF_SPEAKER]
+def _device_volume_router(speaker_id) -> bool:
+    path = CORE.config.get_path_for_id(speaker_id)[:-1]
+    conf = CORE.config.get_config_for_path(path)
+    return (
+        isinstance(conf, dict)
+        and conf.get(CONF_PLATFORM) == "resampler"
+        and CONF_AUDIO_DEVICES_ID in conf
     )
-    if announcement_pipeline_config[CONF_FORMAT] != "NONE":
-        cg.add(
-            var.set_announcement_format(
-                media_player.build_supported_format_struct(
-                    announcement_pipeline_config, _PURPOSE_MAP["ANNOUNCEMENT"]
-                )
-            )
-        )
 
-    if media_pipeline_config := config.get(CONF_MEDIA_PIPELINE):
-        await cg.add_variable(
-            var.set_media_speaker, media_pipeline_config[CONF_SPEAKER]
-        )
-        if media_pipeline_config[CONF_FORMAT] != "NONE":
-            cg.add(
-                var.set_media_format(
-                    media_player.build_supported_format_struct(
-                        media_pipeline_config, _PURPOSE_MAP["MEDIA"]
-                    )
-                )
-            )
 
+async def volume_automations_to_code(var, config) -> None:
     for key, define, method, args, forwarder in (
         (
             CONF_ON_MUTE,
@@ -257,6 +223,72 @@ async def to_code(config):
             await automation.build_callback_automation(
                 var, method, args, conf, forwarder=forwarder
             )
+
+
+async def to_code(config):
+    if CONF_ON_TURN_OFF in config or CONF_ON_TURN_ON in config:
+        cg.add_define("USE_SPEAKER_MEDIA_PLAYER_ON_OFF", True)
+
+    var = await media_player.new_media_player(config)
+    await cg.register_component(var, config)
+
+    ota.request_ota_global_state_listener()
+    # Home Assistant can serve media over TLS 1.3 only
+    esp32.require_mbedtls_tls13()
+
+    cg.add(var.set_buffer_size(config[CONF_BUFFER_SIZE]))
+
+    if config.get(CONF_TASK_STACK_IN_PSRAM):
+        cg.add(var.set_task_stack_in_psram(True))
+        psram.request_external_task_stack()
+
+    cg.add(var.set_volume_increment(config[CONF_VOLUME_INCREMENT]))
+    cg.add(var.set_volume_initial(config[CONF_VOLUME_INITIAL]))
+    cg.add(var.set_volume_max(config[CONF_VOLUME_MAX]))
+    cg.add(var.set_volume_min(config[CONF_VOLUME_MIN]))
+    cg.add_optional(var.set_announcement_volume, config.get(CONF_ANNOUNCEMENT_VOLUME))
+
+    if announcement_pipeline_config := config.get(CONF_ANNOUNCEMENT_PIPELINE):
+        await cg.add_variable(
+            var.set_announcement_speaker, announcement_pipeline_config[CONF_SPEAKER]
+        )
+        if announcement_pipeline_config[CONF_FORMAT] != "NONE":
+            cg.add(
+                var.set_announcement_format(
+                    media_player.build_supported_format_struct(
+                        announcement_pipeline_config, _PURPOSE_MAP["ANNOUNCEMENT"]
+                    )
+                )
+            )
+
+    if media_pipeline_config := config.get(CONF_MEDIA_PIPELINE):
+        await cg.add_variable(
+            var.set_media_speaker, media_pipeline_config[CONF_SPEAKER]
+        )
+        if media_pipeline_config[CONF_FORMAT] != "NONE":
+            cg.add(
+                var.set_media_format(
+                    media_player.build_supported_format_struct(
+                        media_pipeline_config, _PURPOSE_MAP["MEDIA"]
+                    )
+                )
+            )
+
+    followed = False
+    for pipeline_key, device_volume_setter in (
+        (CONF_MEDIA_PIPELINE, var.set_media_device_volume),
+        (CONF_ANNOUNCEMENT_PIPELINE, var.set_announcement_device_volume),
+    ):
+        pipeline_config = config.get(pipeline_key)
+        if not pipeline_config or not _device_volume_router(pipeline_config[CONF_SPEAKER]):
+            continue
+        cg.add(device_volume_setter(True))
+        if not followed:
+            router = await cg.get_variable(pipeline_config[CONF_SPEAKER])
+            cg.add(var.follow_device_volume(router))
+            followed = True
+
+    await volume_automations_to_code(var, config)
 
     for file_config in config.get(CONF_FILES, []):
         audio_file.generate_audio_file_code(file_config)

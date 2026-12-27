@@ -47,11 +47,7 @@ class ArtworkImageView : public image::Image {
     this->data_start_ = data;
     this->width_ = width;
     this->height_ = height;
-#ifdef USE_LVGL
-    // Keep the descriptor LVGL is handed in step with the frame. This does not redraw anything:
-    // only setting a widget's source invalidates it.
-    this->get_lv_image_dsc();
-#endif
+    image::notify_image_changed(this);
   }
 
   /// @brief Records whether the frame on show is real artwork rather than the black it starts as.

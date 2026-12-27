@@ -74,7 +74,15 @@ static size_t trim_audio_source(audio::RingBufferAudioSource *source,
 
 VoiceAssistant::VoiceAssistant() { global_voice_assistant = this; }
 
+VoiceAssistant::~VoiceAssistant() {
+  if (global_voice_assistant == this)
+    global_voice_assistant = nullptr;
+}
+
 void VoiceAssistant::setup() {
+  api::global_voice_assistant_bridge = this;
+  note_registration([](void *, void *, void *) { api::global_voice_assistant_bridge = nullptr; }, this, nullptr,
+                    nullptr);
   this->mic_source_->add_data_callback([this](const microphone::AudioCapture &capture) {
     std::shared_ptr<ring_buffer::RingBuffer> temp_ring_buffer = this->ring_buffer_.lock();
     if (temp_ring_buffer != nullptr) {
@@ -966,6 +974,18 @@ void VoiceAssistant::request_start(bool continuous, bool silence_detection) {
 
     this->set_state_(State::START_MICROPHONE, State::START_PIPELINE);
   }
+}
+
+bool VoiceAssistant::safe_mode_suspend() {
+  if (this->state_ == State::IDLE) {
+    this->safe_stop_requested_ = false;
+    return true;
+  }
+  if (!this->safe_stop_requested_) {
+    this->safe_stop_requested_ = true;
+    this->request_stop();
+  }
+  return false;
 }
 
 void VoiceAssistant::request_stop() {

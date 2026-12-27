@@ -3,6 +3,7 @@
 #ifdef USE_ESP32
 
 #include "audio.h"
+#include "audio_codec.h"
 #include "audio_transfer_buffer.h"
 
 #include "esphome/components/ring_buffer/ring_buffer.h"
@@ -15,30 +16,9 @@
 
 #include "esp_err.h"
 
-// Audio codec libraries
 #ifdef USE_AUDIO_AAC_SUPPORT
 // AAC comes from esp_audio_codec (via adapter for API compatibility)
 #include "aac_decoder_adapter.h"
-#endif
-
-// micro-flac
-#ifdef USE_AUDIO_FLAC_SUPPORT
-#include <micro_flac/flac_decoder.h>
-#endif
-
-// micro-mp3
-#ifdef USE_AUDIO_MP3_SUPPORT
-#include <micro_mp3/mp3_decoder.h>
-#endif
-
-// micro-opus
-#ifdef USE_AUDIO_OPUS_SUPPORT
-#include <micro_opus/ogg_opus_decoder.h>
-#endif
-
-// micro-wav
-#ifdef USE_AUDIO_WAV_SUPPORT
-#include <micro_wav/wav_decoder.h>
 #endif
 
 namespace esphome::audio {
@@ -49,21 +29,11 @@ enum class AudioDecoderState : uint8_t {
   FAILED,        // Encountered an error
 };
 
-// Only used within the AudioDecoder class; conveys the state of the particular file type decoder
-enum class FileDecoderState : uint8_t {
-  MORE_TO_PROCESS,     // Successfully read a file chunk and more data is available to decode
-  IDLE,                // Not enough data to decode, waiting for more to be transferred
-  POTENTIALLY_FAILED,  // Decoder encountered a potentially recoverable error if more file data is available
-  FAILED,              // Decoder encountered an uncrecoverable error
-  END_OF_FILE,         // The specific file decoder knows its the end of the file
-};
-
 class AudioDecoder {
   /*
    * @brief Class that facilitates decoding an audio file.
    * The audio file is read from a source (ring buffer or const data pointer), decoded, and sent to an audio sink
    * (ring buffer, speaker component, or callback).
-   * Supports flac, mp3, ogg opus, and wav formats (each enabled independently at compile time).
    */
  public:
   /// @brief Allocates the output transfer buffer and stores the input buffer size for later use by add_source()
@@ -72,7 +42,7 @@ class AudioDecoder {
   /// @param heap Where its objects (sources, transfer buffer, codec decoders) come from; unset: new.
   AudioDecoder(size_t input_buffer_size, size_t output_buffer_size, const AudioHeap &heap = {});
 
-  ~AudioDecoder() = default;
+  ~AudioDecoder();
 
   /// @brief Adds a source ring buffer for raw file data. Shares ownership of the ring buffer via a shared_ptr.
   /// The decoder reads directly from the ring buffer's internal storage with a zero-copy RingBufferAudioSource.
@@ -138,26 +108,12 @@ class AudioDecoder {
   FileDecoderState decode_aac_();
   AudioObjectPtr<esp_audio_codec_adapter::AACDecoder> aac_decoder_;
 #endif
-#ifdef USE_AUDIO_FLAC_SUPPORT
-  FileDecoderState decode_flac_();
-  AudioObjectPtr<micro_flac::FLACDecoder> flac_decoder_;
-#endif
-#ifdef USE_AUDIO_MP3_SUPPORT
-  FileDecoderState decode_mp3_();
-  AudioObjectPtr<micro_mp3::Mp3Decoder> mp3_decoder_;
-#endif
-#ifdef USE_AUDIO_OPUS_SUPPORT
-  FileDecoderState decode_opus_();
-  AudioObjectPtr<micro_opus::OggOpusDecoder> opus_decoder_;
-#endif
-#ifdef USE_AUDIO_WAV_SUPPORT
-  FileDecoderState decode_wav_();
-  AudioObjectPtr<micro_wav::WAVDecoder> wav_decoder_;
-#endif
+  void release_backend_();
+  bool drains_at_end_() const { return this->backend_ != nullptr && this->backend_->drains_at_end(); }
+  bool has_pending_output_() const { return this->backend_ != nullptr && this->backend_->has_pending_output(); }
 
-  /// @brief Whether the codec holds the rest of a frame that didn't fit in the output buffer. It comes out on the
-  /// next calls, which read no input, so the decoder doesn't wait for input while it is pending.
-  bool has_pending_output_() const;
+  AudioDecoderBackend *backend_{nullptr};
+  const AudioCodecInfo *codec_{nullptr};
 
   AudioObjectPtr<AudioReadableBuffer> input_buffer_;
   AudioObjectPtr<AudioSinkTransferBuffer> output_transfer_buffer_;

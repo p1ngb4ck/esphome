@@ -108,21 +108,11 @@ class AudioStreamInfo {
 
 enum class AudioFileType : uint8_t {
   NONE = 0,
-#ifdef USE_AUDIO_AAC_SUPPORT
   AAC,
-#endif
-#ifdef USE_AUDIO_FLAC_SUPPORT
   FLAC,
-#endif
-#ifdef USE_AUDIO_MP3_SUPPORT
   MP3,
-#endif
-#ifdef USE_AUDIO_OPUS_SUPPORT
   OPUS,
-#endif
-#ifdef USE_AUDIO_WAV_SUPPORT
   WAV,
-#endif
 };
 
 struct AudioFile {

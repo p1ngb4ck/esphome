@@ -1,5 +1,7 @@
+from esphome import automation
 import esphome.codegen as cg
 from esphome.components import audio, psram, speaker
+from esphome.components.audio_devices import CONF_AUDIO_DEVICES_ID, AudioDevices
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BITS_PER_SAMPLE,
@@ -10,9 +12,11 @@ from esphome.const import (
     CONF_NAME,
     CONF_NUM_CHANNELS,
     CONF_OUTPUT_SPEAKER,
+    CONF_PLATFORM,
     CONF_SAMPLE_RATE,
     CONF_SPEAKER,
     CONF_TASK_STACK_IN_PSRAM,
+    CONF_TRIGGER_ID,
     PLATFORM_ESP32,
 )
 from esphome.core.entity_helpers import inherit_property_from
@@ -22,17 +26,29 @@ from esphome.types import ConfigType
 
 from .. import CONF_TAPS, resampler_ns, validate_taps
 
-AUTO_LOAD = ["audio"]
+def AUTO_LOAD(config=None) -> list[str]:
+    if isinstance(config, dict) and CONF_AUDIO_DEVICES_ID in config:
+        return ["audio", "audio_devices"]
+    return ["audio"]
+
+
 CODEOWNERS = ["@kahrendt"]
 
 ResamplerSpeaker = resampler_ns.class_(
     "ResamplerSpeaker", cg.Component, speaker.Speaker
 )
 
+OutputsChangedTrigger = resampler_ns.class_("OutputsChangedTrigger", automation.Trigger.template())
+
 PASSTHROUGH = "passthrough"
 
 CONF_SOURCE_SPEAKERS = "source_speakers"
+CONF_TITLE = "title"
 CONF_USB_AUDIO = "usb_audio"
+CONF_ON_OUTPUT_TAKEN = "on_output_taken"
+CONF_ON_OUTPUT_FREE = "on_output_free"
+CONF_ON_OUTPUTS_CHANGED = "on_outputs_changed"
+CONF_DEFAULT_OUTPUT = "_default_output"
 FORMAT_KEYS = (CONF_SAMPLE_RATE, CONF_BITS_PER_SAMPLE, CONF_NUM_CHANNELS)
 _CHANNEL_COUNTS = {"mono": 1, "left": 1, "right": 1, "stereo": 2}
 _LIMIT_KEYS = {
@@ -80,6 +96,20 @@ def resolve_speaker_format(fconf, speaker_id, known: dict | None = None) -> dict
     return fmt
 
 
+def _reaches_i2s(fconf, speaker_id) -> bool:
+    seen = set()
+    while speaker_id is not None and not isinstance(speaker_id, list) and str(speaker_id) not in seen:
+        seen.add(str(speaker_id))
+        path = fconf.get_path_for_id(speaker_id)[:-1]
+        if len(path) >= 2 and path[-2] == CONF_SOURCE_SPEAKERS:
+            path = path[:-2]
+        conf = fconf.get_config_for_path(path)
+        if conf.get(CONF_PLATFORM) == "i2s_audio":
+            return True
+        speaker_id = conf.get(CONF_OUTPUT_SPEAKER)
+    return False
+
+
 def _unique_names(outputs):
     names = [o[CONF_NAME] for o in outputs if CONF_NAME in o]
     if len(names) != len(set(names)):
@@ -115,7 +145,23 @@ OUTPUT_SCHEMA = cv.Any(
 
 
 def _is_output_list(config: ConfigType) -> bool:
-    return isinstance(config[CONF_OUTPUT_SPEAKER], list)
+    return isinstance(config.get(CONF_OUTPUT_SPEAKER), list)
+
+
+def _validate_mode(config: ConfigType) -> ConfigType:
+    if CONF_AUDIO_DEVICES_ID in config:
+        if CONF_OUTPUT_SPEAKER in config:
+            raise cv.Invalid(
+                f"{CONF_AUDIO_DEVICES_ID} and {CONF_OUTPUT_SPEAKER} exclude each other"
+            )
+        for key in (CONF_SAMPLE_RATE, CONF_NUM_CHANNELS):
+            if key not in config:
+                raise cv.Invalid(f"{key} is required with {CONF_AUDIO_DEVICES_ID}")
+    elif CONF_OUTPUT_SPEAKER not in config:
+        raise cv.Invalid(
+            f"{CONF_OUTPUT_SPEAKER} or {CONF_AUDIO_DEVICES_ID} is required"
+        )
+    return config
 
 
 def _set_stream_limits(config: ConfigType) -> ConfigType:
@@ -172,6 +218,12 @@ def _validate_output_list(config: ConfigType) -> None:
     for key in (CONF_SAMPLE_RATE, CONF_NUM_CHANNELS):
         if key not in config:
             config[key] = max(output[key] for output in outputs)
+    plain = [output for output in outputs if not _is_group(output)]
+    if len(plain) > 1:
+        for index, output in enumerate(plain):
+            if _reaches_i2s(fconf, output[CONF_SPEAKER]):
+                config[CONF_DEFAULT_OUTPUT] = index
+                break
 
 
 def _resolve_output_format(config: ConfigType) -> None:
@@ -183,6 +235,8 @@ audio.register_format_resolver("resampler", _resolve_output_format)
 
 
 def _validate_audio_compatibility(config: ConfigType) -> None:
+    if CONF_AUDIO_DEVICES_ID in config:
+        return
     if _is_output_list(config):
         _validate_output_list(config)
         return
@@ -210,9 +264,16 @@ CONFIG_SCHEMA = cv.All(
     speaker.SPEAKER_SCHEMA.extend(
         {
             cv.GenerateID(): cv.declare_id(ResamplerSpeaker),
-            cv.Required(CONF_OUTPUT_SPEAKER): cv.Any(
+            cv.Optional(CONF_OUTPUT_SPEAKER): cv.Any(
                 cv.use_id(speaker.Speaker),
                 cv.All(cv.ensure_list(OUTPUT_SCHEMA), cv.Length(min=1), _unique_names),
+            ),
+            cv.Optional(CONF_AUDIO_DEVICES_ID): cv.use_id(AudioDevices),
+            cv.Optional(CONF_TITLE): cv.All(cv.string_strict, cv.Length(min=1, max=48)),
+            cv.Optional(CONF_ON_OUTPUT_TAKEN): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_OUTPUT_FREE): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_OUTPUTS_CHANGED): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(OutputsChangedTrigger)}
             ),
             cv.Optional(CONF_BITS_PER_SAMPLE, default=PASSTHROUGH): cv.Any(
                 cv.one_of(PASSTHROUGH, lower=True), cv.int_range(8, 32)
@@ -226,6 +287,7 @@ CONFIG_SCHEMA = cv.All(
         }
     ).extend(cv.COMPONENT_SCHEMA),
     cv.only_on([PLATFORM_ESP32]),
+    _validate_mode,
     _set_stream_limits,
 )
 
@@ -237,7 +299,17 @@ async def to_code(config: ConfigType) -> None:
     var = await cg.new_component(config)
     await speaker.register_speaker(var, config)
 
-    if _is_output_list(config):
+    if CONF_AUDIO_DEVICES_ID in config:
+        devices = await cg.get_variable(config[CONF_AUDIO_DEVICES_ID])
+        cg.add(var.set_audio_devices(devices))
+        cg.add(var.set_preference_key(fnv1_hash(f"audio_router:{config[CONF_ID]}")))
+        if CONF_TITLE in config:
+            cg.add(var.set_title(config[CONF_TITLE]))
+        if on_taken := config.get(CONF_ON_OUTPUT_TAKEN):
+            await automation.build_automation(var.get_output_taken_trigger(), [], on_taken)
+        if on_free := config.get(CONF_ON_OUTPUT_FREE):
+            await automation.build_automation(var.get_output_free_trigger(), [], on_free)
+    elif _is_output_list(config):
         groups = 0
         for output in config[CONF_OUTPUT_SPEAKER]:
             if _is_group(output):
@@ -272,8 +344,14 @@ async def to_code(config: ConfigType) -> None:
                 )
             )
         cg.add(var.set_preference_key(fnv1_hash(f"audio_router:{config[CONF_ID]}")))
+        if CONF_DEFAULT_OUTPUT in config:
+            cg.add(var.set_default_output(config[CONF_DEFAULT_OUTPUT]))
     else:
         await cg.add_variable(var.set_output_speaker, config[CONF_OUTPUT_SPEAKER])
+
+    for conf in config.get(CONF_ON_OUTPUTS_CHANGED, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(trigger, [], conf)
 
     cg.add(var.set_buffer_duration(config[CONF_BUFFER_DURATION]))
 

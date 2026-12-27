@@ -30,6 +30,15 @@ class TAS2780 : public audio_dac::AudioDac, public PollingComponent, public i2c:
 
   bool is_muted() override { return this->is_muted_; }
   float volume() override { return this->volume_; }
+  void on_audio_started() override {
+    if (this->auto_power_)
+      this->activate();
+  }
+  void on_audio_stopping() override {
+    if (this->auto_power_)
+      this->deactivate();
+  }
+  void set_auto_power(bool auto_power) { this->auto_power_ = auto_power; }
 
   void set_amp_level(uint8_t amp_level) { this->amp_level_ = amp_level; }
   void set_power_mode(uint8_t power_mode);
@@ -60,6 +69,7 @@ class TAS2780 : public audio_dac::AudioDac, public PollingComponent, public i2c:
   uint8_t amp_level_{8};
   ChannelSelect selected_channel_{MONO_DWN_MIX};
   bool active_{false};
+  bool auto_power_{true};
 };
 
 }  // namespace esphome::tas2780

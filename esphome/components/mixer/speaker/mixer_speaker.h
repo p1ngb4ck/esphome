@@ -44,11 +44,41 @@ namespace esphome::mixer_speaker {
 
 class MixerSpeaker;
 
+struct OutputTether {
+  std::atomic<void *> target{nullptr};
+  bool unhooked{false};
+};
+
+inline void output_tether_unhooked(void *target, void *first, void *second) {
+  static_cast<OutputTether *>(target)->unhooked = true;
+}
+
+inline void release_output_tether(OutputTether *tether) {
+  if (tether == nullptr)
+    return;
+  const bool held = callback_change_begin != nullptr && callback_change_begin(true);
+  tether->target.store(nullptr, std::memory_order_release);
+  if (held && callback_change_end != nullptr)
+    callback_change_end();
+  undo_registration_scope(tether);
+  if (!tether->unhooked)
+    return;
+  tether->~OutputTether();
+  RAMAllocator<OutputTether>(RAMAllocator<OutputTether>::ALLOC_EXTERNAL).deallocate(tether, 1);
+}
+
 class SourceSpeaker final : public speaker::Speaker, public Component {
  public:
+  ~SourceSpeaker() {
+    release_output_tether(this->tether_);
+    if (this->event_group_ != nullptr)
+      vEventGroupDelete(this->event_group_);
+  }
   void dump_config() override;
   void setup() override;
   void loop() override;
+  void on_shutdown() override { this->stop_for_teardown_(); }
+  bool teardown() override { return this->teardown_with_loop_(this); }
 
   size_t play(const uint8_t *data, size_t length, TickType_t ticks_to_wait) override;
   size_t play(const uint8_t *data, size_t length) override { return this->play(data, length, 0); }
@@ -101,8 +131,10 @@ class SourceSpeaker final : public speaker::Speaker, public Component {
   esp_err_t start_();
   void enter_stopping_state_();
   void send_command_(uint32_t command_bit, bool wake_loop = false);
+  void count_output_(uint32_t new_frames, int64_t write_timestamp);
 
   MixerSpeaker *parent_;
+  OutputTether *tether_{nullptr};
 
   std::shared_ptr<audio::RingBufferAudioSource> audio_source_;
   std::weak_ptr<ring_buffer::RingBuffer> ring_buffer_;
@@ -129,12 +161,42 @@ class SourceSpeaker final : public speaker::Speaker, public Component {
 
 class MixerSpeaker final : public Component {
  public:
+  using VolumeHook = void (*)(void *context, MixerSpeaker *mixer, float volume);
+
+  ~MixerSpeaker() {
+    release_output_tether(this->tether_);
+    if (this->runtime_storage_ != nullptr) {
+      this->source_speakers_.clear();
+      RAMAllocator<SourceSpeaker *>(RAMAllocator<SourceSpeaker *>::ALLOC_EXTERNAL)
+          .deallocate(this->runtime_storage_, this->source_speakers_.capacity());
+    }
+    if (this->event_group_ != nullptr)
+      vEventGroupDelete(this->event_group_);
+  }
   void dump_config() override;
   void setup() override;
   void loop() override;
+  bool teardown() override {
+    if (this->task_.is_created())
+      this->loop();
+    return !this->task_.is_created();
+  }
 
   void set_source_speaker_storage(std::span<SourceSpeaker *> storage) { this->source_speakers_.init(storage); }
   void add_source_speaker(SourceSpeaker *source_speaker) { this->source_speakers_.push_back(source_speaker); }
+
+  void set_runtime(Component *driver) {
+    this->runtime_ = true;
+    this->driver_ = driver;
+  }
+  bool is_runtime() const { return this->runtime_; }
+  bool sources_changeable() const { return !this->task_.is_created(); }
+  bool add_runtime_source_speaker(SourceSpeaker *source_speaker);
+  bool remove_runtime_source_speaker(SourceSpeaker *source_speaker);
+  void set_volume_hook(VolumeHook hook, void *context) {
+    this->volume_hook_ = hook;
+    this->volume_hook_context_ = context;
+  }
 
   /// @brief Starts the mixer task. Called by a source speaker giving the current audio stream information
   /// @param stream_info The calling source speaker's audio stream information
@@ -156,12 +218,27 @@ class MixerSpeaker final : public Component {
   uint32_t get_frames_in_pipeline() const { return this->frames_in_pipeline_.load(std::memory_order_acquire); }
 
  protected:
+  friend class SourceSpeaker;
   static void audio_mixer_task(void *params);
+  void wake_driver_() {
+    if (this->driver_ != nullptr)
+      this->driver_->enable_loop_soon_any_context();
+  }
+  void volume_set_(float volume) {
+    if (this->volume_hook_ != nullptr)
+      this->volume_hook_(this->volume_hook_context_, this, volume);
+  }
 
   EventGroupHandle_t event_group_{nullptr};
 
   StaticFixedVector<SourceSpeaker *> source_speakers_;
   speaker::Speaker *output_speaker_{nullptr};
+  Component *driver_{nullptr};
+  SourceSpeaker **runtime_storage_{nullptr};
+  OutputTether *tether_{nullptr};
+  VolumeHook volume_hook_{nullptr};
+  void *volume_hook_context_{nullptr};
+  bool runtime_{false};
 
   uint8_t output_bits_per_sample_;
   uint8_t output_channels_;

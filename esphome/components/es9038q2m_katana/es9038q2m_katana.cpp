@@ -1,3 +1,4 @@
+// Ported from Linux allo-katana-codec.c, GPL version 2: see NOTICE.md
 #include "es9038q2m_katana.h"
 
 #include "esphome/core/hal.h"

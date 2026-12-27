@@ -1,5 +1,6 @@
 import esphome.codegen as cg
 from esphome.components import select
+from esphome.components.audio_devices import CONF_AUDIO_DEVICES_ID
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_MICROPHONE, CONF_NAME, CONF_OUTPUT_SPEAKER
 from esphome.core import CORE
@@ -45,9 +46,12 @@ def _final_validate(config):
         return config
     for conf in fv.full_config.get().get("speaker") or []:
         if str(conf.get(CONF_ID)) == str(config[CONF_RESAMPLER_ID]):
-            if not isinstance(conf.get(CONF_OUTPUT_SPEAKER), list):
+            if CONF_AUDIO_DEVICES_ID not in conf and not isinstance(
+                conf.get(CONF_OUTPUT_SPEAKER), list
+            ):
                 raise cv.Invalid(
-                    "the resampler of an output select needs a list of outputs in output_speaker",
+                    "the resampler of an output select needs a list of outputs in output_speaker "
+                    "or audio_devices_id",
                     [CONF_RESAMPLER_ID],
                 )
     return config
@@ -64,7 +68,7 @@ async def to_code(config):
             if str(conf.get(CONF_ID)) == str(mic_id):
                 names = [
                     source.get(CONF_NAME, str(source[CONF_MICROPHONE]))
-                    for source in conf[CONF_MICROPHONE]
+                    for source in conf.get(CONF_MICROPHONE, [])
                     if CONF_MICROPHONE in source
                 ]
         cg.add_define("USE_RESAMPLER_SOURCE_SELECT")
@@ -78,7 +82,7 @@ async def to_code(config):
     names = []
     for conf in CORE.config.get("speaker") or []:
         if str(conf.get(CONF_ID)) == str(resampler_id):
-            names = [o[CONF_NAME] for o in conf[CONF_OUTPUT_SPEAKER] if CONF_NAME in o]
+            names = [o[CONF_NAME] for o in conf.get(CONF_OUTPUT_SPEAKER, []) if CONF_NAME in o]
     var = await select.new_select(config, options=names)
     await cg.register_component(var, config)
     await cg.register_parented(var, resampler_id)

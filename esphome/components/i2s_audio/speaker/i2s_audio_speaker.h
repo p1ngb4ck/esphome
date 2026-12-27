@@ -11,6 +11,7 @@
 #include <atomic>
 
 #include "esphome/components/audio/audio.h"
+#include "esphome/components/i2s_audio_isr/i2s_audio_isr.h"
 #include "esphome/components/ring_buffer/ring_buffer.h"
 #include "esphome/components/speaker/speaker.h"
 
@@ -56,6 +57,9 @@ class I2SAudioSpeakerBase : public I2SAudioOut, public speaker::Speaker, public 
   void setup() override;
   void dump_config() override;
   void loop() override;
+  void on_shutdown() override { this->stop_for_teardown_(); }
+  bool teardown() override;
+  ~I2SAudioSpeakerBase();
 
   void set_buffer_duration(uint32_t buffer_duration_ms) { this->buffer_duration_ms_ = buffer_duration_ms; }
   void set_timeout(uint32_t ms) { this->timeout_ = ms; }
@@ -117,13 +121,6 @@ class I2SAudioSpeakerBase : public I2SAudioOut, public speaker::Speaker, public 
   /// @brief Sends a stop command to the speaker task via ``event_group_``.
   /// @param wait_on_empty If false, sends the COMMAND_STOP signal. If true, sends the COMMAND_STOP_GRACEFULLY signal.
   void stop_(bool wait_on_empty);
-
-  /// @brief Callback function used to send playback timestamps to the speaker task.
-  /// @param handle (i2s_chan_handle_t)
-  /// @param event (i2s_event_data_t)
-  /// @param user_ctx (void*) User context pointer that the callback accesses
-  /// @return True if a higher priority task was interrupted
-  static bool i2s_on_sent_cb(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx);
 
   /// @brief Starts the ESP32 I2S driver. Implemented by derived classes for mode-specific configuration.
   /// @param audio_stream_info Stream information for the I2S driver.
@@ -199,8 +196,8 @@ class I2SAudioSpeakerBase : public I2SAudioOut, public speaker::Speaker, public 
 
   /// @brief Clears the lockstep errors. Only while the channel is disabled.
   void clear_lockstep_errors_() {
-    this->dropped_event_.store(0, std::memory_order_relaxed);
-    this->late_buffer_.store(0, std::memory_order_relaxed);
+    this->isr_state_->dropped_event.store(0, std::memory_order_relaxed);
+    this->isr_state_->late_buffer.store(0, std::memory_order_relaxed);
   }
 
   /// @brief Clears TASK_IDLE if audio is waiting or the speaker is paused. Speaker task only; while it returns true,
@@ -230,6 +227,7 @@ class I2SAudioSpeakerBase : public I2SAudioOut, public speaker::Speaker, public 
 
   TaskHandle_t speaker_task_handle_{nullptr};
   EventGroupHandle_t event_group_{nullptr};
+  i2s_audio_isr::TxState *isr_state_{nullptr};
 
   // Lockstepped DMA buffer queues: i2s_event is outgoing, write_records is incoming
   QueueHandle_t i2s_event_queue_{nullptr};
@@ -247,10 +245,6 @@ class I2SAudioSpeakerBase : public I2SAudioOut, public speaker::Speaker, public 
   bool pause_state_{false};
   bool keep_alive_{false};
   bool drain_keeps_running_{false};
-  // Lockstep errors the ISR raises for the speaker task: a completion event dropped from a full queue, and a buffer
-  // the DMA started before it was written
-  std::atomic<uint8_t> dropped_event_{0};
-  std::atomic<uint8_t> late_buffer_{0};
 
   // Smooths software gain changes. The main loop posts targets, the speaker task processes;
   // GainRamp's mailbox makes that safe. The main loop is the only poster.
@@ -268,6 +262,7 @@ class I2SAudioSpeakerBase : public I2SAudioOut, public speaker::Speaker, public 
 #ifdef USE_I2S_AUDIO_NVS
   virtual bool nvs_active_() const { return this->parent_->has_standard_output(); }
   bool nvs_inactive_{false};
+  bool nvs_enable_pin_owned_{false};
 #endif
 };
 

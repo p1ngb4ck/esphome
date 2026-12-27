@@ -22,6 +22,7 @@ CHANNELS = {
 CONF_VOL_RANGE_MIN = "vol_range_min"
 CONF_VOL_RANGE_MAX = "vol_range_max"
 CONF_AMP_LEVEL = "amp_level"
+CONF_AUTO_POWER = "auto_power"
 
 _AMP_LEVEL = cv.int_range(min=0, max=20)
 _POWER_MODE = cv.int_range(min=0, max=3)
@@ -42,6 +43,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_VOL_RANGE_MIN, default=0.3): cv.percentage,
             cv.Optional(CONF_VOL_RANGE_MAX, default=1.0): cv.percentage,
             cv.Optional(CONF_CHANNEL, default="mono"): cv.enum(CHANNELS),
+            cv.Optional(CONF_AUTO_POWER, default=True): cv.boolean,
         }
     )
     .extend(cv.polling_component_schema("5s"))
@@ -104,3 +106,4 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_vol_range_min(config[CONF_VOL_RANGE_MIN]))
     cg.add(var.set_vol_range_max(config[CONF_VOL_RANGE_MAX]))
     cg.add(var.set_selected_channel(config[CONF_CHANNEL]))
+    cg.add(var.set_auto_power(config[CONF_AUTO_POWER]))

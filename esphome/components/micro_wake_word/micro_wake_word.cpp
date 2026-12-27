@@ -513,6 +513,10 @@ void MicroWakeWord::loop() {
 }
 
 void MicroWakeWord::start() {
+  if (this->safe_suspended_) {
+    this->safe_resume_ = true;
+    return;
+  }
   if (!this->is_ready()) {
     ESP_LOGW(TAG, "Wake word detection can't start as the component hasn't been setup yet");
     return;
@@ -538,6 +542,39 @@ void MicroWakeWord::stop() {
 
   ESP_LOGD(TAG, "Stopping wake word detection");
   this->want_running_ = false;
+}
+
+bool MicroWakeWord::safe_mode_suspend() {
+  if (!this->safe_suspended_) {
+    this->safe_suspended_ = true;
+    this->safe_resume_ = this->want_running_ || this->state_ != State::STOPPED;
+    this->stop();
+  }
+  return this->state_ == State::STOPPED;
+}
+
+void MicroWakeWord::safe_mode_resume() {
+  if (!this->safe_suspended_)
+    return;
+  this->safe_suspended_ = false;
+  if (this->safe_resume_)
+    this->start();
+}
+
+bool MicroWakeWord::teardown() {
+  if (this->event_group_ == nullptr)
+    return true;
+  this->want_running_ = false;
+  this->loop();
+  if (this->inference_task_.is_created())
+    return false;
+  if (this->detection_queue_ != nullptr) {
+    vQueueDelete(this->detection_queue_);
+    this->detection_queue_ = nullptr;
+  }
+  vEventGroupDelete(this->event_group_);
+  this->event_group_ = nullptr;
+  return true;
 }
 
 void MicroWakeWord::set_state_(State state) {
@@ -599,7 +636,7 @@ void MicroWakeWord::process_probabilities_() {
 #ifdef USE_MICRO_WAKE_WORD_VAD
         if (vad_state.detected) {
 #endif
-          xQueueSend(this->detection_queue_, &wake_word_state, portMAX_DELAY);
+          xQueueSend(this->detection_queue_, &wake_word_state, 0);
 
           // Wake main loop immediately to process wake word detection
           App.wake_loop_threadsafe();
@@ -608,7 +645,7 @@ void MicroWakeWord::process_probabilities_() {
 #ifdef USE_MICRO_WAKE_WORD_VAD
         } else {
           wake_word_state.blocked_by_vad = true;
-          xQueueSend(this->detection_queue_, &wake_word_state, portMAX_DELAY);
+          xQueueSend(this->detection_queue_, &wake_word_state, 0);
         }
 #endif
       }

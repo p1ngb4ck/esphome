@@ -1,3 +1,4 @@
+// Ported from Linux allo-katana-codec.c, GPL version 2: see NOTICE.md
 #pragma once
 
 #include "esphome/components/audio_dac/audio_dac.h"

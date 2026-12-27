@@ -27,6 +27,7 @@ void SourceSelect::publish_source_(int index) {
   if (index >= 0) {
     this->publish_state(static_cast<size_t>(index));
   } else {
+    this->set_has_state(false);
     this->publish_options();
   }
 }

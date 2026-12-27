@@ -10,6 +10,7 @@ from esphome.const import (
     CONF_NUM_CHANNELS,
     CONF_SAMPLE_RATE,
 )
+from esphome.core import CORE
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
@@ -170,6 +171,9 @@ async def to_code(config: ConfigType) -> None:
 
     cg.add_optional(var.set_din_pin, config.get(CONF_I2S_DIN_PIN))
     cg.add(var.set_pdm(config[CONF_PDM]))
+    if config[CONF_PDM] and any(CONF_NVS in bus for bus in CORE.config.get(DOMAIN, [])):
+        parent = await cg.get_variable(config[CONF_I2S_AUDIO_ID])
+        cg.add(parent.request_port0())
     if esp32.get_esp32_variant() in PDM_VARIANTS:
         cg.add(var.set_pdm_dsr(config[CONF_PDM_DSR]))
 

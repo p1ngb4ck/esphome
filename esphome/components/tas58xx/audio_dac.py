@@ -21,6 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 DEPENDENCIES = ["i2c"]
 
 CONF_ANALOG_GAIN = "analog_gain"
+CONF_AUTO_POWER = "auto_power"
 CONF_DAC_MODE = "dac_mode"
 CONF_FAULT_OUTPUT = "fault_output"
 CONF_IGNORE_ENABLE_PIN_WARNING = "ignore_enable_pin_warning"
@@ -108,6 +109,7 @@ def _model_schema(model: Model) -> cv.Schema:
                 cv.GenerateID(): cv.declare_id(TAS58xx),
                 cv.Optional(CONF_ENABLE_PIN): pins.gpio_output_pin_schema,
                 cv.Optional(CONF_IGNORE_ENABLE_PIN_WARNING, default=False): cv.boolean,
+                cv.Optional(CONF_AUTO_POWER, default=True): cv.boolean,
                 cv.Optional(
                     CONF_ANALOG_GAIN, default=model.analog_gain_min_db
                 ): _analog_gain_validator(model),
@@ -191,6 +193,7 @@ async def to_code(config: ConfigType) -> None:
     var = await i2c.new_i2c_component(config, cg.RawExpression(f"&{model.model_info}"))
 
     cg.add(var.set_analog_gain(config[CONF_ANALOG_GAIN]))
+    cg.add(var.set_auto_power(config[CONF_AUTO_POWER]))
     cg.add(var.set_dac_mode(config[CONF_DAC_MODE]))
     if (fault_output := config[CONF_FAULT_OUTPUT]) != FAULT_OUTPUT_NONE:
         cg.add(var.set_fault_output(model.fault_outputs[fault_output]))

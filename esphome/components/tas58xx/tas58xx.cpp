@@ -87,7 +87,7 @@ void TAS58xx::setup() {
     }
     return;
   }
-  this->publish_active_(true);  // init_() leaves the device in play
+  this->publish_active_(!this->auto_power_);
 #ifdef USE_SELECT
   // After init, so an on_value handler acts on a ready amplifier and init does not undo it
   this->publish_mixer_mode_();
@@ -136,7 +136,9 @@ bool TAS58xx::init_() {
   const uint8_t device_ctrl_1 = (this->dac_mode_ == DAC_MODE_PBTL ? TAS58XX_DEVICE_CTRL_1_PBTL : 0) |
                                 (this->modulation_ == MODULATION_1SPW_MODE ? TAS58XX_DEVICE_CTRL_1_1SPW : 0);
   if (!this->write_byte(TAS58XX_DEVICE_CTRL_1, device_ctrl_1) || !this->write_byte(TAS58XX_AGAIN, again) ||
-      !this->write_volume_() || !this->write_ctrl_state_(TAS58XX_CTRL_STATE_PLAY, this->is_muted_) ||
+      !this->write_volume_() ||
+      !this->write_ctrl_state_(this->auto_power_ ? TAS58XX_CTRL_STATE_DEEP_SLEEP : TAS58XX_CTRL_STATE_PLAY,
+                               this->is_muted_) ||
       !this->write_byte(TAS58XX_FAULT_CLEAR, TAS58XX_FAULT_CLEAR_ANALOG)) {
     ESP_LOGE(TAG, "I2C write failed during init");
     return false;
@@ -256,8 +258,11 @@ bool TAS58xx::read_faults_() {
 
 void TAS58xx::on_audio_started() {
   // Speaker calls this once I2S clock runs, so DSP is writable
-  if (!this->is_failed())
-    this->write_dsp_();
+  if (this->is_failed())
+    return;
+  this->write_dsp_();
+  if (this->auto_power_)
+    this->activate();
 }
 
 bool TAS58xx::read_power_state_(uint8_t &power_state) {

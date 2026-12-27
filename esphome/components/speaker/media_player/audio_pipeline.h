@@ -15,6 +15,8 @@
 #include <freertos/event_groups.h>
 #include <freertos/queue.h>
 
+#include <atomic>
+
 namespace esphome::speaker {
 
 // Internal sink/source buffers for reader and decoder
@@ -65,6 +67,7 @@ class AudioPipeline final {
   /// @param priority FreeRTOS task priority
   AudioPipeline(speaker::Speaker *speaker, size_t buffer_size, bool task_stack_in_psram, const char *base_name,
                 UBaseType_t priority);
+  ~AudioPipeline();
 
   /// @brief Starts an audio pipeline given a media url
   /// @param uri media file url
@@ -81,6 +84,11 @@ class AudioPipeline final {
   /// @brief Stops the pipeline. Sends a stop signal to each task (if running) and clears the ring buffers.
   /// @return ESP_OK if successful or ESP_ERR_TIMEOUT if the tasks did not indicate they stopped
   esp_err_t stop();
+
+  bool teardown();
+
+  // Ends the decode task that used this codec, later if another codec plays
+  bool leave_codec(audio::AudioFileType type);
 
   /// @brief Processes the state of the audio pipeline based on the info_error_queue_ and event_group_. Handles creating
   /// and stopping the pipeline tasks. Needs to be regularly called to update the internal pipeline state.
@@ -104,6 +112,8 @@ class AudioPipeline final {
   /// @brief Common start code for the pipeline, regardless if the source is a file or url.
   /// @return ESP_OK if successful or an appropriate error if not
   esp_err_t start_tasks_();
+
+  bool end_idle_decode_task_();
 
   const char *base_name_;
   UBaseType_t priority_;
@@ -151,6 +161,10 @@ class AudioPipeline final {
   // Decodes the media file into PCM audio
   static void decode_task(void *params);
   StaticTask decode_task_;
+  // Codecs the decode task used since it was created, one bit per AudioFileType
+  std::atomic<uint32_t> used_codecs_{0};
+  std::atomic<audio::AudioFileType> decoding_{audio::AudioFileType::NONE};
+  bool end_decode_task_{false};
 };
 
 }  // namespace esphome::speaker

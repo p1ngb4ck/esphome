@@ -200,8 +200,10 @@ void I2SAudioSpeakerSPDIF::run_speaker_task() {
   if (successful_setup) {
     // Register the callback before enabling so the first transmitted block generates a queued event.
     xQueueReset(this->i2s_event_queue_);
-    const i2s_event_callbacks_t callbacks = {.on_sent = i2s_on_sent_cb};
-    i2s_channel_register_event_callback(this->tx_handle_, &callbacks, this);
+    this->isr_state_->event_queue = this->i2s_event_queue_;
+    this->isr_state_->records_queue = this->write_records_queue_;
+    const i2s_event_callbacks_t callbacks = {.on_sent = i2s_audio_isr::tx_on_sent};
+    i2s_channel_register_event_callback(this->tx_handle_, &callbacks, this->isr_state_);
     successful_setup = i2s_channel_enable(this->tx_handle_) == ESP_OK;
   }
 

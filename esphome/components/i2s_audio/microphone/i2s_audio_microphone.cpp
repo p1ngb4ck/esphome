@@ -7,11 +7,14 @@
 #include <esp_timer.h>
 
 #include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 #include "esphome/components/audio/audio.h"
 
 #include "capture_time.h"
+
+#include <new>
 
 namespace esphome::i2s_audio {
 
@@ -24,7 +27,7 @@ static constexpr uint32_t DMA_BUFFERS_COUNT = 4;
 static constexpr uint32_t DMA_FRAME_NUM = 256;
 
 static const size_t TASK_STACK_SIZE = 4096;
-static const ssize_t TASK_PRIORITY = 2;
+static const ssize_t TASK_PRIORITY = 23;
 
 ESPHOME_LOG_TAG(TAG, "i2s_audio.microphone");
 
@@ -52,6 +55,15 @@ void I2SAudioMicrophone::setup() {
     this->mark_failed();
     return;
   }
+
+  RAMAllocator<i2s_audio_isr::RxState> isr_allocator(RAMAllocator<i2s_audio_isr::RxState>::ALLOC_INTERNAL);
+  this->isr_state_ = isr_allocator.allocate(1);
+  if (this->isr_state_ == nullptr) {
+    ESP_LOGE(TAG, "Allocating interrupt state failed");
+    this->mark_failed();
+    return;
+  }
+  new (this->isr_state_) i2s_audio_isr::RxState();
 
 #ifdef USE_I2S_AUDIO_NVS
   if (!this->parent_->has_input()) {
@@ -157,17 +169,19 @@ void I2SAudioMicrophone::full_duplex_rx_enabling(i2s_chan_handle_t rx_handle, ui
 #endif
 
 bool I2SAudioMicrophone::start_capture_count_(i2s_chan_handle_t rx_handle, uint32_t dma_desc_num) {
+  if (this->isr_state_ == nullptr)
+    return false;
   // Neither the interrupt nor the mic task runs while the channel is disabled
-  this->dma_bytes_received_ = 0;
-  this->dma_buffers_dropped_.store(0, std::memory_order_relaxed);
-  this->dma_receive_time_us_ = 0;
+  this->isr_state_->bytes_received = 0;
+  this->isr_state_->buffers_dropped.store(0, std::memory_order_relaxed);
+  this->isr_state_->receive_time_us = 0;
   this->dma_bytes_read_ = 0;
   this->dma_desc_num_ = dma_desc_num;
   const i2s_event_callbacks_t callbacks = {
-      .on_recv = i2s_on_recv_cb,
-      .on_recv_q_ovf = i2s_on_recv_q_ovf_cb,
+      .on_recv = i2s_audio_isr::rx_on_recv,
+      .on_recv_q_ovf = i2s_audio_isr::rx_on_recv_q_ovf,
   };
-  esp_err_t err = i2s_channel_register_event_callback(rx_handle, &callbacks, this);
+  esp_err_t err = i2s_channel_register_event_callback(rx_handle, &callbacks, this->isr_state_);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Registering callbacks failed: %s", esp_err_to_name(err));
     return false;
@@ -294,6 +308,29 @@ void I2SAudioMicrophone::stop() {
   xSemaphoreGive(this->active_listeners_semaphore_);
 }
 
+I2SAudioMicrophone::~I2SAudioMicrophone() {
+  if (this->active_listeners_semaphore_ != nullptr)
+    vSemaphoreDelete(this->active_listeners_semaphore_);
+  if (this->event_group_ != nullptr)
+    vEventGroupDelete(this->event_group_);
+  if (this->isr_state_ != nullptr) {
+    RAMAllocator<i2s_audio_isr::RxState> isr_allocator(RAMAllocator<i2s_audio_isr::RxState>::ALLOC_INTERNAL);
+    isr_allocator.deallocate(this->isr_state_, 1);
+  }
+}
+
+bool I2SAudioMicrophone::teardown() {
+  if (this->event_group_ == nullptr)
+    return true;
+  while (xSemaphoreGive(this->active_listeners_semaphore_) == pdTRUE) {
+  }
+  if (this->state_ == microphone::STATE_STARTING && this->task_handle_ == nullptr)
+    this->state_ = microphone::STATE_STOPPED;
+  if (this->state_ != microphone::STATE_STOPPED)
+    this->loop();
+  return this->state_ == microphone::STATE_STOPPED;
+}
+
 void I2SAudioMicrophone::stop_driver_() {
   // There is no harm continuing to unload the driver if an error is ever returned by the various functions. This
   // ensures that we stop/unload the driver when it only partially starts.
@@ -346,9 +383,9 @@ void I2SAudioMicrophone::mic_task(void *params) {
     // which would throw off the capture time count.
     const size_t dma_buffer_bytes = this_microphone->dma_buffer_bytes_;
     const size_t bytes_to_read = dma_buffer_bytes;
-    const uint32_t read_duration_ms = std::max<uint32_t>(
-        1, (stream_info.bytes_to_frames(bytes_to_read) * 1000 + stream_info.get_sample_rate() - 1) /
-               stream_info.get_sample_rate());
+    const uint32_t read_duration_ms =
+        (stream_info.bytes_to_frames(bytes_to_read) * 1000 + stream_info.get_sample_rate() - 1) /
+        stream_info.get_sample_rate();
     std::vector<uint8_t> samples;
     samples.reserve(bytes_to_read);
 
@@ -356,20 +393,20 @@ void I2SAudioMicrophone::mic_task(void *params) {
 
     while (!(xEventGroupGetBits(this_microphone->event_group_) & MicrophoneEventGroupBits::COMMAND_STOP)) {
       if (this_microphone->has_data_callbacks_()) {
-        const uint32_t drops_before_read = this_microphone->dma_buffers_dropped_.load(std::memory_order_relaxed);
+        i2s_audio_isr::RxState *isr_state = this_microphone->isr_state_;
+        const uint32_t drops_before_read = isr_state->buffers_dropped.load(std::memory_order_relaxed);
 
         samples.resize(bytes_to_read);
         size_t bytes_read = this_microphone->read_(samples.data(), bytes_to_read, 2 * read_duration_ms);
         if (bytes_read == 0) {
-          vTaskDelay(pdMS_TO_TICKS(read_duration_ms));
           continue;
         }
 
-        portENTER_CRITICAL(&this_microphone->dma_lock_);
-        const uint32_t bytes_received = this_microphone->dma_bytes_received_;
-        const uint32_t drops = this_microphone->dma_buffers_dropped_.load(std::memory_order_relaxed);
-        const int64_t receive_time_us = this_microphone->dma_receive_time_us_;
-        portEXIT_CRITICAL(&this_microphone->dma_lock_);
+        portENTER_CRITICAL(&isr_state->lock);
+        const uint32_t bytes_received = isr_state->bytes_received;
+        const uint32_t drops = isr_state->buffers_dropped.load(std::memory_order_relaxed);
+        const int64_t receive_time_us = isr_state->receive_time_us;
+        portEXIT_CRITICAL(&isr_state->lock);
 
         const int64_t capture_time_us = dma_capture_time_us(
             bytes_received, drops, drops_before_read, receive_time_us, this_microphone->dma_bytes_read_, bytes_read,
@@ -394,29 +431,7 @@ void I2SAudioMicrophone::mic_task(void *params) {
   }
 }
 
-bool IRAM_ATTR I2SAudioMicrophone::i2s_on_recv_cb(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx) {
-  const int64_t now = esp_timer_get_time();
-  auto *this_microphone = static_cast<I2SAudioMicrophone *>(user_ctx);
-  portENTER_CRITICAL_ISR(&this_microphone->dma_lock_);
-  this_microphone->dma_bytes_received_ += event->size;
-  this_microphone->dma_receive_time_us_ = now;
-  portEXIT_CRITICAL_ISR(&this_microphone->dma_lock_);
-  return false;
-}
-
-bool IRAM_ATTR I2SAudioMicrophone::i2s_on_recv_q_ovf_cb(i2s_chan_handle_t handle, i2s_event_data_t *event,
-                                                        void *user_ctx) {
-  auto *this_microphone = static_cast<I2SAudioMicrophone *>(user_ctx);
-  // A load and a store rather than fetch_add, which is not a hardware instruction on every variant
-  this_microphone->dma_buffers_dropped_.store(this_microphone->dma_buffers_dropped_.load(std::memory_order_relaxed) + 1,
-                                              std::memory_order_relaxed);
-  return false;
-}
-
 size_t I2SAudioMicrophone::read_(uint8_t *buf, size_t len, uint32_t timeout_ms) {
-  if (this->rx_handle_ == nullptr) {
-    return 0;
-  }
   size_t bytes_read = 0;
   esp_err_t err = i2s_channel_read(this->rx_handle_, buf, len, &bytes_read, timeout_ms);
   if ((err != ESP_OK) && ((err != ESP_ERR_TIMEOUT) || (timeout_ms != 0))) {
@@ -500,8 +515,8 @@ void I2SAudioMicrophone::loop() {
       }
 
       if (this->task_handle_ == nullptr) {
-        xTaskCreate(I2SAudioMicrophone::mic_task, "mic_task", TASK_STACK_SIZE, (void *) this, TASK_PRIORITY,
-                    &this->task_handle_);
+        xTaskCreatePinnedToCore(I2SAudioMicrophone::mic_task, "mic_task", TASK_STACK_SIZE, (void *) this,
+                                TASK_PRIORITY, &this->task_handle_, LOOP_TASK_CORE);
 
         if (this->task_handle_ == nullptr) {
           ESP_LOGE(TAG, "Task failed to start, retrying in 1 second");

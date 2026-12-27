@@ -9,6 +9,7 @@ from esphome.types import ConfigType
 CODEOWNERS = ["@kbx81"]
 DOMAIN = "audio_dac"
 IS_PLATFORM_COMPONENT = True
+PACKAGE_CORE_DEFINES = ("USE_AUDIO_DAC",)
 
 audio_dac_ns = cg.esphome_ns.namespace("audio_dac")
 AudioDac = audio_dac_ns.class_("AudioDac")

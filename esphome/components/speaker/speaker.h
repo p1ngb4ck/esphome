@@ -158,6 +158,18 @@ class Speaker {
   }
 #endif
 
+  bool stop_for_teardown_() {
+    if (this->state_ == STATE_STARTING || this->is_running())
+      this->stop();
+    return this->state_ == STATE_STOPPED;
+  }
+  template<typename T> bool teardown_with_loop_(T *component) {
+    if (this->stop_for_teardown_())
+      return true;
+    component->loop();
+    return this->state_ == STATE_STOPPED;
+  }
+
   // Atomic: is_running() and is_played_out() are read from audio tasks
   std::atomic<State> state_{STATE_STOPPED};
   bool mute_state_{false};

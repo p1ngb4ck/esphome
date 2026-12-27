@@ -67,6 +67,7 @@ class I2SAudioComponent final : public Component {
  public:
 #if defined(USE_I2S_AUDIO_FULL_DUPLEX) || defined(USE_I2S_AUDIO_NVS)
   void setup() override;
+  bool teardown() override;
 #endif
 #ifdef USE_I2S_AUDIO_NVS
   enum NvsType : int8_t {

@@ -28,11 +28,27 @@ from esphome.core import CORE, core_data_accessor
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
-AUTO_LOAD = ["ring_buffer"]
 CODEOWNERS = ["@kahrendt"]
 DOMAIN = "audio"
 audio_ns = cg.esphome_ns.namespace("audio")
 
+
+def _package_system() -> bool:
+    manager = (CORE.raw_config or {}).get("package_manager")
+    return isinstance(manager, dict) and bool(manager.get("packages"))
+
+
+def AUTO_LOAD(config: ConfigType) -> list[str]:
+    loads = ["ring_buffer"]
+    if not _package_system():
+        return loads + list(CODEC_COMPONENTS.values())
+    codecs = (config or {}).get(CONF_CODECS) or {}
+    return loads + [
+        component for codec, component in CODEC_COMPONENTS.items() if codec in codecs
+    ]
+
+
+AudioCodec = audio_ns.class_("AudioCodec", cg.Component)
 AudioFile = audio_ns.struct("AudioFile")
 AudioFileType = audio_ns.enum("AudioFileType", is_class=True)
 AUDIO_FILE_TYPE_ENUM = AudioFileType.options("NONE", "WAV", "MP3", "FLAC", "OPUS")
@@ -131,6 +147,13 @@ CONF_STATE_MEMORY = "state_memory"
 CONF_PSEUDOSTACK = "pseudostack"
 CONF_THREADSAFE = "threadsafe"
 
+CODEC_COMPONENTS = {
+    CONF_FLAC: "audio_codec_flac",
+    CONF_MP3: "audio_codec_mp3",
+    CONF_OPUS: "audio_codec_opus",
+    CONF_WAV: "audio_codec_wav",
+}
+
 
 _MEMORY_LOCATION_VALIDATOR = cv.one_of(*MEMORY_LOCATIONS, lower=True)
 
@@ -212,6 +235,13 @@ def _final_validate_opus_pseudostack_size(config: ConfigType) -> None:
             f"raise {CONF_SIZE} or set {CONF_FLOATING_POINT}: false",
             path=[CONF_CODECS, CONF_OPUS, CONF_PSEUDOSTACK, CONF_SIZE],
         )
+
+
+def final_validate_opus_codec(config: ConfigType) -> None:
+    try:
+        _final_validate_opus_pseudostack_size({CONF_CODECS: {CONF_OPUS: config}})
+    except cv.Invalid as err:
+        raise cv.Invalid(err.error_message, path=err.path[2:]) from err
 
 
 CONFIG_SCHEMA = cv.All(
@@ -432,6 +462,122 @@ def _emit_memory_pair(value: str | None, psram_key: str, internal_key: str) -> N
         add_idf_sdkconfig_option(internal_key, True)
 
 
+def _apply_codec_config(data: AudioData, codec: str, codec_config: ConfigType) -> None:
+    if codec == CONF_FLAC:
+        data.flac_support = True
+        if (buffer_memory := codec_config.get(CONF_BUFFER_MEMORY)) is not None:
+            data.flac.buffer_memory = buffer_memory
+    elif codec == CONF_MP3:
+        data.mp3_support = True
+        if (buffer_memory := codec_config.get(CONF_BUFFER_MEMORY)) is not None:
+            data.mp3.buffer_memory = buffer_memory
+    elif codec == CONF_OPUS:
+        data.opus_support = True
+        floating_point = codec_config.get(CONF_FLOATING_POINT)
+        if floating_point is not None:
+            data.opus.floating_point = floating_point
+        if (state_memory := codec_config.get(CONF_STATE_MEMORY)) is not None:
+            data.opus.state_memory = state_memory
+        if (pseudostack_config := codec_config.get(CONF_PSEUDOSTACK)) is not None:
+            threadsafe = pseudostack_config.get(CONF_THREADSAFE)
+            if threadsafe is not None:
+                data.opus.pseudostack.threadsafe = threadsafe
+            if (
+                buffer_memory := pseudostack_config.get(CONF_BUFFER_MEMORY)
+            ) is not None:
+                data.opus.pseudostack.buffer_memory = buffer_memory
+            if (size := pseudostack_config.get(CONF_SIZE)) is not None:
+                data.opus.pseudostack.size = size
+    elif codec == CONF_WAV:
+        data.wav_support = True
+
+
+def _flac_to_code(data: AudioData) -> None:
+    cg.add_define("USE_AUDIO_FLAC_SUPPORT")
+    add_idf_component(name="esphome/micro-flac", ref=MICRO_FLAC_VERSION)
+    _emit_memory_pair(
+        data.flac.buffer_memory,
+        "CONFIG_MICRO_FLAC_PREFER_PSRAM",
+        "CONFIG_MICRO_FLAC_PREFER_INTERNAL",
+    )
+
+
+def _mp3_to_code(data: AudioData) -> None:
+    cg.add_define("USE_AUDIO_MP3_SUPPORT")
+    add_idf_component(name="esphome/micro-mp3", ref="0.6.0")
+    _emit_memory_pair(
+        data.mp3.buffer_memory,
+        "CONFIG_MICRO_MP3_PREFER_PSRAM",
+        "CONFIG_MICRO_MP3_PREFER_INTERNAL",
+    )
+
+
+def _opus_to_code(data: AudioData) -> None:
+    cg.add_define("USE_AUDIO_OPUS_SUPPORT")
+    add_idf_component(name="esphome/micro-opus", ref=MICRO_OPUS_VERSION)
+    if data.opus.floating_point is not None:
+        add_idf_sdkconfig_option("CONFIG_OPUS_FLOATING_POINT", data.opus.floating_point)
+    _emit_memory_pair(
+        data.opus.state_memory,
+        "CONFIG_OPUS_STATE_PREFER_PSRAM",
+        "CONFIG_OPUS_STATE_PREFER_INTERNAL",
+    )
+    if data.opus.pseudostack.threadsafe is True:
+        add_idf_sdkconfig_option("CONFIG_OPUS_THREADSAFE_PSEUDOSTACK", True)
+        add_idf_sdkconfig_option("CONFIG_OPUS_NONTHREADSAFE_PSEUDOSTACK", False)
+    elif data.opus.pseudostack.threadsafe is False:
+        add_idf_sdkconfig_option("CONFIG_OPUS_THREADSAFE_PSEUDOSTACK", False)
+        add_idf_sdkconfig_option("CONFIG_OPUS_NONTHREADSAFE_PSEUDOSTACK", True)
+    _emit_memory_pair(
+        data.opus.pseudostack.buffer_memory,
+        "CONFIG_OPUS_PSEUDOSTACK_PREFER_PSRAM",
+        "CONFIG_OPUS_PSEUDOSTACK_PREFER_INTERNAL",
+    )
+    if data.opus.pseudostack.size is not None:
+        add_idf_sdkconfig_option(
+            "CONFIG_OPUS_PSEUDOSTACK_SIZE", data.opus.pseudostack.size
+        )
+
+
+def _wav_to_code(data: AudioData) -> None:
+    cg.add_define("USE_AUDIO_WAV_SUPPORT")
+    add_idf_component(name="esphome/micro-wav", ref="0.2.2")
+
+
+_CODEC_TO_CODE: dict[str, Callable[[AudioData], None]] = {
+    CONF_FLAC: _flac_to_code,
+    CONF_MP3: _mp3_to_code,
+    CONF_OPUS: _opus_to_code,
+    CONF_WAV: _wav_to_code,
+}
+
+
+def codec_schema(codec: str) -> Callable[[Any], Any]:
+    schemas = {
+        CONF_FLAC: CODEC_FLAC_SCHEMA,
+        CONF_MP3: CODEC_MP3_SCHEMA,
+        CONF_OPUS: CODEC_OPUS_SCHEMA,
+        CONF_WAV: CODEC_WAV_SCHEMA,
+    }
+    return cv.All(
+        schemas[codec]
+        .extend({cv.GenerateID(): cv.declare_id(AudioCodec)})
+        .extend(cv.COMPONENT_SCHEMA),
+        cv.only_on_esp32,
+    )
+
+
+def codec_to_code(codec: str, config: ConfigType) -> bool:
+    data = _get_data()
+    if CODEC_COMPONENTS[codec] in (CORE.raw_config or {}):
+        _apply_codec_config(data, codec, config)
+    elif not getattr(data, f"{codec}_support"):
+        return False
+    _CODEC_TO_CODE[codec](data)
+    cg.add_define(f"USE_AUDIO_CODEC_{codec.upper()}")
+    return True
+
+
 async def to_code(config: ConfigType) -> None:
     request_http_client()
     # HTTPS streams verify the server against the root certificate bundle
@@ -443,35 +589,10 @@ async def to_code(config: ConfigType) -> None:
 
     data = _get_data()
 
-    # Merge user-supplied codec configuration (additive: presence enables the codec)
     if codecs_config := config.get(CONF_CODECS):
-        if (flac_config := codecs_config.get(CONF_FLAC)) is not None:
-            data.flac_support = True
-            if (buffer_memory := flac_config.get(CONF_BUFFER_MEMORY)) is not None:
-                data.flac.buffer_memory = buffer_memory
-        if (mp3_config := codecs_config.get(CONF_MP3)) is not None:
-            data.mp3_support = True
-            if (buffer_memory := mp3_config.get(CONF_BUFFER_MEMORY)) is not None:
-                data.mp3.buffer_memory = buffer_memory
-        if (opus_config := codecs_config.get(CONF_OPUS)) is not None:
-            data.opus_support = True
-            floating_point = opus_config.get(CONF_FLOATING_POINT)
-            if floating_point is not None:
-                data.opus.floating_point = floating_point
-            if (state_memory := opus_config.get(CONF_STATE_MEMORY)) is not None:
-                data.opus.state_memory = state_memory
-            if (pseudostack_config := opus_config.get(CONF_PSEUDOSTACK)) is not None:
-                threadsafe = pseudostack_config.get(CONF_THREADSAFE)
-                if threadsafe is not None:
-                    data.opus.pseudostack.threadsafe = threadsafe
-                if (
-                    buffer_memory := pseudostack_config.get(CONF_BUFFER_MEMORY)
-                ) is not None:
-                    data.opus.pseudostack.buffer_memory = buffer_memory
-                if (size := pseudostack_config.get(CONF_SIZE)) is not None:
-                    data.opus.pseudostack.size = size
-        if CONF_WAV in codecs_config:
-            data.wav_support = True
+        for codec in CODEC_COMPONENTS:
+            if (codec_config := codecs_config.get(codec)) is not None:
+                _apply_codec_config(data, codec, codec_config)
 
     if data.micro_decoder_support:
         add_idf_component(name="esphome/micro-decoder", ref=MICRO_DECODER_VERSION)
@@ -487,52 +608,3 @@ async def to_code(config: ConfigType) -> None:
         add_idf_sdkconfig_option("CONFIG_MICRO_DECODER_CODEC_VORBIS", False)
         if not data.wav_support:
             add_idf_sdkconfig_option("CONFIG_MICRO_DECODER_CODEC_WAV", False)
-
-    # Configure each codec library.
-    # Adds a define and IDF component for legacy `audio_decoder.cpp`.
-    if data.flac_support:
-        cg.add_define("USE_AUDIO_FLAC_SUPPORT")
-        add_idf_component(name="esphome/micro-flac", ref=MICRO_FLAC_VERSION)
-        _emit_memory_pair(
-            data.flac.buffer_memory,
-            "CONFIG_MICRO_FLAC_PREFER_PSRAM",
-            "CONFIG_MICRO_FLAC_PREFER_INTERNAL",
-        )
-    if data.mp3_support:
-        cg.add_define("USE_AUDIO_MP3_SUPPORT")
-        add_idf_component(name="esphome/micro-mp3", ref="0.6.0")
-        _emit_memory_pair(
-            data.mp3.buffer_memory,
-            "CONFIG_MICRO_MP3_PREFER_PSRAM",
-            "CONFIG_MICRO_MP3_PREFER_INTERNAL",
-        )
-    if data.opus_support:
-        cg.add_define("USE_AUDIO_OPUS_SUPPORT")
-        add_idf_component(name="esphome/micro-opus", ref=MICRO_OPUS_VERSION)
-        if data.opus.floating_point is not None:
-            add_idf_sdkconfig_option(
-                "CONFIG_OPUS_FLOATING_POINT", data.opus.floating_point
-            )
-        _emit_memory_pair(
-            data.opus.state_memory,
-            "CONFIG_OPUS_STATE_PREFER_PSRAM",
-            "CONFIG_OPUS_STATE_PREFER_INTERNAL",
-        )
-        if data.opus.pseudostack.threadsafe is True:
-            add_idf_sdkconfig_option("CONFIG_OPUS_THREADSAFE_PSEUDOSTACK", True)
-            add_idf_sdkconfig_option("CONFIG_OPUS_NONTHREADSAFE_PSEUDOSTACK", False)
-        elif data.opus.pseudostack.threadsafe is False:
-            add_idf_sdkconfig_option("CONFIG_OPUS_THREADSAFE_PSEUDOSTACK", False)
-            add_idf_sdkconfig_option("CONFIG_OPUS_NONTHREADSAFE_PSEUDOSTACK", True)
-        _emit_memory_pair(
-            data.opus.pseudostack.buffer_memory,
-            "CONFIG_OPUS_PSEUDOSTACK_PREFER_PSRAM",
-            "CONFIG_OPUS_PSEUDOSTACK_PREFER_INTERNAL",
-        )
-        if data.opus.pseudostack.size is not None:
-            add_idf_sdkconfig_option(
-                "CONFIG_OPUS_PSEUDOSTACK_SIZE", data.opus.pseudostack.size
-            )
-    if data.wav_support:
-        cg.add_define("USE_AUDIO_WAV_SUPPORT")
-        add_idf_component(name="esphome/micro-wav", ref="0.2.2")

@@ -16,5 +16,6 @@ Rules:
   never mid-buffer.
 - Buffers belong to the running stream: allocated when the stream starts, freed when it stops; PSRAM for ring
   buffers where the chip has it.
-- The AEC task exists only while an AEC source is active.
+- The AEC task exists only while an AEC source is active. Without it (not loaded yet, no memory, another format) only
+  the microphone channel is passed on, never the reference: the other side of a call would hear itself.
 - Task cores and priorities of the audio path are a tested layout; do not move them.

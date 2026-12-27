@@ -23,8 +23,9 @@ std::unique_ptr<RingBuffer> RingBuffer::create(size_t len, MemoryPreference pref
 
   rb->size_ = len;
 
-  const uint8_t type = (preference == MemoryPreference::INTERNAL_FIRST) ? RAMAllocator<uint8_t>::PREFER_INTERNAL
-                                                                        : RAMAllocator<uint8_t>::NONE;
+  const uint8_t type = preference == MemoryPreference::INTERNAL_FIRST  ? RAMAllocator<uint8_t>::PREFER_INTERNAL
+                       : preference == MemoryPreference::EXTERNAL_ONLY ? RAMAllocator<uint8_t>::ALLOC_EXTERNAL
+                                                                       : RAMAllocator<uint8_t>::NONE;
 
   RAMAllocator<uint8_t> allocator(type);
   rb->storage_ = allocator.allocate(rb->size_);

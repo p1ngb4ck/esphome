@@ -15,6 +15,7 @@ from esphome.const import (
     CONF_TIMEOUT,
     PLATFORM_ESP32,
 )
+from esphome.core import CORE
 from esphome.core.entity_helpers import inherit_property_from
 import esphome.final_validate as fv
 from esphome.types import ConfigType
@@ -78,7 +79,7 @@ def _validate_output_speaker(config: ConfigType) -> ConfigType:
     return config
 
 
-CONFIG_SCHEMA = cv.All(
+_MIXER_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(MixerSpeaker),
@@ -99,7 +100,16 @@ CONFIG_SCHEMA = cv.All(
     cv.only_on([PLATFORM_ESP32]),
 )
 
-FINAL_VALIDATE_SCHEMA = cv.All(
+
+def _config_schema(config: ConfigType) -> ConfigType:
+    if not config:
+        return cv.only_on([PLATFORM_ESP32])(config)
+    return _MIXER_SCHEMA(config)
+
+
+CONFIG_SCHEMA = _config_schema
+
+_MIXER_FINAL_VALIDATE_SCHEMA = cv.All(
     inherit_property_from(CONF_BITS_PER_SAMPLE, CONF_OUTPUT_SPEAKER),
     inherit_property_from(CONF_NUM_CHANNELS, CONF_OUTPUT_SPEAKER),
     cv.Schema(
@@ -112,7 +122,20 @@ FINAL_VALIDATE_SCHEMA = cv.All(
 )
 
 
+def _final_validate(config: ConfigType) -> ConfigType:
+    if CONF_OUTPUT_SPEAKER not in config:
+        return config
+    return _MIXER_FINAL_VALIDATE_SCHEMA(config)
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+
 async def to_code(config: ConfigType) -> None:
+    if CONF_ID not in config:
+        if psram.DOMAIN in CORE.config:
+            psram.request_external_task_stack()
+        return
     var = await cg.new_component(config)
 
     spkr = await cg.get_variable(config[CONF_OUTPUT_SPEAKER])

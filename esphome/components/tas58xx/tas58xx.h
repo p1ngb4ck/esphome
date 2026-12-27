@@ -138,6 +138,11 @@ class TAS58xx : public audio_dac::AudioDac, public PollingComponent, public i2c:
   float volume() override { return this->volume_; }
 
   void on_audio_started() override;
+  void on_audio_stopping() override {
+    if (this->auto_power_)
+      this->deactivate();
+  }
+  void set_auto_power(bool auto_power) { this->auto_power_ = auto_power; }
 
   void set_enable_pin(GPIOPin *enable_pin) { this->enable_pin_ = enable_pin; }
   void set_analog_gain(float analog_gain_db) { this->analog_gain_db_ = analog_gain_db; }
@@ -209,6 +214,7 @@ class TAS58xx : public audio_dac::AudioDac, public PollingComponent, public i2c:
   uint8_t ctrl_state_{0};
   uint8_t power_state_{0xFF};  // Last POWER_STATE seen by update(), 0xFF until the first read
   bool mixer_written_{false};  // False while mixer write is pending
+  bool auto_power_{true};
 };
 
 }  // namespace esphome::tas58xx

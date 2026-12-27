@@ -18,6 +18,7 @@
 #include "esp_timer.h"
 
 #include <cmath>
+#include <new>
 
 namespace esphome::i2s_audio {
 
@@ -41,6 +42,7 @@ void I2SAudioSpeakerBase::setup() {
       pin->set_pin(static_cast<gpio_num_t>(this->parent_->get_nvs_enable_pin()));
       pin->set_flags(gpio::FLAG_OUTPUT);
       this->enable_pin_ = pin;
+      this->nvs_enable_pin_owned_ = true;
     }
   }
 #endif
@@ -57,6 +59,15 @@ void I2SAudioSpeakerBase::setup() {
     this->mark_failed();
     return;
   }
+
+  RAMAllocator<i2s_audio_isr::TxState> isr_allocator(RAMAllocator<i2s_audio_isr::TxState>::ALLOC_INTERNAL);
+  this->isr_state_ = isr_allocator.allocate(1);
+  if (this->isr_state_ == nullptr) {
+    ESP_LOGE(TAG, "Allocating interrupt state failed");
+    this->mark_failed();
+    return;
+  }
+  new (this->isr_state_) i2s_audio_isr::TxState();
 
   // Initialize volume control. When audio_dac is configured, this sets every DAC's volume and mute state.
   // When no audio_dac is configured, this initializes software volume control.
@@ -148,7 +159,7 @@ void I2SAudioSpeakerBase::loop() {
     ESP_LOGV(TAG, "Stopping");
     xEventGroupClearBits(this->event_group_, SpeakerEventGroupBits::TASK_STOPPING);
     this->set_amplifier_(false);
-#ifdef USE_AUDIO_DAC_STOPPING
+#ifdef USE_AUDIO_DAC
     for (auto *audio_dac : this->audio_dacs_)
       audio_dac->on_audio_stopping();
 #endif
@@ -235,6 +246,41 @@ void I2SAudioSpeakerBase::loop() {
     case speaker::STATE_STOPPED:
       break;
   }
+}
+
+I2SAudioSpeakerBase::~I2SAudioSpeakerBase() {
+  if (this->event_group_ != nullptr)
+    vEventGroupDelete(this->event_group_);
+  if (this->isr_state_ != nullptr) {
+    RAMAllocator<i2s_audio_isr::TxState> isr_allocator(RAMAllocator<i2s_audio_isr::TxState>::ALLOC_INTERNAL);
+    isr_allocator.deallocate(this->isr_state_, 1);
+  }
+#ifdef USE_I2S_AUDIO_NVS
+  if (this->nvs_enable_pin_owned_)
+    delete static_cast<esp32::ESP32InternalGPIOPin *>(this->enable_pin_);
+#endif
+}
+
+bool I2SAudioSpeakerBase::teardown() {
+  if (this->state_ == speaker::STATE_STARTING && this->speaker_task_handle_ == nullptr)
+    this->state_ = speaker::STATE_STOPPED;
+  if (!this->teardown_with_loop_(this))
+    return false;
+  if (this->tx_handle_ != nullptr) {
+    if (!this->parent_->try_lock())
+      return false;
+    this->delete_channel_();
+    this->parent_->unlock();
+  }
+  if (this->i2s_event_queue_ != nullptr) {
+    vQueueDelete(this->i2s_event_queue_);
+    this->i2s_event_queue_ = nullptr;
+  }
+  if (this->write_records_queue_ != nullptr) {
+    vQueueDelete(this->write_records_queue_);
+    this->write_records_queue_ = nullptr;
+  }
+  return true;
 }
 
 void I2SAudioSpeakerBase::set_volume(float volume) {
@@ -446,36 +492,6 @@ void I2SAudioSpeakerBase::delete_channel_() {
   this->park_dout_pin_();
 }
 
-bool IRAM_ATTR I2SAudioSpeakerBase::i2s_on_sent_cb(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx) {
-  int64_t now = esp_timer_get_time();
-
-  BaseType_t need_yield1 = pdFALSE;
-  BaseType_t need_yield2 = pdFALSE;
-
-  I2SAudioSpeakerBase *this_speaker = (I2SAudioSpeakerBase *) user_ctx;
-
-  if (xQueueIsQueueFullFromISR(this_speaker->i2s_event_queue_)) {
-    // Queue is full, so discard the oldest event. The lockstep queues are now desynced; the task resyncs them.
-    int64_t dummy;
-    xQueueReceiveFromISR(this_speaker->i2s_event_queue_, &dummy, &need_yield1);
-    this_speaker->dropped_event_.store(1, std::memory_order_relaxed);
-  }
-
-  xQueueSendToBackFromISR(this_speaker->i2s_event_queue_, &now, &need_yield2);
-
-  // The buffer the DMA starts now must already have a write record waiting. If it does not, the DMA plays it unwritten,
-  // so this event takes the next buffer's record and every later timestamp is one buffer early.
-  // Events are read before records on purpose: if the task pops a pair between the reads on the other core, the check
-  // can only raise a false alarm instead of missing an underrun.
-  const UBaseType_t events_waiting = uxQueueMessagesWaitingFromISR(this_speaker->i2s_event_queue_);
-  const UBaseType_t records_waiting = uxQueueMessagesWaitingFromISR(this_speaker->write_records_queue_);
-  if (records_waiting <= events_waiting) {
-    this_speaker->late_buffer_.store(1, std::memory_order_relaxed);
-  }
-
-  return need_yield1 | need_yield2;
-}
-
 void I2SAudioSpeakerBase::drain_lockstep_(uint32_t extra_frames) {
   // Stop DMA so no more completion events arrive while the queues are rebuilt
   i2s_channel_disable(this->tx_handle_);
@@ -495,11 +511,11 @@ void I2SAudioSpeakerBase::drain_lockstep_(uint32_t extra_frames) {
 }
 
 bool I2SAudioSpeakerBase::take_lockstep_error_() {
-  if (this->dropped_event_.exchange(0, std::memory_order_relaxed) != 0) {
+  if (this->isr_state_->dropped_event.exchange(0, std::memory_order_relaxed) != 0) {
     ESP_LOGE(TAG, "ISR event queue overflow, resyncing DMA lockstep");
     return true;
   }
-  if (this->late_buffer_.exchange(0, std::memory_order_relaxed) != 0) {
+  if (this->isr_state_->late_buffer.exchange(0, std::memory_order_relaxed) != 0) {
     ESP_LOGW(TAG, "DMA underrun, resyncing DMA lockstep");
     return true;
   }

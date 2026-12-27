@@ -77,11 +77,87 @@ void AudioPipeline::start_file(const audio::AudioFile *audio_file, bool is_annou
   this->pending_file_ = true;
 }
 
+AudioPipeline::~AudioPipeline() {
+  if (this->event_group_ != nullptr)
+    vEventGroupDelete(this->event_group_);
+  if (this->info_error_queue_ != nullptr)
+    vQueueDelete(this->info_error_queue_);
+}
+
 esp_err_t AudioPipeline::stop() {
+  this->pending_url_ = false;
+  this->pending_file_ = false;
+  xEventGroupClearBits(this->event_group_,
+                       EventGroupBits::READER_COMMAND_INIT_HTTP | EventGroupBits::READER_COMMAND_INIT_FILE);
   xEventGroupSetBits(this->event_group_, EventGroupBits::PIPELINE_COMMAND_STOP);
 
   return ESP_OK;
 }
+
+static bool task_parked(const StaticTask &task, bool finished) {
+  if (!task.is_created())
+    return true;
+  if (!finished)
+    return false;
+  const eTaskState state = eTaskGetState(task.get_handle());
+  return state == eBlocked || state == eSuspended;
+}
+
+bool AudioPipeline::teardown() {
+  this->pending_url_ = false;
+  this->pending_file_ = false;
+  if (this->event_group_ == nullptr)
+    return true;
+  if (this->read_task_.is_created() || this->decode_task_.is_created()) {
+    xEventGroupClearBits(this->event_group_,
+                         EventGroupBits::READER_COMMAND_INIT_HTTP | EventGroupBits::READER_COMMAND_INIT_FILE);
+    this->stop();
+    if (this->info_error_queue_ != nullptr) {
+      InfoErrorEvent event;
+      while (xQueueReceive(this->info_error_queue_, &event, 0) == pdTRUE) {
+      }
+    }
+    const EventBits_t event_bits = xEventGroupGetBits(this->event_group_);
+    if (!task_parked(this->read_task_, (event_bits & EventGroupBits::READER_MESSAGE_FINISHED) != 0) ||
+        !task_parked(this->decode_task_, (event_bits & EventGroupBits::DECODER_MESSAGE_FINISHED) != 0))
+      return false;
+    if (!this->read_task_.deallocate() || !this->decode_task_.deallocate())
+      return false;
+  }
+  if (this->is_playing_) {
+    this->is_playing_ = false;
+    this->speaker_->stop();
+  }
+  if (this->pause_state_)
+    this->set_pause_state(false);
+  return true;
+}
+
+static uint32_t codec_bit(audio::AudioFileType type) { return 1U << static_cast<uint8_t>(type); }
+
+bool AudioPipeline::end_idle_decode_task_() {
+  constexpr EventBits_t idle = EventGroupBits::READER_MESSAGE_FINISHED | EventGroupBits::DECODER_MESSAGE_FINISHED;
+  constexpr EventBits_t work = EventGroupBits::READER_COMMAND_INIT_HTTP | EventGroupBits::READER_COMMAND_INIT_FILE |
+                               EventGroupBits::READER_MESSAGE_LOADED_MEDIA_TYPE;
+  if ((xEventGroupGetBits(this->event_group_) & (idle | work)) != idle || !task_parked(this->decode_task_, true) ||
+      !this->decode_task_.deallocate())
+    return false;
+  this->used_codecs_ = 0;
+  this->end_decode_task_ = false;
+  return true;
+}
+
+bool AudioPipeline::leave_codec(audio::AudioFileType type) {
+  if (!this->decode_task_.is_created() || (this->used_codecs_ & codec_bit(type)) == 0 || this->end_idle_decode_task_())
+    return true;
+  const audio::AudioFileType decoding = this->decoding_;
+  const bool stopping = (xEventGroupGetBits(this->event_group_) & EventGroupBits::PIPELINE_COMMAND_STOP) != 0;
+  if (stopping || decoding == audio::AudioFileType::NONE || decoding == type)
+    return false;
+  this->end_decode_task_ = true;
+  return true;
+}
+
 void AudioPipeline::set_pause_state(bool pause_state) {
   this->speaker_->set_pause_state(pause_state);
 
@@ -230,6 +306,8 @@ AudioPipelineState AudioPipeline::process_state() {
         this->speaker_->finish();
       }
     }
+    if (this->end_decode_task_)
+      this->end_idle_decode_task_();
     return AudioPipelineState::STOPPED;
   }
 
@@ -397,6 +475,7 @@ void AudioPipeline::decode_task(void *params) {
   AudioPipeline *this_pipeline = (AudioPipeline *) params;
 
   while (true) {
+    this_pipeline->decoding_ = audio::AudioFileType::NONE;
     xEventGroupSetBits(this_pipeline->event_group_, EventGroupBits::DECODER_MESSAGE_FINISHED);
 
     // Wait until the reader notifies us that the media type is available
@@ -418,6 +497,8 @@ void AudioPipeline::decode_task(void *params) {
       std::unique_ptr<audio::AudioDecoder> decoder =
           make_unique<audio::AudioDecoder>(this_pipeline->transfer_buffer_size_, this_pipeline->transfer_buffer_size_);
 
+      this_pipeline->used_codecs_ |= codec_bit(this_pipeline->current_audio_file_type_);
+      this_pipeline->decoding_ = this_pipeline->current_audio_file_type_;
       esp_err_t err = decoder->start(this_pipeline->current_audio_file_type_);
       if (err == ESP_OK) {
         err = decoder->add_source(this_pipeline->raw_file_ring_buffer_);
