@@ -1,7 +1,9 @@
+from esphome import automation
 import esphome.codegen as cg
 from esphome.components import select, usb_host
 from esphome.components.esp32 import add_idf_sdkconfig_option
 import esphome.config_validation as cv
+from esphome.const import CONF_ID
 import esphome.final_validate as fv
 
 from .. import RemoteDesktop, remote_desktop_ns
@@ -12,6 +14,8 @@ CONF_REMOTE_DESKTOP_ID = "remote_desktop_id"
 MAX_SLOTS = 4
 
 UsbSlot = remote_desktop_ns.class_("UsbSlot", select.Select, cg.Component)
+UsbSlotReadAction = remote_desktop_ns.class_("UsbSlotReadAction", automation.Action)
+CONF_ON_READ = "on_read"
 
 CONFIG_SCHEMA = (
     select.select_schema(UsbSlot)
@@ -41,3 +45,29 @@ async def to_code(config):
     usb_host.require_bulk_transfers()
     usb_host.require_control_transfers()
     add_idf_sdkconfig_option("CONFIG_USB_HOST_DWC_DMA_CAP_MEMORY_IN_PSRAM", True)
+
+
+@automation.register_action(
+    "remote_desktop.read_usb_slot",
+    UsbSlotReadAction,
+    cv.Schema(
+        {
+            cv.Required(CONF_ID): cv.use_id(UsbSlot),
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def read_usb_slot_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [
+            (cg.std_string, "options"),
+            (cg.int_, "index"),
+            (cg.bool_, "used"),
+        ],
+        config[CONF_ON_READ],
+    )
+    return var

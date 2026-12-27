@@ -261,8 +261,71 @@ void UsbSlot::selected_device(uint16_t &vid, uint16_t &pid, char *serial, size_t
 }
 
 void UsbSlot::loop() {
+  if (this->disconnect_pending_)
+    this->disconnect();
   usb_host::USBClient::loop();
   this->apply_();
+}
+
+bool UsbSlot::teardown() {
+  if (this->link_up_.load(std::memory_order_acquire))
+    return false;
+  Xfer *x;
+  while (this->done_q_ != nullptr && xQueueReceive(this->done_q_, &x, 0) == pdTRUE)
+    x->in_flight = false;
+  if (this->xs_ != nullptr) {
+    for (auto &s : this->xs_->iso) {
+      for (auto &it : s.x) {
+        if (it.t != nullptr && !it.in_flight) {
+          this->xfer_free_(it.t);
+          it.t = nullptr;
+        }
+      }
+    }
+    this->release_buffers();
+    if (this->xs_ != nullptr)
+      return false;
+  }
+  if (this->usbip_iso_ != nullptr) {
+    for (uint8_t i = 0; i < USBIP_ISO_XFERS; i++) {
+      Xfer &u = this->usbip_iso_[i];
+      if (u.t == nullptr)
+        continue;
+      if (u.in_flight)
+        return false;
+      this->xfer_free_(u.t);
+      u.t = nullptr;
+    }
+  }
+  if (this->disconnect_pending_)
+    this->disconnect();
+  if (this->disconnect_pending_ || !usb_host::USBClient::teardown())
+    return false;
+  this->traits.set_options(std::initializer_list<const char *>{});
+  heap_caps_free(this->labels_);
+  this->labels_ = nullptr;
+  this->label_count_ = 0;
+  heap_caps_free(this->usbip_offsets_);
+  this->usbip_offsets_ = nullptr;
+  heap_caps_free(this->usbip_entry_);
+  this->usbip_entry_ = nullptr;
+  heap_caps_free(this->usbip_iso_);
+  this->usbip_iso_ = nullptr;
+  heap_caps_free(this->pool_bufs_);
+  this->pool_bufs_ = nullptr;
+  if (this->usbip_lock_ != nullptr) {
+    vSemaphoreDelete(this->usbip_lock_);
+    this->usbip_lock_ = nullptr;
+  }
+  if (this->dev_lock_ != nullptr) {
+    vSemaphoreDelete(this->dev_lock_);
+    this->dev_lock_ = nullptr;
+  }
+  if (this->done_q_ != nullptr) {
+    vQueueDelete(this->done_q_);
+    this->done_q_ = nullptr;
+  }
+  return true;
 }
 
 void UsbSlot::apply_() {
@@ -318,13 +381,23 @@ void UsbSlot::on_connected() {
   this->enable_loop();
 }
 
-void UsbSlot::on_disconnected() {
-  xSemaphoreTake(this->dev_lock_, portMAX_DELAY);
+void UsbSlot::disconnect() {
+  if (this->dev_lock_ != nullptr && xSemaphoreTake(this->dev_lock_, 0) != pdTRUE) {
+    this->disconnect_pending_ = true;
+    this->enable_loop_soon_any_context();
+    return;
+  }
+  this->disconnect_pending_ = false;
   this->device_ready_.store(false, std::memory_order_release);
   for (uint8_t i = 0; i < this->claimed_count_; i++)
     this->release_interface(this->claimed_[i]);
   this->claimed_count_ = 0;
-  xSemaphoreGive(this->dev_lock_);
+  if (this->dev_lock_ != nullptr)
+    xSemaphoreGive(this->dev_lock_);
+  usb_host::USBClient::disconnect();
+}
+
+void UsbSlot::on_disconnected() {
   usb_host::USBClient::on_disconnected();
   this->parent_->wake();
 }

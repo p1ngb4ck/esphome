@@ -29,9 +29,102 @@ RemoteDesktop *RemoteDesktop::create() {
   return new RemoteDesktop();
 }
 
+RemoteDesktop::~RemoteDesktop() {
+  if (this->wake_fd_ >= 0)
+    ::close(this->wake_fd_);
+  if (this->inputs_q_ != nullptr)
+    vQueueDelete(this->inputs_q_);
+  heap_caps_free(this->saved_);
+  heap_caps_free(this->saved_usb_);
+  heap_caps_free(this->saved_prefs_);
+#ifdef USE_REMOTE_DESKTOP_CONNECTIONS_FILE
+  heap_caps_free(this->file_buf_);
+#endif
+}
+
+bool RemoteDesktop::teardown() {
+  if (this->rebooting_)
+    return true;
+  const uint8_t state = this->state_.load();
+  if (state == STATE_STARTING || state == STATE_RUNNING) {
+    this->disconnect();
+    return false;
+  }
+  if (state == STATE_ENDED) {
+    if (!this->task_.deallocate())
+      return false;
+    this->state_.store(STATE_IDLE);
+  }
+#ifdef USE_REMOTE_DESKTOP_CONNECTIONS_FILE
+  if (this->file_busy_)
+    return false;
+#endif
+  if (this->canvas_ != nullptr) {
+    if (this->canvas_->held_by(this))
+      this->canvas_->close();
+    this->canvas_ = nullptr;
+  }
+  return true;
+}
+
 void RemoteDesktop::add_hid(hid::HIDInput *input) {
-  if (this->hid_count_ < MAX_HIDS)
-    this->hids_[this->hid_count_++] = input;
+  if (input == nullptr || this->hid_count_ >= MAX_HIDS)
+    return;
+  this->hids_[this->hid_count_++] = input;
+  input->add_on_key_event_callback([this, input](uint16_t page, uint16_t usage, bool pressed) {
+    if (!this->is_connected() || this->close_key_(input, page, usage, pressed))
+      return;
+    if (page == 0x07 && usage < 256)
+      this->post_(Input{INPUT_KEY, static_cast<uint8_t>(pressed ? 1 : 0), usage, 0, 0});
+  });
+  input->add_on_pointer_callback([this](int16_t dx, int16_t dy, int16_t wheel, int16_t pan, uint8_t buttons) {
+    if (!this->is_connected())
+      return;
+    uint8_t mask = 0;
+    if (buttons & 0x01)
+      mask |= 0x01;
+    if (buttons & 0x04)
+      mask |= 0x02;
+    if (buttons & 0x02)
+      mask |= 0x04;
+    uint16_t scroll = 0;
+    if (wheel > 0)
+      scroll |= 0x08;
+    if (wheel < 0)
+      scroll |= 0x10;
+    if (pan < 0)
+      scroll |= 0x20;
+    if (pan > 0)
+      scroll |= 0x40;
+    this->post_(Input{INPUT_POINTER, mask, scroll, dx, dy});
+  });
+#ifdef USE_REMOTE_DESKTOP_TOUCH
+  input->add_on_touch_callback(
+      [this](const hid::TouchContact *contacts, uint8_t count) { this->on_touch(contacts, count); });
+#endif
+}
+
+void RemoteDesktop::remove_hid(hid::HIDInput *input) {
+  for (size_t i = 0; i < this->hid_count_; i++) {
+    if (this->hids_[i] != input)
+      continue;
+    for (size_t j = i + 1; j < this->hid_count_; j++)
+      this->hids_[j - 1] = this->hids_[j];
+    this->hids_[--this->hid_count_] = nullptr;
+    return;
+  }
+}
+
+void RemoteDesktop::follow_hid_inputs() {
+  for (hid::HIDInput *input : hid::registered_inputs())
+    this->add_hid(input);
+  hid::add_on_inputs_callback([this](hid::HIDInput *input, bool added) {
+    if (added) {
+      this->add_hid(input);
+    } else {
+      this->remove_hid(input);
+    }
+  });
 }
 
 void RemoteDesktop::setup() {
@@ -50,40 +143,6 @@ void RemoteDesktop::setup() {
     this->mark_failed();
     return;
   }
-  for (size_t i = 0; i != this->hid_count_; i++) {
-    hid::HIDInput *input = this->hids_[i];
-    input->add_on_key_event_callback([this, input](uint16_t page, uint16_t usage, bool pressed) {
-      if (!this->is_connected() || this->close_key_(input, page, usage, pressed))
-        return;
-      if (page == 0x07 && usage < 256)
-        this->post_(Input{INPUT_KEY, static_cast<uint8_t>(pressed ? 1 : 0), usage, 0, 0});
-    });
-    this->hids_[i]->add_on_pointer_callback([this](int16_t dx, int16_t dy, int16_t wheel, int16_t pan, uint8_t buttons) {
-      if (!this->is_connected())
-        return;
-      uint8_t mask = 0;
-      if (buttons & 0x01)
-        mask |= 0x01;
-      if (buttons & 0x04)
-        mask |= 0x02;
-      if (buttons & 0x02)
-        mask |= 0x04;
-      uint16_t scroll = 0;
-      if (wheel > 0)
-        scroll |= 0x08;
-      if (wheel < 0)
-        scroll |= 0x10;
-      if (pan < 0)
-        scroll |= 0x20;
-      if (pan > 0)
-        scroll |= 0x40;
-      this->post_(Input{INPUT_POINTER, mask, scroll, dx, dy});
-    });
-  }
-#ifdef USE_REMOTE_DESKTOP_TOUCH
-  if (this->touchscreen_ != nullptr)
-    this->touchscreen_->register_listener(&this->touch_listener_);
-#endif
   this->saved_setup_();
 #ifdef USE_REMOTE_DESKTOP_KEY_BINDINGS
   this->set_close_action(this->close_name_);
@@ -138,17 +197,10 @@ void RemoteDesktop::post_(const Input &input) {
 }
 
 #ifdef USE_REMOTE_DESKTOP_TOUCH
-void DesktopTouchListener::update(const touchscreen::TouchPoints_t &points) { this->parent_->on_touch(points); }
-
-void DesktopTouchListener::release() {
-  const touchscreen::TouchPoints_t none;
-  this->parent_->on_touch(none);
-}
-
-void RemoteDesktop::on_touch(const touchscreen::TouchPoints_t &points) {
+void RemoteDesktop::on_touch(const hid::TouchContact *contacts, uint8_t count) {
   if (!this->is_connected() || this->canvas_ == nullptr || !this->canvas_->held_by(this))
     return;
-  if (points.size() >= 2) {
+  if (count >= 2) {
     if (!this->fingers_) {
       this->fingers_ = true;
       this->fingers_at_ = millis();
@@ -164,15 +216,15 @@ void RemoteDesktop::on_touch(const touchscreen::TouchPoints_t &points) {
     this->fingers_ = false;
     this->close_check_();
   }
-  if (points.empty()) {
+  if (count == 0) {
     if (this->touch_down_) {
       this->touch_down_ = false;
       this->post_(Input{INPUT_TOUCH, 0, 0, -1, -1});
     }
     return;
   }
-  int32_t x = points.front().x;
-  int32_t y = points.front().y;
+  int32_t x = contacts[0].x;
+  int32_t y = contacts[0].y;
   if (!this->canvas_->canvas_point(&x, &y))
     return;
   this->touch_down_ = true;

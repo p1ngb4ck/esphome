@@ -389,6 +389,13 @@ void RemoteDesktop::run_session_() {
       return;
     }
   }
+  if (this->allowed_ != nullptr && (*this->allowed_ & (1u << this->protocol_)) == 0) {
+    ESP_LOGW(TAG, "%s is not installed", this->protocol_ == PROTOCOL_SPICE ? "SPICE" : "VNC");
+    this->failed_.store(true);
+    this->close_page_.store(true);
+    std::memset(this->password_, 0, sizeof(this->password_));
+    return;
+  }
   if (this->protocol_ == PROTOCOL_SPICE) {
     this->spice_session_();
     this->close_page_.store(true);

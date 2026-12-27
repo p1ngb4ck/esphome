@@ -6,6 +6,7 @@
 
 #include "esphome/components/select/select.h"
 #include "esphome/components/usb_host/usb_host.h"
+#include "esphome/core/automation.h"
 #include "../remote_desktop.h"
 
 #include <freertos/FreeRTOS.h>
@@ -26,6 +27,7 @@ class UsbSlot : public select::Select, public usb_host::USBClient {
   UsbSlot() : usb_host::USBClient(0, 0) {}
   void setup() override;
   void loop() override;
+  bool teardown() override;
   void dump_config() override;
 
   void set_parent(RemoteDesktop *parent) { this->parent_ = parent; }
@@ -124,6 +126,7 @@ class UsbSlot : public select::Select, public usb_host::USBClient {
   uint8_t find_wanted_() const;
   void on_connected() override;
   void on_disconnected() override;
+  void disconnect() override;
   void apply_();
 
   static void xfer_done_(usb_transfer_t *t);
@@ -193,6 +196,7 @@ class UsbSlot : public select::Select, public usb_host::USBClient {
   std::atomic<bool> drain_req_{false};
   std::atomic<bool> drained_{false};
   SemaphoreHandle_t dev_lock_{nullptr};
+  bool disconnect_pending_{false};
 
   UsbLink *link_{nullptr};
   bool peer_hello_{false};
@@ -237,6 +241,26 @@ class UsbSlot : public select::Select, public usb_host::USBClient {
   uint8_t *usbip_entry_{nullptr};
   size_t usbip_entry_len_{0};
   uint8_t usbip_entry_ifaces_{0};
+};
+
+template<typename... Ts> class UsbSlotReadAction : public Action<Ts...>, public Parented<UsbSlot> {
+ public:
+  Trigger<std::string, int, bool> *get_read_trigger() { return &this->read_trigger_; }
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr)
+      return;
+    std::string options;
+    for (const auto &option : this->parent_->traits.get_options()) {
+      if (!options.empty())
+        options += '\n';
+      options += option;
+    }
+    const int index = static_cast<int>(this->parent_->active_index().value_or(0));
+    this->read_trigger_.trigger(options, index, index != 0);
+  }
+
+ protected:
+  Trigger<std::string, int, bool> read_trigger_;
 };
 
 }

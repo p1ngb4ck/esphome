@@ -3,15 +3,15 @@
 #include "esphome/core/defines.h"
 #ifdef USE_REMOTE_DESKTOP
 
-#include "esphome/components/display/video_output.h"
+#include "esphome/components/lvgl/video_output.h"
 #include "esphome/components/hid/hid_input.h"
 #include "esphome/core/automation.h"
+#ifdef USE_TEXT
+#include "esphome/components/text/text.h"
+#endif
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/static_task.h"
-#ifdef USE_REMOTE_DESKTOP_TOUCH
-#include "esphome/components/touchscreen/touchscreen.h"
-#endif
 #ifdef USE_REMOTE_DESKTOP_SPEAKER
 #include "esphome/components/speaker/speaker.h"
 #endif
@@ -33,18 +33,6 @@ namespace esphome::remote_desktop {
 
 class RemoteDesktop;
 
-#ifdef USE_REMOTE_DESKTOP_TOUCH
-class DesktopTouchListener : public touchscreen::TouchListener {
- public:
-  explicit DesktopTouchListener(RemoteDesktop *parent) : parent_(parent) {}
-  void update(const touchscreen::TouchPoints_t &points) override;
-  void release() override;
-
- protected:
-  RemoteDesktop *parent_;
-};
-#endif
-
 struct Inflate;
 class UsbSlot;
 class SpiceSession;
@@ -53,14 +41,19 @@ extern const uint16_t KEYBOARD_XT[0xE8];
 class RemoteDesktop : public Component {
  public:
   static RemoteDesktop *create();
+  ~RemoteDesktop();
 
   void setup() override;
+  void on_safe_shutdown() override { this->rebooting_ = true; }
+  bool teardown() override;
   void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
 
   void set_video_output(display::VideoOutput *output) { this->output_ = output; }
   void add_hid(hid::HIDInput *input);
+  void remove_hid(hid::HIDInput *input);
+  void follow_hid_inputs();
 #ifdef USE_REMOTE_DESKTOP_SPEAKER
   void set_speaker(speaker::Speaker *speaker) { this->speaker_ = speaker; }
 #endif
@@ -74,8 +67,7 @@ class RemoteDesktop : public Component {
   void wake();
   static constexpr uint8_t USB_SLOTS_MAX = 4;
 #ifdef USE_REMOTE_DESKTOP_TOUCH
-  void set_touchscreen(touchscreen::Touchscreen *touchscreen) { this->touchscreen_ = touchscreen; }
-  void on_touch(const touchscreen::TouchPoints_t &points);
+  void on_touch(const hid::TouchContact *contacts, uint8_t count);
 #endif
 
   enum Protocol : uint8_t { PROTOCOL_VNC, PROTOCOL_SPICE, PROTOCOL_AUTO };
@@ -86,11 +78,22 @@ class RemoteDesktop : public Component {
   bool failed() const { return this->failed_.load(); }
   uint32_t session() const { return this->session_; }
 
+  void set_allowed_protocols(const uint8_t *mask) { this->allowed_ = mask; }
   void set_connections(uint8_t count) { this->saved_count_ = count; }
 #ifdef USE_REMOTE_DESKTOP_CONNECTIONS_FILE
-  void set_connections_file(const char *path) { this->file_path_ = path; }
+  void set_connections_file(const char *path) { this->file_path_ = path != nullptr && path[0] != '\0' ? path : nullptr; }
+  void set_connections_path(const char *path) {
+    if (this->file_runtime_ == nullptr)
+      this->file_runtime_ = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(FILE_RUNTIME_LEN);
+    if (this->file_runtime_ == nullptr)
+      return;
+    snprintf(this->file_runtime_, FILE_RUNTIME_LEN, "%s", path);
+    this->file_path_ = this->file_runtime_[0] == '\0' ? nullptr : this->file_runtime_;
+  }
 #endif
   uint8_t saved_count() const { return this->saved_count_; }
+  uint8_t saved_used() const;
+  std::string device_address() const;
   bool saved(uint8_t index, std::string &name, std::string &host, uint16_t &port) const;
   void save(uint8_t index, const std::string &name, const std::string &host, uint16_t port);
   int save_new(const std::string &name, const std::string &host, uint16_t port);
@@ -187,14 +190,13 @@ class RemoteDesktop : public Component {
   hid::HIDInput *hids_[MAX_HIDS]{};
   size_t hid_count_{0};
 #ifdef USE_REMOTE_DESKTOP_TOUCH
-  touchscreen::Touchscreen *touchscreen_{nullptr};
-  DesktopTouchListener touch_listener_{this};
   bool touch_down_{false};
 #endif
 
   std::atomic<uint8_t> state_{STATE_IDLE};
   std::atomic<bool> stop_{false};
   std::atomic<bool> failed_{false};
+  const uint8_t *allowed_{nullptr};
   uint32_t session_{0};
   std::atomic<bool> close_page_{false};
   StaticTask task_;
@@ -263,6 +265,8 @@ class RemoteDesktop : public Component {
   std::atomic<bool> changed_flag_{false};
 #ifdef USE_REMOTE_DESKTOP_CONNECTIONS_FILE
   const char *file_path_{nullptr};
+  static constexpr size_t FILE_RUNTIME_LEN = 256;
+  char *file_runtime_{nullptr};
   char *file_buf_{nullptr};
   size_t file_len_{0};
   size_t file_got_{0};
@@ -271,6 +275,7 @@ class RemoteDesktop : public Component {
   bool file_busy_{false};
   bool file_dirty_{false};
 #endif
+  bool rebooting_{false};
 
 #ifdef USE_REMOTE_DESKTOP_KEY_BINDINGS
   lvgl::KeyBindings *bindings_{nullptr};
@@ -334,9 +339,72 @@ template<typename... Ts> class DisconnectAction : public Action<Ts...>, public P
   void play(const Ts &...x) override { this->parent_->disconnect(); }
 };
 
+#ifdef USE_TEXT
+template<typename... Ts> class ConnectionsFileAction : public Action<Ts...>, public Parented<RemoteDesktop> {
+ public:
+  void set_text(text::Text *text) { this->text_ = text; }
+  void play(const Ts &...x) override {
+    if (this->text_ != nullptr)
+      this->parent_->set_connections_path(this->text_->state.c_str());
+  }
+
+ protected:
+  text::Text *text_{nullptr};
+};
+#endif
+
 template<typename... Ts> class ConnectedCondition : public Condition<Ts...>, public Parented<RemoteDesktop> {
  public:
   bool check(const Ts &...x) override { return this->parent_->is_connected(); }
+};
+
+template<typename... Ts> class ConnectingCondition : public Condition<Ts...>, public Parented<RemoteDesktop> {
+ public:
+  bool check(const Ts &...x) override { return this->parent_ != nullptr && this->parent_->is_connecting(); }
+};
+
+template<typename... Ts> class HasSavedCondition : public Condition<Ts...>, public Parented<RemoteDesktop> {
+ public:
+  TEMPLATABLE_VALUE(uint8_t, index)
+  bool check(const Ts &...x) override {
+    if (this->parent_ == nullptr)
+      return false;
+    std::string name, host;
+    uint16_t port = 0;
+    return this->parent_->saved(this->index_.value(x...), name, host, port);
+  }
+};
+
+template<typename... Ts> class ReadStateAction : public Action<Ts...>, public Parented<RemoteDesktop> {
+ public:
+  Trigger<bool, bool, bool, int, std::string> *get_read_trigger() { return &this->read_trigger_; }
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr)
+      return;
+    this->read_trigger_.trigger(this->parent_->is_connected(), this->parent_->is_connecting(), this->parent_->failed(),
+                                this->parent_->saved_used(), this->parent_->device_address());
+  }
+
+ protected:
+  Trigger<bool, bool, bool, int, std::string> read_trigger_;
+};
+
+template<typename... Ts> class ReadSavedAction : public Action<Ts...>, public Parented<RemoteDesktop> {
+ public:
+  TEMPLATABLE_VALUE(uint8_t, index)
+  Trigger<int, bool, std::string, std::string, uint16_t> *get_read_trigger() { return &this->read_trigger_; }
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr)
+      return;
+    const uint8_t index = this->index_.value(x...);
+    std::string name, host;
+    uint16_t port = 0;
+    const bool used = this->parent_->saved(index, name, host, port);
+    this->read_trigger_.trigger(index, used, name, host, port);
+  }
+
+ protected:
+  Trigger<int, bool, std::string, std::string, uint16_t> read_trigger_;
 };
 
 }

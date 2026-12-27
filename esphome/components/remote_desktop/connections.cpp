@@ -3,6 +3,7 @@
 #ifdef USE_REMOTE_DESKTOP
 
 #include "esphome/core/log.h"
+#include "esphome/components/network/util.h"
 #ifdef USE_REMOTE_DESKTOP_USB
 #include "select/usb_slot.h"
 #endif
@@ -76,6 +77,19 @@ bool RemoteDesktop::saved(uint8_t index, std::string &name, std::string &host, u
   host = entry.host;
   port = entry.port;
   return true;
+}
+
+uint8_t RemoteDesktop::saved_used() const {
+  uint8_t used = 0;
+  for (uint8_t i = 0; this->saved_ != nullptr && i < this->saved_count_; i++)
+    used += this->saved_[i].used ? 1 : 0;
+  return used;
+}
+
+std::string RemoteDesktop::device_address() const {
+  char address[network::IP_ADDRESS_BUFFER_SIZE];
+  network::get_ip_addresses()[0].str_to(address);
+  return address;
 }
 
 void RemoteDesktop::save(uint8_t index, const std::string &name, const std::string &host, uint16_t port) {
