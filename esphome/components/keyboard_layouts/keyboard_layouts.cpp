@@ -2,11 +2,14 @@
 
 #ifdef USE_KEYBOARD_LAYOUTS
 
+#include "esphome/core/application.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #include "esphome/core/preferences.h"
 
 #include <esp_heap_caps.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +33,52 @@ static void copy_field(char *out, size_t size, const std::string &text) {
 
 void KeyboardLayouts::add_keyboard(hid::HIDInput *input, const std::string &name, const std::string &layout) {
   this->kbd_inputs_.push_back(KbdInput{input, name, layout, nullptr});
+  note_registration(
+      [](void *target, void *first, void *) {
+        auto *self = static_cast<KeyboardLayouts *>(target);
+        for (KbdInput &entry : self->kbd_inputs_) {
+          if (entry.input == first)
+            entry.input = nullptr;
+        }
+        self->keyboard_resolve_();
+      },
+      this, input, nullptr);
+  if (!App.is_setup_complete())
+    return;
+  this->attach_input_(this->kbd_inputs_.size() - 1);
+  this->keyboard_resolve_();
+}
+
+void KeyboardLayouts::attach_input_(size_t position) {
+  KbdInput &input = this->kbd_inputs_[position];
+  input.own = input.input->get_layout();
+  const auto index = static_cast<uint8_t>(position);
+  input.input->add_on_devices_callback([this, index]() {
+    if (this->kbd_inputs_[index].input == nullptr)
+      return;
+    std::vector<hid::InputDevice> devices;
+    this->kbd_inputs_[index].input->list_devices(devices);
+    bool added = false;
+    for (const auto &device : devices) {
+      if (device.key.rfind("usb:", 0) != 0 || (device.kinds & hid::HID_DEVICE_KEYBOARD) == 0 ||
+          this->keyboard_assigned_(device.key) != nullptr)
+        continue;
+      for (KbdAssign &entry : this->kbd_assign_->entries) {
+        if (entry.key[0] == '\0') {
+          copy_field(entry.key, sizeof(entry.key), device.key);
+          copy_field(entry.name, sizeof(entry.name), device.name);
+          entry.layout[0] = '\0';
+          entry.input = index;
+          added = true;
+          break;
+        }
+      }
+    }
+    if (added)
+      this->keyboard_save_();
+    this->keyboard_resolve_();
+    this->kbd_callbacks_.call();
+  });
 }
 
 KeyboardLayouts *KeyboardLayouts::create() {
@@ -37,6 +86,47 @@ KeyboardLayouts *KeyboardLayouts::create() {
   if (mem != nullptr)
     return new (mem) KeyboardLayouts();
   return new KeyboardLayouts();
+}
+
+KeyboardLayouts::~KeyboardLayouts() {
+  heap_caps_free(this->kbd_list_);
+  heap_caps_free(this->kbd_entries_);
+  heap_caps_free(this->kbd_assign_);
+  heap_caps_free(this->kbd_assign_copy_);
+  for (KbdSlot &slot : this->kbd_slots_)
+    heap_caps_free(slot.data);
+#ifdef USE_KEYBOARD_LAYOUTS_ENTITIES
+  heap_caps_free(this->kbd_entity_labels_);
+  heap_caps_free(this->kbd_entity_keys_);
+#endif
+}
+
+bool KeyboardLayouts::teardown() {
+  if (this->rebooting_)
+    return true;
+  if (this->kbd_ready_) {
+    this->kbd_ready_ = false;
+    for (KbdInput &input : this->kbd_inputs_) {
+      if (input.input == nullptr)
+        continue;
+      input.input->set_layout(input.own);
+      std::vector<hid::InputDevice> devices;
+      input.input->list_devices(devices);
+      for (const auto &device : devices)
+        input.input->set_device_layout(device.key, nullptr);
+    }
+  }
+#ifdef USE_KEYBOARD_LAYOUTS_LINK
+  this->http_list_waits_ = false;
+  this->http_get_waits_ = false;
+  this->http_step_();
+  if (this->http_req_ != nullptr)
+    return false;
+  relay_link::RelayLink *relay = relay_link::global_relay_link;
+  if (relay != nullptr && (this->relay_jobs_.load(std::memory_order_acquire) != 0 || relay->runs_job_of(this)))
+    return false;
+#endif
+  return !this->kbd_table_busy_ && this->kbd_step_ != KBD_READING && this->kbd_step_ != KBD_WRITING;
 }
 
 void KeyboardLayouts::dump_config() {
@@ -68,34 +158,8 @@ void KeyboardLayouts::setup() {
   }
   std::memset(this->kbd_assign_, 0, sizeof(KbdAssignTable));
   this->kbd_pref_ = global_preferences->make_preference<KbdAssignTable>(KBD_PREF_KEY);
-  for (KbdInput &input : this->kbd_inputs_) {
-    input.own = input.input->get_layout();
-    const auto index = static_cast<uint8_t>(&input - this->kbd_inputs_.data());
-    input.input->add_on_devices_callback([this, index]() {
-      std::vector<hid::InputDevice> devices;
-      this->kbd_inputs_[index].input->list_devices(devices);
-      bool added = false;
-      for (const auto &device : devices) {
-        if (device.key.rfind("usb:", 0) != 0 || (device.kinds & hid::HID_DEVICE_KEYBOARD) == 0 ||
-            this->keyboard_assigned_(device.key) != nullptr)
-          continue;
-        for (KbdAssign &entry : this->kbd_assign_->entries) {
-          if (entry.key[0] == '\0') {
-            copy_field(entry.key, sizeof(entry.key), device.key);
-            copy_field(entry.name, sizeof(entry.name), device.name);
-            entry.layout[0] = '\0';
-            entry.input = index;
-            added = true;
-            break;
-          }
-        }
-      }
-      if (added)
-        this->keyboard_save_();
-      this->keyboard_resolve_();
-      this->kbd_callbacks_.call();
-    });
-  }
+  for (size_t position = 0; position < this->kbd_inputs_.size(); position++)
+    this->attach_input_(position);
   if (storage::global_storage_registry != nullptr) {
     storage::global_storage_registry->add_on_registered_callback([this](storage::Storage *) {
       if (!this->kbd_table_loaded_)
@@ -108,6 +172,15 @@ void KeyboardLayouts::setup() {
     });
   }
   this->kbd_ready_ = true;
+#ifdef USE_TEXT_SENSOR
+  if (this->kbd_summary_sensor_ != nullptr) {
+    this->kbd_callbacks_.add([this]() {
+      const std::string summary = this->keyboard_summary();
+      if (this->kbd_summary_sensor_->state != summary)
+        this->kbd_summary_sensor_->publish_state(summary);
+    });
+  }
+#endif
   this->keyboard_resolve_();
   this->keyboard_table_load_();
 #ifdef USE_KEYBOARD_LAYOUTS_ENTITIES
@@ -193,19 +266,122 @@ void KeyboardLayouts::keyboard_entities_() {
 
 #ifdef USE_KEYBOARD_LAYOUTS_LINK
 uint8_t KeyboardLayouts::next_source_(uint8_t from) const {
-  if (this->link_ == nullptr)
-    return NO_SOURCE;
   for (uint8_t s = from; s <= this->http_count_; s++) {
-    if (s == 0 ? this->relay_source_ && this->link_->has_url() : true)
+    if (s != 0)
+      return s;
+    const relay_link::RelayLink *relay = relay_link::global_relay_link;
+    if (this->relay_source_ && relay != nullptr && relay->has_url())
       return s;
   }
   return NO_SOURCE;
 }
 
-bool KeyboardLayouts::source_http_(uint8_t source, const char *path, uint8_t *into, size_t cap, size_t *len) {
-  if (source == 0)
-    return this->link_->http(path, nullptr, nullptr, len, into, cap);
-  return this->link_->http_at(this->http_sources_[source - 1], nullptr, path, nullptr, nullptr, len, into, cap);
+bool KeyboardLayouts::source_start_(bool get, uint8_t from) {
+  for (uint8_t s = this->next_source_(from); s != NO_SOURCE; s = this->next_source_(s + 1)) {
+    (get ? this->get_source_ : this->list_source_) = s;
+    if (s != 0) {
+      if (this->http_begin_(get))
+        return true;
+      continue;
+    }
+    relay_link::RelayLink *relay = relay_link::global_relay_link;
+    if (relay == nullptr)
+      continue;
+    (get ? this->relay_get_ : this->relay_list_) = true;
+    this->relay_jobs_.fetch_add(1, std::memory_order_acq_rel);
+    if (relay->submit(get ? &KeyboardLayouts::keyboard_get_job_ : &KeyboardLayouts::keyboard_list_job_, this, 0))
+      return true;
+    this->relay_jobs_.fetch_sub(1, std::memory_order_acq_rel);
+    (get ? this->relay_get_ : this->relay_list_) = false;
+  }
+  return false;
+}
+
+void KeyboardLayouts::source_done_(bool get, bool ok, size_t len) {
+  if (get) {
+    this->kbd_get_len_ = ok ? len : 0;
+    this->kbd_get_ok_ = ok;
+    this->kbd_get_done_.store(true, std::memory_order_release);
+  } else {
+    this->kbd_list_got_ = ok ? len : 0;
+    this->kbd_list_ok_ = ok;
+    this->kbd_list_done_.store(true, std::memory_order_release);
+  }
+}
+
+bool KeyboardLayouts::http_begin_(bool get) {
+  if (this->http_ == nullptr)
+    return false;
+  if (this->http_req_ != nullptr) {
+    (get ? this->http_get_waits_ : this->http_list_waits_) = true;
+    return true;
+  }
+  std::string url = this->http_sources_[(get ? this->get_source_ : this->list_source_) - 1];
+  url += "/keyboard";
+  if (get)
+    url += "?layout=" + relay_link::RelayLink::url_encoded(this->kbd_loading_name_.c_str());
+  this->http_req_ = this->http_->begin(url.c_str(), "GET", std::string(), {}, {}, this->http_->get_timeout());
+  if (this->http_req_ == nullptr)
+    return false;
+  this->http_get_ = get;
+  this->http_used_ = 0;
+  this->http_reading_ = false;
+  this->enable_loop();
+  return true;
+}
+
+void KeyboardLayouts::http_step_() {
+  if (this->http_req_ == nullptr)
+    return;
+  uint8_t *into = this->http_get_ ? this->kbd_slots_[this->kbd_loading_].data
+                                  : reinterpret_cast<uint8_t *>(this->kbd_list_ + this->kbd_list_len_);
+  const size_t cap = this->http_get_ ? KBD_LAYOUT_BYTES : KBD_LIST_BYTES - 1 - this->kbd_list_len_;
+  bool ok = false;
+  if (!this->http_reading_) {
+    const http_request::HttpRequestProgress progress = this->http_req_->poll();
+    if (progress == http_request::HttpRequestProgress::HTTP_REQUEST_PROGRESS_PENDING)
+      return;
+    this->http_reading_ = progress == http_request::HttpRequestProgress::HTTP_REQUEST_PROGRESS_DONE &&
+                          this->http_req_->status_code == http_request::HTTP_STATUS_OK;
+    this->http_last_ = millis();
+  }
+  if (this->http_reading_ && this->http_used_ < cap) {
+    const int n = this->http_req_->read_available(into + this->http_used_, cap - this->http_used_);
+    if (n > 0) {
+      this->http_used_ += static_cast<size_t>(n);
+      this->http_last_ = millis();
+      return;
+    }
+    ok = n == 0 && this->http_req_->is_read_complete();
+    if (n == 0 && !ok && millis() - this->http_last_ < this->http_->get_timeout())
+      return;
+  }
+  this->http_req_->end();
+  this->http_req_.reset();
+  this->source_done_(this->http_get_, ok, this->http_used_);
+  if (this->http_get_waits_) {
+    this->http_get_waits_ = false;
+    if (!this->http_begin_(true))
+      this->source_done_(true, false, 0);
+  }
+  if (this->http_list_waits_ && this->http_req_ == nullptr) {
+    this->http_list_waits_ = false;
+    if (!this->http_begin_(false))
+      this->source_done_(false, false, 0);
+  }
+}
+
+void KeyboardLayouts::relay_gone_() {
+  if (relay_link::global_relay_link != nullptr)
+    return;
+  if (this->relay_list_ && !this->kbd_list_done_.load(std::memory_order_acquire)) {
+    this->source_done_(false, false, 0);
+    this->enable_loop();
+  }
+  if (this->relay_get_ && !this->kbd_get_done_.load(std::memory_order_acquire)) {
+    this->source_done_(true, false, 0);
+    this->enable_loop();
+  }
 }
 
 void KeyboardLayouts::keyboard_list_add_(size_t start, size_t got) {
@@ -226,6 +402,7 @@ void KeyboardLayouts::keyboard_list_add_(size_t start, size_t got) {
       entry.name = static_cast<uint16_t>(line - text);
       entry.description = static_cast<uint16_t>((tab != nullptr ? tab + 1 : line + std::strlen(line)) - text);
       entry.kept = false;
+      entry.marked = false;
     }
     if (end == nullptr)
       break;
@@ -236,36 +413,30 @@ void KeyboardLayouts::keyboard_list_add_(size_t start, size_t got) {
 
 void KeyboardLayouts::loop() {
 #ifdef USE_KEYBOARD_LAYOUTS_LINK
+  this->http_step_();
   if (this->kbd_list_done_.exchange(false, std::memory_order_acquire)) {
+    this->relay_list_ = false;
     if (this->kbd_list_ok_) {
       this->keyboard_list_add_(this->kbd_list_len_, this->kbd_list_got_);
       this->kbd_list_len_ += this->kbd_list_got_ + 1;
       this->kbd_list_any_ = true;
     }
-    const uint8_t next = this->next_source_(this->list_source_ + 1);
-    if (next != NO_SOURCE && this->kbd_list_len_ + 1 < KBD_LIST_BYTES &&
-        this->link_->submit(&KeyboardLayouts::keyboard_list_job_, this, 0)) {
-      this->list_source_ = next;
-    } else if (this->kbd_list_any_) {
-      this->kbd_list_remote_ = true;
-      this->keyboard_list_local_(false);
-    } else {
-      this->keyboard_list_local_(true);
+    if (this->kbd_list_len_ + 1 >= KBD_LIST_BYTES || !this->source_start_(false, this->list_source_ + 1)) {
+      this->kbd_list_remote_ = this->kbd_list_any_;
+      this->keyboard_list_local_(!this->kbd_list_any_);
     }
   }
   if (this->kbd_get_done_.exchange(false, std::memory_order_acquire) && this->kbd_step_ == KBD_FETCHING) {
+    this->relay_get_ = false;
     if (this->kbd_get_ok_ && this->keyboard_loaded_(this->kbd_get_len_)) {
       this->keyboard_keep_(this->kbd_get_len_);
-    } else {
-      const uint8_t next = this->next_source_(this->get_source_ + 1);
-      if (next != NO_SOURCE && this->link_->submit(&KeyboardLayouts::keyboard_get_job_, this, 0)) {
-        this->get_source_ = next;
-      } else {
-        ESP_LOGW(TAG, "Layout %s not found", this->kbd_loading_name_.c_str());
-        this->keyboard_done_(false);
-      }
+    } else if (!this->source_start_(true, this->get_source_ + 1)) {
+      ESP_LOGW(TAG, "Layout %s not found", this->kbd_loading_name_.c_str());
+      this->keyboard_done_(false);
     }
   }
+  if (this->http_req_ != nullptr)
+    return;
 #endif
   if (!this->kbd_list_done_.load(std::memory_order_acquire) && !this->kbd_get_done_.load(std::memory_order_acquire))
     this->disable_loop();
@@ -273,6 +444,7 @@ void KeyboardLayouts::loop() {
 
 void KeyboardLayouts::keyboard_set_directory(const std::string &path) {
   const std::string &dir = path.empty() ? this->kbd_dir_default_ : path;
+  this->kbd_dir_own_ = !path.empty();
   if (dir == this->kbd_dir_)
     return;
   this->kbd_dir_ = dir;
@@ -292,6 +464,9 @@ void KeyboardLayouts::keyboard_set_directory(const std::string &path) {
 }
 
 void KeyboardLayouts::keyboard_list_fetch() {
+#ifdef USE_KEYBOARD_LAYOUTS_LINK
+  this->relay_gone_();
+#endif
   if (!this->kbd_ready_ || this->kbd_list_busy_)
     return;
   this->kbd_list_busy_ = true;
@@ -301,8 +476,7 @@ void KeyboardLayouts::keyboard_list_fetch() {
 #ifdef USE_KEYBOARD_LAYOUTS_LINK
   this->kbd_list_len_ = 0;
   this->kbd_list_any_ = false;
-  this->list_source_ = this->next_source_(0);
-  if (this->list_source_ != NO_SOURCE && this->link_->submit(&KeyboardLayouts::keyboard_list_job_, this, 0))
+  if (this->source_start_(false, 0))
     return;
 #endif
   this->keyboard_list_local_(true);
@@ -354,7 +528,7 @@ void KeyboardLayouts::keyboard_list_local_(bool build) {
                  p->kbd_list_[c->used + name_len] = '\0';
                  p->kbd_list_[c->used + name_len + 1] = '\0';
                  p->kbd_entries_[p->kbd_count_++] = {static_cast<uint16_t>(c->used),
-                                                     static_cast<uint16_t>(c->used + name_len + 1), true};
+                                                     static_cast<uint16_t>(c->used + name_len + 1), true, false};
                  c->used += name_len + 2;
                  return true;
                },
@@ -419,6 +593,46 @@ size_t KeyboardLayouts::keyboard_find(const std::string &query, int *out, size_t
   return total;
 }
 
+size_t KeyboardLayouts::keyboard_find_keep(const std::string &query) {
+  int found[FOUND_MAX];
+  this->kbd_found_total_ = this->keyboard_find(query, found, FOUND_MAX);
+  this->kbd_found_count_ = std::min(this->kbd_found_total_, FOUND_MAX);
+  for (size_t i = 0; i < this->kbd_found_count_; i++)
+    this->kbd_found_[i] = static_cast<int16_t>(found[i]);
+  return this->kbd_found_total_;
+}
+
+int KeyboardLayouts::keyboard_found(size_t position) const {
+  if (position >= this->kbd_found_count_)
+    return -1;
+  const int index = this->kbd_found_[position];
+  return static_cast<size_t>(index) < this->kbd_count_ ? index : -1;
+}
+
+std::string KeyboardLayouts::keyboard_status_text() const {
+  std::string out;
+  if (this->kbd_listed_) {
+    out = std::to_string(this->keyboard_kept_count()) + " layouts in " + this->kbd_dir_;
+    if (this->kbd_list_remote_) {
+      out += ", " + std::to_string(this->kbd_count_) + " at the Media Relay";
+    } else {
+      out += "; no Media Relay";
+    }
+  }
+  if (this->kbd_downloads_.size() != 0)
+    out += "; downloading " + std::to_string(this->kbd_downloads_.size()) + "...";
+  return out;
+}
+
+std::string KeyboardLayouts::keyboard_folder_text() const {
+  return this->kbd_dir_own_ ? this->kbd_dir_ : this->kbd_dir_ + "  (configured)";
+}
+
+std::string KeyboardLayouts::keyboard_marked_text() const {
+  const size_t marked = this->keyboard_marked_count();
+  return "Download " + std::to_string(marked) + (marked == 1 ? " layout" : " layouts");
+}
+
 std::string KeyboardLayouts::keyboard_label(const std::string &name) const {
   if (name.empty())
     return name;
@@ -450,11 +664,17 @@ const FixedList<KeyboardLayouts::KeyboardDevice> &KeyboardLayouts::keyboard_devi
   std::vector<std::string> others;
   for (size_t i = 0; i < this->kbd_inputs_.size(); i++) {
     const KbdInput &input = this->kbd_inputs_[i];
-    const KbdAssign *standard = this->keyboard_assigned_("@" + input.name);
-    out.push_back(KeyboardDevice{("@" + input.name).c_str(), input.name.c_str(), static_cast<uint8_t>(i), true,
-                                 standard != nullptr ? standard->layout : input.layout.c_str()});
+    bool named_before = false;
+    for (size_t j = 0; j < i; j++)
+      named_before = named_before || this->kbd_inputs_[j].name == input.name;
+    if (!named_before) {
+      const KbdAssign *standard = this->keyboard_assigned_("@" + input.name);
+      out.push_back(KeyboardDevice{("@" + input.name).c_str(), input.name.c_str(), static_cast<uint8_t>(i), true,
+                                   standard != nullptr ? standard->layout : input.layout.c_str()});
+    }
     std::vector<hid::InputDevice> devices;
-    input.input->list_devices(devices);
+    if (input.input != nullptr)
+      input.input->list_devices(devices);
     for (const auto &device : devices) {
       if ((device.kinds & hid::HID_DEVICE_KEYBOARD) == 0) {
         others.push_back(device.key);
@@ -496,8 +716,10 @@ bool KeyboardLayouts::keyboard_assign(const std::string &key, const std::string 
         return false;
     } else {
       std::vector<hid::InputDevice> devices;
-      for (const KbdInput &input : this->kbd_inputs_)
-        input.input->list_devices(devices);
+      for (const KbdInput &input : this->kbd_inputs_) {
+        if (input.input != nullptr)
+          input.input->list_devices(devices);
+      }
       bool known = false;
       for (const auto &device : devices) {
         if (device.key == key) {
@@ -575,6 +797,112 @@ void KeyboardLayouts::keyboard_download(const std::vector<std::string> &names) {
   this->kbd_callbacks_.call();
 }
 
+const KeyboardLayouts::KeyboardDevice *KeyboardLayouts::keyboard_device_shown(size_t position, size_t *count) const {
+  const auto &devices = this->keyboard_devices();
+  if (count != nullptr)
+    *count = devices.size();
+  size_t n = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    for (const auto &device : devices) {
+      if ((device.key[0] == '@') != (pass == 1))
+        continue;
+      if (n++ == position)
+        return &device;
+    }
+  }
+  return nullptr;
+}
+
+const KeyboardLayouts::KeyboardDevice *KeyboardLayouts::keyboard_device_by_key(const std::string &key,
+                                                                               size_t *count) const {
+  const auto &devices = this->keyboard_devices();
+  if (count != nullptr)
+    *count = devices.size();
+  if (key.empty())
+    return nullptr;
+  for (const auto &device : devices) {
+    if (device.key == key)
+      return &device;
+  }
+  return nullptr;
+}
+
+std::string KeyboardLayouts::keyboard_standard_label(uint8_t input) const {
+  if (input >= this->kbd_inputs_.size())
+    return std::string();
+  return this->keyboard_label(this->keyboard_standard_(input));
+}
+
+void KeyboardLayouts::keyboard_device_text(const KeyboardDevice &device, std::string &title, std::string &sub,
+                                           bool &own, bool &lit) const {
+  const std::string key = device.key;
+  const std::string name = device.name;
+  const std::string layout = device.layout;
+  const bool standard = !key.empty() && key[0] == '@';
+  const bool failed = this->keyboard_failed(layout);
+  title = standard ? "Standard of " + name : name;
+  own = standard && layout.empty() && !failed;
+  lit = standard || device.connected;
+  if (failed) {
+    sub = layout + " could not be had: not in " + this->kbd_dir_ + ", no Media Relay";
+    return;
+  }
+  if (!layout.empty()) {
+    sub = this->keyboard_label(layout);
+  } else {
+    const std::string mine = standard ? std::string() : this->keyboard_standard_label(device.input);
+    sub = mine.empty() ? std::string("Standard: built in") : "Standard: " + mine;
+  }
+  if (standard)
+    return;
+  const size_t colon = key.find(':');
+  const std::string where = colon == std::string::npos ? std::string() : key.substr(0, colon);
+  const std::string rest = colon == std::string::npos ? key : key.substr(colon + 1);
+  sub += "   " + std::string(where == "bt" ? "BT " : "USB ") + rest +
+         (device.connected ? "   connected" : "   not connected");
+}
+
+size_t KeyboardLayouts::keyboard_kept_count() const {
+  size_t kept = 0;
+  for (size_t i = 0; i < this->kbd_count_; i++)
+    kept += this->kbd_entries_[i].kept ? 1 : 0;
+  return kept;
+}
+
+void KeyboardLayouts::keyboard_mark(size_t index) {
+  if (this->kbd_entries_ == nullptr || index >= this->kbd_count_)
+    return;
+  this->kbd_entries_[index].marked = !this->kbd_entries_[index].marked;
+}
+
+bool KeyboardLayouts::keyboard_marked(size_t index) const {
+  return this->kbd_entries_ != nullptr && index < this->kbd_count_ && this->kbd_entries_[index].marked;
+}
+
+size_t KeyboardLayouts::keyboard_marked_count() const {
+  size_t marked = 0;
+  for (size_t i = 0; i < this->kbd_count_; i++)
+    marked += this->kbd_entries_[i].marked ? 1 : 0;
+  return marked;
+}
+
+void KeyboardLayouts::keyboard_marks_clear() {
+  for (size_t i = 0; i < this->kbd_count_; i++)
+    this->kbd_entries_[i].marked = false;
+}
+
+void KeyboardLayouts::keyboard_download_marked() {
+  std::vector<std::string> names;
+  for (size_t i = 0; i < this->kbd_count_; i++) {
+    if (this->kbd_entries_[i].marked) {
+      names.emplace_back(this->kbd_list_ + this->kbd_entries_[i].name);
+      this->kbd_entries_[i].marked = false;
+    }
+  }
+  if (!names.empty())
+    this->keyboard_download(names);
+}
+
 bool KeyboardLayouts::keyboard_failed(const std::string &name) const {
   for (const KbdSlot &slot : this->kbd_slots_) {
     if (slot.state == KBD_FAILED && name == slot.name)
@@ -594,6 +922,9 @@ KeyboardLayouts::KbdSlot *KeyboardLayouts::keyboard_slot_(const std::string &nam
 void KeyboardLayouts::keyboard_resolve_() {
   if (!this->kbd_ready_)
     return;
+#ifdef USE_KEYBOARD_LAYOUTS_LINK
+  this->relay_gone_();
+#endif
   std::vector<std::string> wanted;
   auto want = [&wanted](const std::string &name) {
     if (!name.empty() && std::find(wanted.begin(), wanted.end(), name) == wanted.end())
@@ -601,6 +932,8 @@ void KeyboardLayouts::keyboard_resolve_() {
   };
   for (size_t i = 0; i < this->kbd_inputs_.size(); i++) {
     const KbdInput &input = this->kbd_inputs_[i];
+    if (input.input == nullptr)
+      continue;
     const std::string standard = this->keyboard_standard_(i);
     want(standard);
     KbdSlot *slot = standard.empty() ? nullptr : this->keyboard_slot_(standard);
@@ -646,6 +979,9 @@ void KeyboardLayouts::keyboard_resolve_() {
 }
 
 void KeyboardLayouts::keyboard_next_() {
+#ifdef USE_KEYBOARD_LAYOUTS_LINK
+  this->relay_gone_();
+#endif
   if (!this->kbd_ready_ || this->kbd_step_ != KBD_IDLE || this->kbd_table_busy_)
     return;
   if (this->kbd_loading_ < 0 || this->kbd_slots_[this->kbd_loading_].state != KBD_LOADING) {
@@ -736,8 +1072,7 @@ void KeyboardLayouts::keyboard_read_end_(bool ok) {
 void KeyboardLayouts::keyboard_fetch_() {
 #ifdef USE_KEYBOARD_LAYOUTS_LINK
   this->kbd_step_ = KBD_FETCHING;
-  this->get_source_ = this->next_source_(0);
-  if (this->get_source_ != NO_SOURCE && this->link_->submit(&KeyboardLayouts::keyboard_get_job_, this, 0))
+  if (this->source_start_(true, 0))
     return;
 #endif
   ESP_LOGW(TAG, "Layout %s not in %s", this->kbd_loading_name_.c_str(), this->kbd_dir_.c_str());
@@ -1016,26 +1351,30 @@ void KeyboardLayouts::keyboard_get_job_(void *ctx, uint16_t index) {
 }
 
 void KeyboardLayouts::keyboard_list_task_() {
+  relay_link::RelayLink *relay = relay_link::global_relay_link;
   size_t len = 0;
   const size_t start = this->kbd_list_len_;
-  const bool ok = start + 1 < KBD_LIST_BYTES &&
-                  this->source_http_(this->list_source_, "/keyboard", reinterpret_cast<uint8_t *>(this->kbd_list_ + start),
-                                     KBD_LIST_BYTES - 1 - start, &len);
+  const bool ok = relay != nullptr && start + 1 < KBD_LIST_BYTES &&
+                  relay->http("/keyboard", nullptr, nullptr, &len, reinterpret_cast<uint8_t *>(this->kbd_list_ + start),
+                              KBD_LIST_BYTES - 1 - start);
   this->kbd_list_got_ = ok ? len : 0;
   this->kbd_list_ok_ = ok;
   this->kbd_list_done_.store(true, std::memory_order_release);
   this->enable_loop_soon_any_context();
+  this->relay_jobs_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void KeyboardLayouts::keyboard_get_task_() {
+  relay_link::RelayLink *relay = relay_link::global_relay_link;
   const std::string path = "/keyboard?layout=" + relay_link::RelayLink::url_encoded(this->kbd_loading_name_.c_str());
   size_t len = 0;
-  const bool ok = this->source_http_(this->get_source_, path.c_str(), this->kbd_slots_[this->kbd_loading_].data,
-                                     KBD_LAYOUT_BYTES, &len);
+  const bool ok = relay != nullptr && relay->http(path.c_str(), nullptr, nullptr, &len,
+                                                  this->kbd_slots_[this->kbd_loading_].data, KBD_LAYOUT_BYTES);
   this->kbd_get_len_ = ok ? len : 0;
   this->kbd_get_ok_ = ok;
   this->kbd_get_done_.store(true, std::memory_order_release);
   this->enable_loop_soon_any_context();
+  this->relay_jobs_.fetch_sub(1, std::memory_order_acq_rel);
 }
 #endif
 

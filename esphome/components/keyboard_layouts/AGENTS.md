@@ -13,4 +13,9 @@ Layouts for `hid` inputs at runtime (read `esphome/components/hid/AGENTS.md` fir
   two keyboards of the same model keep separate layouts.
 - Layout data is parsed into the input's layout and the download buffer is freed afterwards; the list of names is
   bounded.
+- `automation.h`: actions `list_fetch`, `set_directory`, `assign`, `mark` / `marks_clear` / `download_marked` (the
+  mark is a flag in the list entry, cleared when the list is built again), `device_read` (by shown position:
+  devices first, then the keyboards' standards; or by key) / `layout_read` (one search result by position) /
+  `status_read` with `on_read` / `on_none` triggers; conditions `is_listed`, `has_marked`. Config `on_change`
+  (every keyboard callback) and `summary_sensor` (published when the summary text changes).
 - The preference key name is fixed (changing it loses users' saved assignments).

@@ -11,19 +11,22 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/preferences.h"
 #ifdef USE_KEYBOARD_LAYOUTS_LINK
+#include "esphome/components/http_request/http_request.h"
 #include "esphome/components/relay_link/relay_link.h"
 #endif
 #ifdef USE_KEYBOARD_LAYOUTS_ENTITIES
 #ifdef USE_SELECT
 #include "esphome/components/select/select.h"
 #endif
+#endif
 #ifdef USE_TEXT_SENSOR
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
-#endif
+#include "esphome/core/automation.h"
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -48,19 +51,19 @@ class KeyboardDeviceSelect : public select::Select {
 class KeyboardLayouts : public Component {
  public:
   static KeyboardLayouts *create();
+  ~KeyboardLayouts();
 
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void on_safe_shutdown() override { this->rebooting_ = true; }
+  bool teardown() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
 
 #ifdef USE_KEYBOARD_LAYOUTS_LINK
-  void set_relay(relay_link::RelayLink *relay) {
-    this->link_ = relay;
-    this->relay_source_ = true;
-  }
-  void add_http_source(relay_link::RelayLink *link, const char *base) {
-    this->link_ = link;
+  void set_relay_source() { this->relay_source_ = true; }
+  void set_http_request(http_request::HttpRequestComponent *http) { this->http_ = http; }
+  void add_http_source(const char *base) {
     if (this->http_count_ < HTTP_SOURCES_MAX)
       this->http_sources_[this->http_count_++] = base;
   }
@@ -83,6 +86,13 @@ class KeyboardLayouts : public Component {
   int keyboard_index(const std::string &name) const;
   std::string keyboard_label(const std::string &name) const;
   size_t keyboard_find(const std::string &query, int *out, size_t max) const;
+  static constexpr size_t FOUND_MAX = 16;
+  size_t keyboard_find_keep(const std::string &query);
+  int keyboard_found(size_t position) const;
+  size_t keyboard_found_total() const { return this->kbd_found_total_; }
+  std::string keyboard_status_text() const;
+  std::string keyboard_folder_text() const;
+  std::string keyboard_marked_text() const;
 
   struct KeyboardDevice {
     FixedString<48> key;
@@ -94,6 +104,23 @@ class KeyboardLayouts : public Component {
   size_t keyboard_input_count() const { return this->kbd_inputs_.size(); }
   const std::string &keyboard_input_name(size_t index) const { return this->kbd_inputs_[index].name; }
   const FixedList<KeyboardDevice> &keyboard_devices() const;
+  const KeyboardDevice *keyboard_device_shown(size_t position, size_t *count) const;
+  const KeyboardDevice *keyboard_device_by_key(const std::string &key, size_t *count) const;
+  std::string keyboard_standard_label(uint8_t input) const;
+  void keyboard_device_text(const KeyboardDevice &device, std::string &title, std::string &sub, bool &own,
+                            bool &lit) const;
+  size_t keyboard_kept_count() const;
+  void keyboard_mark(size_t index);
+  bool keyboard_marked(size_t index) const;
+  size_t keyboard_marked_count() const;
+  void keyboard_marks_clear();
+  void keyboard_download_marked();
+  void add_on_change_trigger(Trigger<> *trigger) {
+    this->kbd_callbacks_.add([trigger]() { trigger->trigger(); });
+  }
+#ifdef USE_TEXT_SENSOR
+  void set_summary_sensor(text_sensor::TextSensor *sensor) { this->kbd_summary_sensor_ = sensor; }
+#endif
   bool keyboard_assign(const std::string &key, const std::string &layout);
   bool keyboard_assign_named(const std::string &device, const std::string &layout);
   std::string keyboard_summary() const;
@@ -122,6 +149,7 @@ class KeyboardLayouts : public Component {
     uint16_t name;
     uint16_t description;
     bool kept;
+    bool marked;
   };
   enum KbdStep : uint8_t { KBD_IDLE, KBD_READING, KBD_FETCHING, KBD_WRITING };
   enum KbdSlotState : uint8_t { KBD_EMPTY, KBD_LOADING, KBD_READY, KBD_FAILED };
@@ -150,6 +178,7 @@ class KeyboardLayouts : public Component {
   void keyboard_list_local_(bool build);
   void keyboard_listed_();
   void keyboard_resolve_();
+  void attach_input_(size_t position);
   std::string keyboard_standard_(size_t input) const;
   const KbdAssign *keyboard_assigned_(const std::string &key) const;
   KbdSlot *keyboard_slot_(const std::string &name);
@@ -170,9 +199,20 @@ class KeyboardLayouts : public Component {
   void keyboard_list_task_();
   void keyboard_get_task_();
   uint8_t next_source_(uint8_t from) const;
-  bool source_http_(uint8_t source, const char *path, uint8_t *into, size_t cap, size_t *len);
+  bool source_start_(bool get, uint8_t from);
+  void source_done_(bool get, bool ok, size_t len);
+  bool http_begin_(bool get);
+  void http_step_();
+  void relay_gone_();
   void keyboard_list_add_(size_t start, size_t got);
-  relay_link::RelayLink *link_{nullptr};
+  http_request::HttpRequestComponent *http_{nullptr};
+  std::shared_ptr<http_request::HttpContainer> http_req_;
+  size_t http_used_{0};
+  uint32_t http_last_{0};
+  bool http_reading_{false};
+  bool http_get_{false};
+  bool http_list_waits_{false}, http_get_waits_{false};
+  bool relay_list_{false}, relay_get_{false};
   bool relay_source_{false};
   const char *http_sources_[HTTP_SOURCES_MAX]{};
   uint8_t http_count_{0};
@@ -181,6 +221,10 @@ class KeyboardLayouts : public Component {
   bool kbd_list_any_{false};
 #endif
   std::string kbd_dir_, kbd_dir_default_;
+  bool kbd_dir_own_{false};
+  int16_t kbd_found_[FOUND_MAX]{};
+  size_t kbd_found_count_{0};
+  size_t kbd_found_total_{0};
   std::vector<KbdInput, RAMAllocator<KbdInput>> kbd_inputs_;
   char *kbd_list_{nullptr};
   KbdEntry *kbd_entries_{nullptr};
@@ -211,6 +255,7 @@ class KeyboardLayouts : public Component {
   bool kbd_downloading_{false};
   KbdStep kbd_step_{KBD_IDLE};
   bool kbd_ready_{false};
+  bool rebooting_{false};
   bool kbd_kept_{false};
   FixedString<32> kbd_loading_name_;
   size_t kbd_len_{0};
@@ -218,8 +263,12 @@ class KeyboardLayouts : public Component {
   storage::StreamHandle kbd_handle_{};
   CallbackManager<void()> kbd_callbacks_;
   std::atomic<bool> kbd_list_done_{false}, kbd_get_done_{false};
+  std::atomic<uint8_t> relay_jobs_{0};
   bool kbd_list_ok_{false}, kbd_get_ok_{false};
   size_t kbd_list_len_{0}, kbd_list_got_{0}, kbd_get_len_{0};
+#ifdef USE_TEXT_SENSOR
+  text_sensor::TextSensor *kbd_summary_sensor_{nullptr};
+#endif
 #ifdef USE_KEYBOARD_LAYOUTS_ENTITIES
   static constexpr size_t KBD_ENTITY_MAX = KBD_ASSIGN_MAX + 8;
   static constexpr size_t KBD_ENTITY_LABEL = 48;
