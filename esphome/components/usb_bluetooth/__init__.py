@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import esphome.codegen as cg
 from esphome.components import esp32
 from esphome.components.esp32 import (
@@ -19,8 +21,9 @@ from esphome.components.usb_host import (
     require_bulk_transfers,
     require_control_transfers,
 )
+from esphome.config_helpers import defined_in
 import esphome.config_validation as cv
-from esphome.const import CONF_FRAMEWORK, CONF_ID, PLATFORM_ESP32
+from esphome.const import CONF_FILE, CONF_FRAMEWORK, CONF_ID, CONF_PACKAGES, PLATFORM_ESP32
 from esphome.core import CORE, ID
 import esphome.final_validate as fv
 
@@ -28,13 +31,21 @@ from . import realtek
 
 CODEOWNERS = ["@p1ngb4ck"]
 DEPENDENCIES = ["esp32"]
-AUTO_LOAD = ["usb_host"]
+
+
+def AUTO_LOAD(config=None) -> list[str]:
+    entries = config if isinstance(config, list) else [config or {}]
+    if any(isinstance(entry, dict) and entry.get("bluedroid") for entry in entries):
+        return ["usb_host", "bt_host", "bt_hci_split"]
+    return ["usb_host"]
 MULTI_CONF = True
 
 CONF_BLUEDROID = "bluedroid"
 CONF_C6_OFFLOAD = "c6_offload"
 CONF_FIRMWARE = "firmware"
 CONF_FIRMWARE_CONFIG = "firmware_config"
+CONF_FIRMWARE_FILE = "firmware_file"
+CONF_FIRMWARE_CONFIG_FILE = "firmware_config_file"
 # An HCI command is up to 3 + 255 bytes, sent as one control transfer.
 MIN_TRANSFER_BUFFER = 256
 
@@ -76,6 +87,8 @@ CONFIG_SCHEMA = cv.All(
             # <chip>_config.bin), downloaded into a Realtek controller still on its ROM.
             cv.Optional(CONF_FIRMWARE): cv.file_,
             cv.Optional(CONF_FIRMWARE_CONFIG): cv.file_,
+            cv.Optional(CONF_FIRMWARE_FILE, default=""): cv.All(cv.string, cv.Length(max=255)),
+            cv.Optional(CONF_FIRMWARE_CONFIG_FILE, default=""): cv.All(cv.string, cv.Length(max=255)),
         }
     ),
     _validate_firmware,
@@ -85,6 +98,12 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
+def _in_package(config, full) -> bool:
+    packages = (full.get("package_manager") or {}).get(CONF_PACKAGES) or {}
+    documents = {str(Path(entry[CONF_FILE]).resolve()) for entry in packages.values()}
+    return bool(documents & defined_in(config))
+
+
 def _final_validate(config):
     if get_max_packet_size() < MIN_TRANSFER_BUFFER:
         raise cv.Invalid(
@@ -92,12 +111,23 @@ def _final_validate(config):
             f"usb_host max_packet_size to {MIN_TRANSFER_BUFFER} or more"
         )
     full = fv.full_config.get()
+    if config[CONF_BLUEDROID] and not _splits_with_esp32_ble(full) and _in_package(config, full):
+        raise cv.Invalid(
+            f"{CONF_BLUEDROID}: Bluedroid keeps this driver as its transport until the device restarts, "
+            f"so the driver stays in the core config; from a package it runs beside esp32_ble (hci_split) "
+            f"or with {CONF_C6_OFFLOAD}"
+        )
     if config[CONF_C6_OFFLOAD]:
-        if config[CONF_BLUEDROID]:
-            raise cv.Invalid(f"{CONF_C6_OFFLOAD} and {CONF_BLUEDROID} are exclusive: one host stack per dongle")
+        if config[CONF_BLUEDROID] and not _splits_with_esp32_ble(full):
+            raise cv.Invalid(
+                f"{CONF_C6_OFFLOAD} and {CONF_BLUEDROID} together need esp32_ble: the C6's firmware decides at "
+                "run time between its offload host stack and Bluedroid on this chip with the C6 as LE controller"
+            )
         if "esp32_hosted" not in full:
             raise cv.Invalid(f"{CONF_C6_OFFLOAD} needs esp32_hosted (the C6 runs the host stack)")
-        if "esp32_ble" in full:
+        if "bt_offload" not in full:
+            raise cv.Invalid(f"{CONF_C6_OFFLOAD} needs bt_offload (the tunnel to the C6's host stack is its)")
+        if "esp32_ble" in full and not config[CONF_BLUEDROID]:
             raise cv.Invalid(
                 f"{CONF_C6_OFFLOAD}: the C6's offload firmware runs no controller for esp32_ble; "
                 "Bluetooth LE then also goes through the dongle on the C6"
@@ -152,6 +182,9 @@ async def to_code(config):
                 list(data),
             )
             cg.add(var.add_realtek_firmware(lmp_subver, rom, arr, len(data)))
+    else:
+        cg.add(var.set_firmware_file(config[CONF_FIRMWARE_FILE]))
+        cg.add(var.set_firmware_config_file(config[CONF_FIRMWARE_CONFIG_FILE]))
 
     if config[CONF_BLUEDROID] or config[CONF_C6_OFFLOAD]:
         cg.add_define("USE_USB_BLUETOOTH_H4")
@@ -177,7 +210,6 @@ async def to_code(config):
             add_idf_sdkconfig_option("CONFIG_BT_LOG_HCI_TRACE_LEVEL_NONE", True)
         if _splits_with_esp32_ble(CORE.config):
             cg.add_define("USE_USB_BLUETOOTH_HCI_SPLIT")
-            cg.add_build_flag("-Wl,--wrap=esp_bluedroid_attach_hci_driver")
         else:
             # Espressif's vendor commands for coexistence, on by default with the controller
             # disabled; a USB dongle does not know them.

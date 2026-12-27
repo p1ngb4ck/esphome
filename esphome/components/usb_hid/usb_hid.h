@@ -40,6 +40,7 @@ class USBHIDDevice final : public hid::HIDInput {
   USBHIDDevice(USBHIDClient *client, usb_host::UsbDevice *dev, uint32_t serial);
 
   uint8_t get_device_kinds() const override;
+  uint32_t get_button_mask() const override;
   // Gamepad driver transport: the pad's interface.
   bool send_output_report(const uint8_t *data, size_t len) override;
   bool set_report(hid::HIDReportKind kind, const uint8_t *data, size_t len) override;
@@ -116,6 +117,7 @@ class USBHIDClient : public usb_host::USBClient, public hid::HIDInput {
   USBHIDDevice *find_device(uint16_t vid, uint16_t pid) const;
   /// Main loop.
   uint8_t get_device_kinds() const override;
+  uint32_t get_button_mask() const override;
   /// The devices connected.
   void list_devices(std::vector<hid::InputDevice> &out) const override;
   uint8_t input_device_kinds() const;

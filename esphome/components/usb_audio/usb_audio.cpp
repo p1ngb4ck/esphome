@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -78,9 +80,7 @@ static constexpr uint32_t RATE_WARN_PERCENT = 80;
 static constexpr uint32_t FINISH_TIMEOUT_MS = 1000;
 
 static std::unique_ptr<ring_buffer::RingBuffer> make_psram_ring(size_t size) {
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < size)
-    return nullptr;
-  return ring_buffer::RingBuffer::create(size);
+  return ring_buffer::RingBuffer::create(size, ring_buffer::RingBuffer::MemoryPreference::EXTERNAL_ONLY);
 }
 
 static bool same_format(const EndpointConfig &a, const EndpointConfig &b) {
@@ -162,6 +162,8 @@ void USBAudioClient::setup() {
   if (this->ctrl_queue_ == nullptr ||
       !this->ctrl_task_.create(&USBAudioClient::ctrl_task, "usb_audio_ctl", CTRL_TASK_STACK_SIZE, this,
                                CTRL_TASK_PRIORITY, true, LOOP_TASK_CORE)) {
+    this->ctrl_parked_.store(true);
+    this->capture_parked_.store(true);
     this->mark_failed(LOG_STR("Failed to create control task"));
     return;
   }
@@ -176,12 +178,71 @@ void USBAudioClient::setup() {
     if (this->capture_lock_ == nullptr ||
         !this->capture_task_.create(&USBAudioClient::capture_task, "usb_mic", CAPTURE_TASK_STACK_SIZE, this,
                                     CAPTURE_TASK_PRIORITY, true, LOOP_TASK_CORE)) {
+      this->capture_parked_.store(true);
       this->mark_failed(LOG_STR("Failed to create microphone task"));
       return;
     }
+  } else {
+    this->capture_parked_.store(true);
   }
 
   usb_host::USBClient::setup();
+  if (!this->is_failed() && !this->attachments_.empty())
+    note_registration(&USBAudioClient::undo_attachments_, this, nullptr, nullptr);
+#ifdef USE_AUDIO_DEVICES
+  if (!this->is_failed() && this->audio_devices_ != nullptr) {
+    this->audio_devices_->add_type(audio_devices::DEVICE_USB);
+    this->audio_devices_->boot_wait_begin();
+    this->boot_wait_pending_ = true;
+    this->host_->add_on_boot_settled_callback([this]() { this->enable_loop(); });
+  }
+#endif
+}
+
+USBAudioClient::~USBAudioClient() {
+#ifdef USE_AUDIO_DEVICES
+  if (this->audio_devices_ != nullptr && this->audio_devices_ == audio_devices::global_audio_devices) {
+    for (USBAudioSink *sink : this->sinks_)
+      this->audio_devices_->forget_speaker(sink);
+    for (USBAudioCapture *capture : this->captures_)
+      this->audio_devices_->forget_microphone(capture);
+  }
+#endif
+  RAMAllocator<USBAudioSink> sink_allocator(RAMAllocator<USBAudioSink>::ALLOC_EXTERNAL);
+  for (USBAudioSink *sink : this->sinks_) {
+    sink->~USBAudioSink();
+    sink_allocator.deallocate(sink, 1);
+  }
+  RAMAllocator<USBAudioCapture> capture_allocator(RAMAllocator<USBAudioCapture>::ALLOC_EXTERNAL);
+  for (USBAudioCapture *capture : this->captures_) {
+    capture->~USBAudioCapture();
+    capture_allocator.deallocate(capture, 1);
+  }
+}
+
+void USBAudioClient::attach_speaker(SpeakerRoute route, bool (*holds)(const speaker::Speaker *),
+                                    void (*forget)(speaker::Speaker *)) {
+  this->speaker_routes_.push_back(std::move(route));
+  this->attachments_.push_back({holds, forget, nullptr});
+}
+
+void USBAudioClient::attach_microphone(MicrophoneRoute route, void (*forget)(microphone::Microphone *)) {
+  this->microphone_routes_.push_back(std::move(route));
+  this->attachments_.push_back({nullptr, nullptr, forget});
+}
+
+void USBAudioClient::undo_attachments_(void *target, void *, void *) {
+  auto *self = static_cast<USBAudioClient *>(target);
+  for (const RouteAttachment &attachment : self->attachments_) {
+    if (attachment.speaker_forget != nullptr) {
+      for (USBAudioSink *sink : self->sinks_)
+        attachment.speaker_forget(sink);
+    }
+    if (attachment.microphone_forget != nullptr) {
+      for (USBAudioCapture *capture : self->captures_)
+        attachment.microphone_forget(capture);
+    }
+  }
 }
 
 void USBAudioClient::loop() {
@@ -218,16 +279,34 @@ void USBAudioClient::loop() {
 
   if (due_in != UINT32_MAX)
     this->set_timeout(REOPEN_TIMEOUT_ID, std::max<uint32_t>(1, due_in), [this]() { this->enable_loop(); });
-  if (!usb_work && !pending)
+  bool boot_wait = false;
+#ifdef USE_AUDIO_DEVICES
+  if (this->boot_wait_pending_ && this->host_ != nullptr && this->host_->boot_settled()) {
+    const bool reroute = this->host_->reroute_pending();
+    bool offered = !reroute;
+    for (const auto &dev : this->devices())
+      offered = offered && dev->opened;
+    if (offered) {
+      this->end_boot_wait_();
+    } else {
+      boot_wait = reroute;
+    }
+  }
+#endif
+  if (!usb_work && !pending && !boot_wait)
     this->disable_loop();
 }
 
 bool USBAudioClient::teardown() {
+#ifdef USE_AUDIO_DEVICES
+  this->end_boot_wait_();
+#endif
   bool done = true;
   for (const auto &dev : this->devices()) {
     auto *device = static_cast<USBAudioDevice *>(dev->context);
     if (device == nullptr)
       continue;
+    device->ctrl_gen_.fetch_add(1);
     device->close_speaker_stream_();
     device->close_microphone_stream_();
     if (device->spk_stream_.pending_urbs.load(std::memory_order_acquire) != 0 ||
@@ -235,13 +314,59 @@ bool USBAudioClient::teardown() {
         device->mic_stream_.pending_urbs.load(std::memory_order_acquire) != 0 || device->ctrl_submitting_.load())
       done = false;
   }
-  return done;
+  if (!done || !usb_host::USBClient::teardown())
+    return false;
+  return registration_hook == nullptr || this->stop_after_devices_();
+}
+
+bool USBAudioClient::stop_after_devices_() {
+  for (const RouteAttachment &attachment : this->attachments_) {
+    if (attachment.speaker_holds == nullptr)
+      continue;
+    for (const USBAudioSink *sink : this->sinks_) {
+      if (attachment.speaker_holds(sink))
+        return false;
+    }
+  }
+#ifdef USE_AUDIO_DEVICES
+  if (this->audio_devices_ != nullptr) {
+    for (USBAudioSink *sink : this->sinks_) {
+      if (this->audio_devices_->output_held(sink))
+        return false;
+    }
+  }
+#endif
+  for (const USBAudioCapture *capture : this->captures_) {
+    if (capture->delivering())
+      return false;
+  }
+  if (this->microphone_ != nullptr && this->microphone_->delivering())
+    return false;
+  if (!this->tasks_stop_.exchange(true)) {
+    if (this->ctrl_queue_ != nullptr) {
+      const CtrlRequest wake{};
+      xQueueSend(this->ctrl_queue_, &wake, 0);
+    }
+    this->wake_capture_task_();
+  }
+  if (!this->ctrl_parked_.load() || !this->capture_parked_.load())
+    return false;
+  return this->ctrl_task_.deallocate() && this->capture_task_.deallocate();
 }
 
 bool USBAudioClient::device_connected() const {
   for (const auto &dev : this->devices()) {
     auto *device = static_cast<USBAudioDevice *>(dev->context);
     if (device != nullptr && device->device_connected())
+      return true;
+  }
+  return false;
+}
+
+bool USBAudioClient::is_speaker_available() const {
+  for (const auto &dev : this->devices()) {
+    auto *device = static_cast<USBAudioDevice *>(dev->context);
+    if (device != nullptr && device->speaker_available())
       return true;
   }
   return false;
@@ -324,7 +449,11 @@ void USBAudioClient::attach_routes_(USBAudioDevice *device) {
                                    static_cast<uint8_t>(fmt.bits_per_sample), fmt.channels, true);
     }
   }
-  if (device->mic_format_ok_ && !this->microphone_routes_.empty()) {
+  bool capture_wanted = !this->microphone_routes_.empty();
+#ifdef USE_AUDIO_DEVICES
+  capture_wanted = capture_wanted || this->audio_devices_ != nullptr;
+#endif
+  if (device->mic_format_ok_ && capture_wanted) {
     auto ring = make_psram_ring(this->mic_buf_size_);
     USBAudioCapture *capture = ring != nullptr ? this->take_capture_() : nullptr;
     if (capture == nullptr) {
@@ -376,14 +505,29 @@ void USBAudioClient::attach_fixed_() {
 }
 
 void USBAudioClient::release_device_(USBAudioDevice *device) {
-  for (size_t slot = 0; slot < USBAudioDevice::MAX_SINKS; slot++) {
-    USBAudioSink *sink = device->slots_[slot].sink.load();
+#ifdef USE_AUDIO_DEVICES
+  if (device->output_listed_) {
+    device->output_listed_ = false;
+    if (this->audio_devices_ != nullptr)
+      this->audio_devices_->remove_output(&device->output_);
+  }
+#endif
+  size_t slot = 0;
+  for (auto *entry = &device->slots_[0]; entry != nullptr; entry = entry->next.load(), slot++) {
+    USBAudioSink *sink = entry->sink.load();
     if (sink == nullptr)
       continue;
     if (slot < this->speaker_routes_.size())
       this->speaker_routes_[slot](sink, device->name(), device->key(), 0, 0, 0, false);
     sink->detach();
   }
+#ifdef USE_AUDIO_DEVICES
+  if (device->input_listed_) {
+    device->input_listed_ = false;
+    if (this->audio_devices_ != nullptr)
+      this->audio_devices_->remove_input(&device->input_);
+  }
+#endif
   USBAudioCapture *capture = device->capture_;
   if (capture != nullptr) {
     if (capture != this->microphone_) {
@@ -394,6 +538,131 @@ void USBAudioClient::release_device_(USBAudioDevice *device) {
     device->capture_ = nullptr;
   }
 }
+
+#ifdef USE_AUDIO_DEVICES
+void USBAudioClient::end_boot_wait_() {
+  if (!this->boot_wait_pending_)
+    return;
+  this->boot_wait_pending_ = false;
+  if (this->audio_devices_ != nullptr)
+    this->audio_devices_->boot_wait_end();
+}
+
+void USBAudioClient::enter_device_(USBAudioDevice *device) {
+  if (this->audio_devices_ == nullptr)
+    return;
+  if (device->spk_format_ok_) {
+    device->output_listed_ = true;
+    this->audio_devices_->add_output(&device->output_);
+  }
+  if (device->mic_format_ok_ && device->capture_ != nullptr) {
+    device->input_listed_ = true;
+    this->audio_devices_->add_input(&device->input_);
+  }
+}
+
+USBAudioSink *USBAudioClient::open_output_(USBAudioDevice *device) {
+  if (device->gone_ || !device->spk_format_ok_)
+    return nullptr;
+  const size_t reserved = this->speaker_routes_.size() + (this->speaker_ != nullptr ? 1 : 0);
+  USBAudioDevice::SinkSlot *entry = nullptr;
+  USBAudioDevice::SinkSlot *last = nullptr;
+  size_t slot = 0;
+  for (auto *listed = &device->slots_[0]; listed != nullptr; listed = listed->next.load(), slot++) {
+    last = listed;
+    if (slot >= reserved && listed->sink.load() == nullptr) {
+      entry = listed;
+      break;
+    }
+  }
+  if (entry == nullptr) {
+    RAMAllocator<USBAudioDevice::SinkSlot> allocator(RAMAllocator<USBAudioDevice::SinkSlot>::ALLOC_EXTERNAL);
+    USBAudioDevice::SinkSlot *mem = allocator.allocate(1);
+    if (mem == nullptr) {
+      ESP_LOGE(TAG, "%s: no PSRAM for a speaker slot", device->name());
+      return nullptr;
+    }
+    entry = new (mem) USBAudioDevice::SinkSlot();
+    last->next.store(entry, std::memory_order_release);
+  }
+  const bool fresh = entry->ring == nullptr;
+  if (fresh) {
+    entry->ring = make_psram_ring(this->spk_buf_size_);
+  } else {
+    entry->ring->reset();
+  }
+  USBAudioSink *sink = entry->ring != nullptr ? this->take_sink_() : nullptr;
+  if (sink == nullptr) {
+    if (fresh)
+      entry->ring.reset();
+    ESP_LOGE(TAG, "%s: no PSRAM for its speaker buffer", device->name());
+    return nullptr;
+  }
+  sink->attach(device, entry->ring.get());
+  sink->set_register_sink(true);
+  entry->sink.store(sink);
+  return sink;
+}
+
+void USBAudioClient::close_output_(USBAudioDevice *device, speaker::Speaker *speaker) {
+  for (auto *entry = &device->slots_[0]; entry != nullptr; entry = entry->next.load()) {
+    USBAudioSink *sink = entry->sink.load();
+    if (sink == nullptr || sink == this->speaker_ || static_cast<speaker::Speaker *>(sink) != speaker)
+      continue;
+    entry->sink.store(nullptr);
+    sink->detach();
+    if (!sink->writing() && device->spk_stream_.is_closed() && device->spk_fb_stream_.is_closed())
+      entry->ring.reset();
+    return;
+  }
+}
+
+void USBAudioClient::set_microphone_gain(int32_t gain) {
+  this->source_gain_ = gain;
+  if (this->audio_devices_ == nullptr)
+    return;
+  for (const auto &dev : this->devices()) {
+    auto *device = static_cast<USBAudioDevice *>(dev->context);
+    if (device != nullptr && device->input_listed_)
+      this->audio_devices_->set_input_gain(&device->input_, gain);
+  }
+}
+#endif
+
+const char *USBAudioOutput::device_name() const { return this->device_->name(); }
+
+uint32_t USBAudioOutput::device_key() const { return this->device_->key(); }
+
+audio_devices::OutputFormat USBAudioOutput::device_format() const {
+  const EndpointConfig &fmt = this->device_->speaker_format();
+  return {fmt.sample_rate, static_cast<uint8_t>(fmt.bits_per_sample), fmt.channels};
+}
+
+speaker::Speaker *USBAudioOutput::open_output(audio_devices::OutputUser *user) {
+#ifdef USE_AUDIO_DEVICES
+  return this->device_->client_->open_output_(this->device_);
+#else
+  return nullptr;
+#endif
+}
+
+void USBAudioOutput::close_output(audio_devices::OutputUser *user, speaker::Speaker *speaker) {
+#ifdef USE_AUDIO_DEVICES
+  this->device_->client_->close_output_(this->device_, speaker);
+#endif
+}
+
+const char *USBAudioInput::device_name() const { return this->device_->name(); }
+
+uint32_t USBAudioInput::device_key() const { return this->device_->key(); }
+
+microphone::Microphone *USBAudioInput::device_microphone() { return this->device_->capture_; }
+
+uint8_t USBAudioInput::device_bits() const { return this->device_->client_->source_bits_; }
+
+int32_t USBAudioInput::device_gain() const { return this->device_->client_->source_gain_; }
+
+uint8_t USBAudioInput::device_channel_mask() const { return this->device_->client_->source_channel_mask_; }
 
 void USBAudioClient::on_device_connected(usb_host::UsbDevice &dev) {
   RAMAllocator<USBAudioDevice> allocator(RAMAllocator<USBAudioDevice>::ALLOC_EXTERNAL);
@@ -408,6 +677,9 @@ void USBAudioClient::on_device_connected(usb_host::UsbDevice &dev) {
   device->on_connected();
   this->make_name_unique_(device);
   this->attach_routes_(device);
+#ifdef USE_AUDIO_DEVICES
+  this->enter_device_(device);
+#endif
   this->attach_fixed_();
   this->enable_loop();
 }
@@ -469,16 +741,18 @@ bool USBAudioClient::post_ctrl_(CtrlOp op, USBAudioDevice *device, uint32_t seq)
 void USBAudioClient::ctrl_task(void *param) {
   auto *self = static_cast<USBAudioClient *>(param);
   CtrlRequest request;
-  while (true) {
-    if (xQueueReceive(self->ctrl_queue_, &request, portMAX_DELAY) == pdTRUE)
+  while (!self->tasks_stop_.load()) {
+    if (xQueueReceive(self->ctrl_queue_, &request, portMAX_DELAY) == pdTRUE && request.device != nullptr)
       request.device->run_ctrl_(request);
   }
+  self->ctrl_parked_.store(true);
+  vTaskSuspend(nullptr);
 }
 
 void USBAudioClient::capture_task(void *param) { static_cast<USBAudioClient *>(param)->capture_task_loop_(); }
 
 void USBAudioClient::capture_task_loop_() {
-  while (true) {
+  while (!this->tasks_stop_.load()) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     bool more = true;
     while (more) {
@@ -514,6 +788,8 @@ void USBAudioClient::capture_task_loop_() {
       }
     }
   }
+  this->capture_parked_.store(true);
+  vTaskSuspend(nullptr);
 }
 
 void USBAudioClient::wake_capture_task_() {
@@ -529,6 +805,7 @@ void USBAudioSink::attach(USBAudioDevice *device, ring_buffer::RingBuffer *ring)
 }
 
 void USBAudioSink::detach() {
+  this->register_sink_ = false;
   this->device_.store(nullptr);
   this->ring_.store(nullptr);
   this->client_->enable_loop();
@@ -784,6 +1061,10 @@ void USBAudioSink::set_volume(float volume) {
   USBAudioDevice *device = this->device_.load();
   if (device != nullptr)
     device->set_speaker_volume_level(volume);
+#ifdef USE_AUDIO_DEVICES
+  if (device != nullptr && this->register_sink_ && this->client_->audio_devices_ != nullptr)
+    this->client_->audio_devices_->set_volume(device->key(), volume);
+#endif
 }
 
 void USBAudioSink::set_mute_state(bool mute_state) {
@@ -977,6 +1258,19 @@ void USBAudioCapture::apply_channel_selection_(uint8_t *data, size_t length) {
 USBAudioDevice::USBAudioDevice(USBAudioClient *client, usb_host::UsbDevice *dev) : client_(client), dev_(dev) {
   this->spk_vol_req_.store(client->spk_volume_.load());
   this->spk_mute_req_.store(client->spk_mute_.load());
+  for (size_t slot = 0; slot + 1 < MAX_SINKS; slot++)
+    this->slots_[slot].next.store(&this->slots_[slot + 1]);
+}
+
+USBAudioDevice::~USBAudioDevice() {
+  RAMAllocator<SinkSlot> allocator(RAMAllocator<SinkSlot>::ALLOC_EXTERNAL);
+  SinkSlot *slot = this->slots_[MAX_SINKS - 1].next.load();
+  while (slot != nullptr) {
+    SinkSlot *next = slot->next.load();
+    slot->~SinkSlot();
+    allocator.deallocate(slot, 1);
+    slot = next;
+  }
 }
 
 void USBAudioDevice::read_identity_() {
@@ -1001,17 +1295,17 @@ void USBAudioDevice::read_identity_() {
 void USBAudioDevice::wake_loop() { this->client_->enable_loop_soon_any_context(); }
 
 bool USBAudioDevice::has_speaker_rings_() const {
-  for (const auto &slot : this->slots_) {
-    if (slot.ring != nullptr)
+  for (const SinkSlot *slot = &this->slots_[0]; slot != nullptr; slot = slot->next.load()) {
+    if (slot->ring != nullptr)
       return true;
   }
   return false;
 }
 
 void USBAudioDevice::flush_speaker_buffer_() {
-  for (auto &slot : this->slots_) {
-    if (slot.ring != nullptr)
-      slot.ring->reset();
+  for (SinkSlot *slot = &this->slots_[0]; slot != nullptr; slot = slot->next.load()) {
+    if (slot->ring != nullptr)
+      slot->ring->reset();
   }
 }
 
@@ -1020,8 +1314,8 @@ bool USBAudioDevice::busy_() const {
     return true;
   if (!this->spk_stream_.is_closed() || !this->spk_fb_stream_.is_closed() || !this->mic_stream_.is_closed())
     return true;
-  for (const auto &slot : this->slots_) {
-    const USBAudioSink *sink = slot.sink.load();
+  for (const SinkSlot *slot = &this->slots_[0]; slot != nullptr; slot = slot->next.load()) {
+    const USBAudioSink *sink = slot->sink.load();
     if (sink != nullptr && sink->writing())
       return true;
   }
@@ -1057,8 +1351,8 @@ bool USBAudioDevice::loop_() {
 
   if (!this->gone_) {
     bool wanted = false;
-    for (const auto &slot : this->slots_) {
-      const USBAudioSink *sink = slot.sink.load();
+    for (const SinkSlot *slot = &this->slots_[0]; slot != nullptr; slot = slot->next.load()) {
+      const USBAudioSink *sink = slot->sink.load();
       if (sink != nullptr && sink->device() == this && sink->wanted())
         wanted = true;
     }
@@ -1178,9 +1472,9 @@ size_t USBAudioDevice::read_mixed_(uint8_t *dst, size_t len) {
   const size_t sample = this->spk_alt_.sub_frame_size;
   size_t produced = 0;
   bool first = true;
-  for (auto &slot : this->slots_) {
-    USBAudioSink *sink = slot.sink.load(std::memory_order_acquire);
-    ring_buffer::RingBuffer *ring = slot.ring.get();
+  for (SinkSlot *slot = &this->slots_[0]; slot != nullptr; slot = slot->next.load(std::memory_order_acquire)) {
+    USBAudioSink *sink = slot->sink.load(std::memory_order_acquire);
+    ring_buffer::RingBuffer *ring = slot->ring.get();
     if (sink == nullptr || ring == nullptr || !sink->playing())
       continue;
     if (first) {
@@ -1621,14 +1915,14 @@ bool USBAudioDevice::parse_feature_units_() {
   }
 
   for (uint8_t i = 0; i < unit_count; i++) {
-    if (this->client_->spk_cfg_.configured && units[i].unit_id == spk_fu_id)
+    if (this->spk_format_ok_ && units[i].unit_id == spk_fu_id)
       this->spk_ctl_.fu = units[i];
-    if (this->client_->mic_cfg_.configured && units[i].unit_id == mic_fu_id)
+    if (this->mic_format_ok_ && units[i].unit_id == mic_fu_id)
       this->mic_ctl_.fu = units[i];
   }
 
   // Unit ID 0 is reserved by the specification, so it marks "nothing found" here.
-  if (this->client_->spk_cfg_.configured) {
+  if (this->spk_format_ok_) {
     if (this->spk_ctl_.fu.unit_id != 0) {
       ESP_LOGD(TAG, "Speaker Feature Unit: id=%u mute=%s vol=%s", this->spk_ctl_.fu.unit_id,
                YESNO(this->spk_ctl_.fu.mute_available()), YESNO(this->spk_ctl_.fu.volume_available()));
@@ -1636,7 +1930,7 @@ bool USBAudioDevice::parse_feature_units_() {
       ESP_LOGW(TAG, "No Feature Unit in the playback path; volume and mute are unavailable");
     }
   }
-  if (this->client_->mic_cfg_.configured) {
+  if (this->mic_format_ok_) {
     if (this->mic_ctl_.fu.unit_id != 0) {
       ESP_LOGD(TAG, "Mic Feature Unit: id=%u mute=%s vol=%s", this->mic_ctl_.fu.unit_id,
                YESNO(this->mic_ctl_.fu.mute_available()), YESNO(this->mic_ctl_.fu.volume_available()));
@@ -1793,8 +2087,10 @@ bool USBAudioDevice::parse_as_interface_(bool want_out, uint8_t channels, uint8_
 
   // What the device offers, once per device (the first of the two searches): what a configuration can ask for
   const bool log_formats = want_out == this->client_->spk_cfg_.configured;
+  const uint32_t blacklisted =
+      this->dev_->desc != nullptr ? this->client_->blacklisted_interfaces_(this->dev_->desc) : 0;
   auto try_commit = [&]() {
-    if (!format_seen || !cur_alt_info.valid)
+    if (!format_seen || !cur_alt_info.valid || (cur_intf < 32 && (blacklisted & (1u << cur_intf)) != 0))
       return;
     if (log_formats) {
       char rates[64] = "";
@@ -2548,6 +2844,27 @@ void USBAudioDevice::probe_sticky_volume_(UacControlState &ctl, const char *what
 // reliable either. Linux carries the equivalent as a per-device entry in its quirk table
 // rather than probing for it, and this does the same from the configuration. Without a
 // matching entry the class definition applies.
+void USBAudioClient::set_device_quirks(const char *text) {
+  this->quirks_.clear();
+  for (const char *at = text; at != nullptr && *at != '\0';) {
+    const char *comma = strchr(at, ',');
+    unsigned vid = 0;
+    unsigned pid = 0;
+    char encoding[8] = {};
+    const bool read = sscanf(at, "%4x:%4x:%7[a-zA-Z]", &vid, &pid, encoding) == 3;
+    for (char &c : encoding)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (read && (strcmp(encoding, "byte") == 0 || strcmp(encoding, "db") == 0)) {
+      this->quirks_.push_back(UsbAudioQuirk{static_cast<uint16_t>(vid), static_cast<uint16_t>(pid),
+                                            strcmp(encoding, "byte") == 0 ? VolumeEncoding::BYTE : VolumeEncoding::DB});
+    } else {
+      ESP_LOGW(TAG, "Device quirk not understood: %.*s", static_cast<int>(comma != nullptr ? comma - at : strlen(at)),
+               at);
+    }
+    at = comma != nullptr ? comma + 1 : nullptr;
+  }
+}
+
 void USBAudioDevice::resolve_device_quirks_() {
   this->volume_encoding_ = VolumeEncoding::DB;
   const usb_device_desc_t *dev = this->dev_->desc;
@@ -2844,6 +3161,13 @@ void USBAudioDevice::on_connected() {
   if (dev != nullptr)
     ESP_LOGI(TAG, "USB Audio device connected: VID=0x%04X PID=0x%04X", dev->idVendor, dev->idProduct);
   this->read_identity_();
+#ifdef USE_AUDIO_DEVICES
+  if (this->client_->audio_devices_ != nullptr) {
+    const float start = this->client_->audio_devices_->start_volume(this->key_);
+    if (start >= 0.0f)
+      this->spk_vol_req_.store(start);
+  }
+#endif
 
   // Fresh device: forget everything the previous one taught us.
   this->resolve_device_quirks_();
@@ -2877,7 +3201,7 @@ void USBAudioDevice::on_connected() {
                                                      this->client_->mic_cfg_.sample_rate,
                                                      this->mic_as_intf_, this->mic_alt_, this->mic_fmt_);
     if (!this->mic_format_ok_) {
-      ESP_LOGW(TAG, "Device offers no usable microphone format: no microphone on it");
+      ESP_LOGD(TAG, "Device offers no usable microphone format: no microphone on it");
     }
   }
 
@@ -2931,14 +3255,18 @@ void USBAudioDevice::connect_setup_() {
   this->spk_ctl_.muted = this->spk_mute_req_.load();
   this->mic_ctl_.volume = this->mic_vol_req_.load();
   this->mic_ctl_.muted = this->mic_mute_req_.load();
-  this->probe_volume_range_(this->spk_ctl_, "Speaker");
-  this->apply_volume_(this->spk_ctl_, "Speaker");
-  this->apply_mute_(this->spk_ctl_, "Speaker");
+  if (this->spk_format_ok_) {
+    this->probe_volume_range_(this->spk_ctl_, "Speaker");
+    this->apply_volume_(this->spk_ctl_, "Speaker");
+    this->apply_mute_(this->spk_ctl_, "Speaker");
+  }
   this->spk_ctl_.volume_sent = true;
   this->spk_ctl_.mute_sent = true;
-  this->probe_volume_range_(this->mic_ctl_, "Mic");
-  this->apply_volume_(this->mic_ctl_, "Mic");
-  this->apply_mute_(this->mic_ctl_, "Mic");
+  if (this->mic_format_ok_) {
+    this->probe_volume_range_(this->mic_ctl_, "Mic");
+    this->apply_volume_(this->mic_ctl_, "Mic");
+    this->apply_mute_(this->mic_ctl_, "Mic");
+  }
   this->mic_ctl_.volume_sent = true;
   this->mic_ctl_.mute_sent = true;
 }
@@ -2968,8 +3296,6 @@ void USBAudioDevice::on_disconnected() {
   this->gone_ = true;
   this->device_connected_ = false;
   this->ctrl_gen_.fetch_add(1);
-  while (this->ctrl_submitting_.load())
-    vTaskDelay(1);
   this->setup_pending_ = false;
   this->close_speaker_stream_();
   this->close_microphone_stream_();
@@ -3300,22 +3626,26 @@ void USBAudioDevice::apply_pending_controls_() {
   const uint8_t pending = this->ctrl_pending_.exchange(0);
   if (pending & PENDING_SPK_VOLUME) {
     this->spk_ctl_.volume = this->spk_vol_req_.load();
-    this->apply_volume_(this->spk_ctl_, "Speaker");
+    if (this->spk_format_ok_)
+      this->apply_volume_(this->spk_ctl_, "Speaker");
     this->spk_ctl_.volume_sent = true;
   }
   if (pending & PENDING_SPK_MUTE) {
     this->spk_ctl_.muted = this->spk_mute_req_.load();
-    this->apply_mute_(this->spk_ctl_, "Speaker");
+    if (this->spk_format_ok_)
+      this->apply_mute_(this->spk_ctl_, "Speaker");
     this->spk_ctl_.mute_sent = true;
   }
   if (pending & PENDING_MIC_VOLUME) {
     this->mic_ctl_.volume = this->mic_vol_req_.load();
-    this->apply_volume_(this->mic_ctl_, "Mic");
+    if (this->mic_format_ok_)
+      this->apply_volume_(this->mic_ctl_, "Mic");
     this->mic_ctl_.volume_sent = true;
   }
   if (pending & PENDING_MIC_MUTE) {
     this->mic_ctl_.muted = this->mic_mute_req_.load();
-    this->apply_mute_(this->mic_ctl_, "Mic");
+    if (this->mic_format_ok_)
+      this->apply_mute_(this->mic_ctl_, "Mic");
     this->mic_ctl_.mute_sent = true;
   }
 }

@@ -13,18 +13,21 @@ from esphome.components.uart import (
     UARTComponent,
     UARTParityOptions,
     mark_unclocked,
+    request_port_ids,
     restore_line_settings,
 )
 from esphome.components.usb_host import (
     CONF_PID,
     CONF_VID,
+    USBClient,
     get_max_packet_size,
     get_max_transfer_requests,
     register_usb_client,
+    require_bulk_transfers,
+    require_control_transfers,
     usb_device_schema,
     validate_usb_clients,
 )
-from esphome.config_helpers import filter_source_files_from_defines
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BAUD_RATE,
@@ -38,16 +41,17 @@ from esphome.const import (
 )
 from esphome.core import CORE, ID
 from esphome.cpp_types import Component
+import esphome.final_validate as fv
 from esphome.types import ConfigType
 
-AUTO_LOAD = ["uart", "usb_host", "bytebuffer"]
 CODEOWNERS = ["@clydebarrow"]
 DOMAIN = "usb_uart"
 
 usb_uart_ns = cg.esphome_ns.namespace("usb_uart")
 # One client for every adapter; the type classes are the per-adapter drivers it makes on plug
-USBUartClient = usb_uart_ns.class_("USBUartClient", Component)
+USBUartClient = usb_uart_ns.class_("USBUartClient", USBClient, Component)
 USBUartComponent = usb_uart_ns.class_("USBUartComponent")
+USBUartDriverLink = usb_uart_ns.class_("USBUartDriverLink", Component)
 UartType = usb_uart_ns.enum("UartType", is_class=True)
 UART_TYPES = {
     "CdcAcm": UartType.CDC_ACM,
@@ -85,14 +89,34 @@ CH934X_TX_HEADER_SIZE = 3
 CONF_DEBUG_ADD_UART_SETTINGS = "debug_add_uart_settings"
 CONF_CLAIM_NOTIFICATION_EP = "claim_notification_ep"
 CONF_CLAIM_COMM_INTERFACE = "claim_comm_interface"
+CONF_DRIVERS = "drivers"
 CONF_DTR = "dtr"
-CONF_RTS = "rts"
 CONF_FLOW_CONTROL = "flow_control"
+CONF_RTS = "rts"
+CONF_USB_UART_ID = "usb_uart_id"
 
-UARTFlowControl = cg.esphome_ns.namespace("uart").enum("UARTFlowControl")
-UART_FLOW_CONTROL_OPTIONS = UARTFlowControl.options(
-    "NONE", "RTS_CTS", "XON_XOFF", prefix="UART_FLOW_CONTROL_"
+UART_FLOW_CONTROL_OPTIONS = (
+    cg.esphome_ns.namespace("uart")
+    .enum("UARTFlowControl")
+    .options("NONE", "RTS_CTS", "XON_XOFF", prefix="UART_FLOW_CONTROL_")
 )
+# The drivers whose chips have it; CH34x: ch34x.cpp, CH341_PIDS
+FLOW_CONTROL_BY_DRIVER = {
+    "CH34X": ("NONE", "RTS_CTS"),
+    "CH934X": ("NONE", "RTS_CTS"),
+    "CP210X": ("NONE", "RTS_CTS", "XON_XOFF"),
+    "FT23XX": ("NONE", "RTS_CTS", "XON_XOFF"),
+    "PL2303": ("NONE", "RTS_CTS", "XON_XOFF"),
+}
+CH34X_FLOW_CONTROL_PIDS = (0x5523, 0x7522, 0x7523)
+CH348Q_FLOW_CONTROL_PORTS = 4
+
+
+def _flow_control_schema(type_: "Type") -> Callable:
+    names = FLOW_CONTROL_BY_DRIVER.get(type_.driver)
+    if names is None:
+        return cv.invalid(f"{type_.name} has no '{CONF_FLOW_CONTROL}'")
+    return cv.enum({name: UART_FLOW_CONTROL_OPTIONS[name] for name in names}, upper=True)
 
 
 class Type:
@@ -183,22 +207,44 @@ uart_types = (
         baud_rate_required=False,
         has_comm_interface=True,
     ),
+    Type(
+        "IRTOY",
+        0x04D8,
+        0xFD08,
+        "CdcAcm",
+        1,
+        baud_rate_required=False,
+        has_comm_interface=True,
+    ),
 )
 
 _TYPES_BY_NAME = {it.name: it for it in uart_types}
 
 
-def _driver_define(driver: str) -> str:
-    return f"USE_USB_UART_{driver}"
-
-
-FILTER_SOURCE_FILES = filter_source_files_from_defines(
-    {
-        f"{it.driver.lower()}.cpp": _driver_define(it.driver)
-        for it in uart_types
-        if it.driver is not None
-    }
+DRIVER_NAMES = tuple(
+    sorted({it.driver.lower() for it in uart_types if it.driver is not None})
 )
+
+
+def _driver_component(driver: str) -> str:
+    return f"usb_uart_{driver}"
+
+
+def AUTO_LOAD() -> list[str]:
+    block = (CORE.raw_config or {}).get(DOMAIN)
+    selected = (
+        block.get(CONF_DRIVERS, DRIVER_NAMES)
+        if isinstance(block, dict)
+        else DRIVER_NAMES
+    )
+    if selected is None:
+        selected = ()
+    elif isinstance(selected, str):
+        selected = (selected,)
+    wanted = {str(name).lower() for name in selected}
+    return ["uart", "usb_host", "bytebuffer"] + [
+        _driver_component(name) for name in DRIVER_NAMES if name in wanted
+    ]
 
 
 def _validate_debug_add_uart_settings(config):
@@ -250,11 +296,11 @@ def channel_schema(type_: "Type") -> cv.Schema:
                                 cv.Optional(CONF_PARITY, default="NONE"): cv.enum(
                                     UART_PARITY_OPTIONS, upper=True
                                 ),
-                                cv.Optional(CONF_FLOW_CONTROL, default="NONE"): cv.enum(
-                                    UART_FLOW_CONTROL_OPTIONS, upper=True
+                                cv.Optional(CONF_FLOW_CONTROL): _flow_control_schema(
+                                    type_
                                 ),
-                                cv.Optional(CONF_DTR, default=False): cv.boolean,
-                                cv.Optional(CONF_RTS, default=False): cv.boolean,
+                                cv.Optional(CONF_DTR): cv.boolean,
+                                cv.Optional(CONF_RTS): cv.boolean,
                                 cv.Optional(CONF_DATA_BITS, default=8): cv.int_range(
                                     min=5, max=8
                                 ),
@@ -331,6 +377,9 @@ CONFIG_SCHEMA = cv.All(
     _entries_block,
     usb_device_schema(USBUartClient).extend(
         {
+            cv.Optional(CONF_DRIVERS, default=list(DRIVER_NAMES)): cv.ensure_list(
+                cv.one_of(*DRIVER_NAMES, lower=True)
+            ),
             cv.Optional(CONF_DEVICES): cv.All(
                 cv.ensure_list(
                     cv.typed_schema(
@@ -345,7 +394,49 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
+def _flow_control_problem(device: ConfigType, port: int) -> str | None:
+    kind = _TYPES_BY_NAME[device[CONF_TYPE]]
+    if kind.driver == "CH34X" and device[CONF_PID] not in CH34X_FLOW_CONTROL_PIDS:
+        pids = ", ".join(f"0x{pid:04X}" for pid in CH34X_FLOW_CONTROL_PIDS)
+        return f"'{CONF_FLOW_CONTROL}' works on CH34x only with pid {pids}"
+    if kind.name == "CH348Q" and port >= CH348Q_FLOW_CONTROL_PORTS:
+        return f"CH348Q has RTS and CTS only on its first {CH348Q_FLOW_CONTROL_PORTS} channels"
+    return None
+
+
+def _final_validate(config: ConfigType) -> ConfigType:
+    full_config = fv.full_config.get()
+    for index, device in enumerate(config.get(CONF_DEVICES) or []):
+        driver = _TYPES_BY_NAME[device[CONF_TYPE]].driver
+        for number, channel in enumerate(device[CONF_CHANNELS]):
+            if channel.get(CONF_FLOW_CONTROL, "NONE") != "NONE" and (
+                problem := _flow_control_problem(device, number)
+            ):
+                raise cv.Invalid(
+                    problem,
+                    path=[
+                        CONF_DEVICES,
+                        index,
+                        CONF_CHANNELS,
+                        number,
+                        CONF_FLOW_CONTROL,
+                    ],
+                )
+        if driver is None or _driver_component(driver.lower()) in full_config:
+            continue
+        raise cv.Invalid(
+            f"Device type {device[CONF_TYPE]} needs the driver '{driver.lower()}'; "
+            f"add it to '{CONF_DRIVERS}'",
+            path=[CONF_DEVICES, index, CONF_TYPE],
+        )
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+
 async def to_code(config: ConfigType) -> None:
+    request_port_ids()
     devices = config.get(CONF_DEVICES) or []
     # The output chunk pool/queue are compile-time-sized templates shared by all channel
     # instances. Add one extra slot because LockFreeQueue<T,N> is a ring buffer that wastes
@@ -382,12 +473,9 @@ async def to_code(config: ConfigType) -> None:
     # command endpoint. Cap the concurrent init "lanes" at the transfer-request pool size so a
     # wide device cannot exhaust it during setup.
     max_init_lanes = get_max_transfer_requests()
-    cg.add_define("USE_USB_BULK_TRANSFERS")
-    cg.add_define("USE_USB_CONTROL_TRANSFERS")
+    require_bulk_transfers()
+    require_control_transfers()
 
-    # Every driver: an adapter of any type may be plugged in without an entry
-    for driver in {it.driver for it in uart_types if it.driver is not None}:
-        cg.add_define(_driver_define(driver))
     var = await register_usb_client(config)
     for device in devices:
         device_type = type_by_name[device[CONF_TYPE]]
@@ -410,9 +498,12 @@ async def to_code(config: ConfigType) -> None:
             cg.add(chvar.set_data_bits(channel[CONF_DATA_BITS]))
             cg.add(chvar.set_parity(channel[CONF_PARITY]))
             cg.add(chvar.set_baud_rate(channel[CONF_BAUD_RATE]))
-            cg.add(chvar.set_flow_control(channel[CONF_FLOW_CONTROL]))
-            cg.add(chvar.set_dtr(channel[CONF_DTR]))
-            cg.add(chvar.set_rts(channel[CONF_RTS]))
+            for key in (CONF_FLOW_CONTROL, CONF_DTR, CONF_RTS):
+                # A CH934x connects with both lines off
+                if key != CONF_FLOW_CONTROL and device_type.driver == "CH934X":
+                    continue
+                if key in channel:
+                    cg.add(getattr(chvar, f"set_{key}")(channel[key]))
             restore_line_settings(chvar, channel[CONF_ID])
             cg.add(chvar.set_dummy_receiver(channel[CONF_DUMMY_RECEIVER]))
             cg.add(chvar.set_claim_notification_ep(channel[CONF_CLAIM_NOTIFICATION_EP]))

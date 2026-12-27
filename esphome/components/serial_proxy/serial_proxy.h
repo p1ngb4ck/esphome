@@ -173,11 +173,7 @@ class SerialProxy final : public uart::UARTDevice, public Component {
 
   /// Get the modem pins this instance can drive as a bitmask of SerialProxyLineStateFlag values.
   /// A line is driven by its GPIO pin when one is configured, otherwise by the UART if it can.
-  uint32_t get_configured_modem_pins() const {
-    const bool uart_lines = this->with_modem_uart_([](auto *) {});
-    return (this->rts_pin_ != nullptr || uart_lines ? static_cast<uint32_t>(SERIAL_PROXY_LINE_STATE_FLAG_RTS) : 0u) |
-           (this->dtr_pin_ != nullptr || uart_lines ? static_cast<uint32_t>(SERIAL_PROXY_LINE_STATE_FLAG_DTR) : 0u);
-  }
+  uint32_t get_configured_modem_pins() const;
 
   /// Flush the serial port (block until all TX data is sent)
   /// @param api_connection The API connection requesting the flush

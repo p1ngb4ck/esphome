@@ -1,132 +1,89 @@
-"""Tests for the usb_audio buffer floors, the one-platform-per-hub check and the USB FIFO requests."""
+"""Tests for usb_audio packet sizing, FIFO split selection and microphone channels."""
 
 import pytest
 
 from esphome import config_validation as cv
-from esphome.components import usb_audio, usb_host
-from esphome.components.usb_audio import (
-    CONF_USB_AUDIO_ID,
-    microphone as usb_microphone,
-    speaker as usb_speaker,
-)
-from esphome.config import Config
+from esphome.components import esp32
+import esphome.components.usb_audio as usb_audio
+from esphome.components.usb_audio import microphone as usb_microphone
 from esphome.const import (
     CONF_BITS_PER_SAMPLE,
-    CONF_BUFFER_SIZE,
+    CONF_CHANNELS,
     CONF_NUM_CHANNELS,
-    CONF_PLATFORM,
     CONF_SAMPLE_RATE,
-    PlatformFramework,
 )
-from esphome.core import CORE, ID
-from esphome.types import ConfigType
-from tests.component_tests.types import SetCoreConfigCallable
 
 
-def _stream(sample_rate: int, channels: int, bits: int, buffer_size: int) -> ConfigType:
+def _stream(sample_rate: int, channels: int, bits: int) -> dict:
     return {
         CONF_SAMPLE_RATE: sample_rate,
         CONF_NUM_CHANNELS: channels,
         CONF_BITS_PER_SAMPLE: float(bits),
-        CONF_BUFFER_SIZE: buffer_size,
     }
 
 
-def _entry(hub: str, platform: str = "usb_audio") -> ConfigType:
-    return {CONF_PLATFORM: platform, CONF_USB_AUDIO_ID: ID(hub)}
-
-
-def _set_full_config(
-    set_core_config: SetCoreConfigCallable, **domains: list[ConfigType]
-) -> None:
-    full = Config()
-    full.update(domains)
-    set_core_config(PlatformFramework.ESP32_IDF, full_config=full)
-
-
-def test_speaker_buffer_floor() -> None:
-    # Two transfers of 3 packets x 48 frames x 4 bytes at 48 kHz 16-bit stereo.
-    usb_speaker.validate_buffer_size(_stream(48000, 2, 16, 1152))
-    with pytest.raises(cv.Invalid, match="at least 1152 bytes"):
-        usb_speaker.validate_buffer_size(_stream(48000, 2, 16, 1151))
-
-
-def test_speaker_floor_rounds_up_fractional_rates() -> None:
-    # 44.1 kHz packets carry up to 45 frames.
-    with pytest.raises(cv.Invalid, match="at least 1080 bytes"):
-        usb_speaker.validate_buffer_size(_stream(44100, 2, 16, 1079))
-
-
-def test_speaker_default_buffer_meets_floor() -> None:
-    usb_speaker.validate_buffer_size(_stream(96000, 2, 32, 6400))
-
-
-def test_microphone_buffer_floor() -> None:
-    # 16 kHz 16-bit mono is 32000 bytes/s, so two read periods (40 ms) are 1280 bytes.
-    usb_microphone.validate_buffer_size(_stream(16000, 1, 16, 1280))
-    with pytest.raises(cv.Invalid, match="at least 1280 bytes"):
-        usb_microphone.validate_buffer_size(_stream(16000, 1, 16, 1279))
-
-
-def _unset_buffer(sample_rate: int, channels: int, bits: int) -> ConfigType:
-    config = _stream(sample_rate, channels, bits, 0)
-    del config[CONF_BUFFER_SIZE]
-    return config
-
-
-def test_default_buffer_size() -> None:
-    assert (
-        usb_speaker.validate_buffer_size(_unset_buffer(48000, 2, 16))[CONF_BUFFER_SIZE]
-        == 6400
-    )
-    assert (
-        usb_microphone.validate_buffer_size(_unset_buffer(16000, 1, 16))[
-            CONF_BUFFER_SIZE
-        ]
-        == 6400
+@pytest.fixture
+def full_speed_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        usb_audio.esp32, "get_esp32_variant", lambda: esp32.const.VARIANT_ESP32S3
     )
 
 
-def test_default_buffer_size_grows_to_the_floor() -> None:
-    # 48 kHz 16-bit stereo is 192000 bytes/s, so 40 ms need 7680 bytes, more than the 6400 default.
-    assert (
-        usb_microphone.validate_buffer_size(_unset_buffer(48000, 2, 16))[
-            CONF_BUFFER_SIZE
-        ]
-        == 7680
+@pytest.fixture
+def high_speed_capable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        usb_audio.esp32, "get_esp32_variant", lambda: esp32.const.VARIANT_ESP32P4
     )
 
 
-def test_one_speaker_per_hub_accepted(set_core_config: SetCoreConfigCallable) -> None:
-    entries = [_entry("hub_a"), _entry("hub_b"), _entry("hub_a", "i2s_audio")]
-    _set_full_config(set_core_config, speaker=entries)
-    usb_speaker.FINAL_VALIDATE_SCHEMA(entries[0])
-    usb_speaker.FINAL_VALIDATE_SCHEMA(entries[1])
+def test_endpoint_mps_full_speed(full_speed_only: None) -> None:
+    # 48 frames of 4 bytes per 1 ms frame, plus one frame of slack
+    assert usb_audio._endpoint_mps(_stream(48000, 2, 16)) == 196
+    # 44.1 kHz carries up to 45 frames per packet
+    assert usb_audio._endpoint_mps(_stream(44100, 2, 16)) == 184
 
 
-def test_two_speakers_on_one_hub_rejected(
-    set_core_config: SetCoreConfigCallable,
-) -> None:
-    entries = [_entry("hub_a"), _entry("hub_a")]
-    _set_full_config(set_core_config, speaker=entries)
-    with pytest.raises(cv.Invalid, match="Only one usb_audio speaker"):
-        usb_speaker.FINAL_VALIDATE_SCHEMA(entries[0])
+def test_endpoint_mps_high_speed(high_speed_capable: None) -> None:
+    # 6 frames of 4 bytes per 125 us microframe, plus one frame of slack
+    assert usb_audio._endpoint_mps(_stream(48000, 2, 16)) == 28
 
 
-def test_two_microphones_on_one_hub_rejected(
-    set_core_config: SetCoreConfigCallable,
-) -> None:
-    entries = [_entry("hub_a"), _entry("hub_a")]
-    _set_full_config(set_core_config, microphone=entries, speaker=[_entry("hub_a")])
-    with pytest.raises(cv.Invalid, match="Only one usb_audio microphone"):
-        usb_microphone.FINAL_VALIDATE_SCHEMA(entries[0])
+def test_fifo_bias_playback_takes_the_room() -> None:
+    assert usb_audio._select_fifo_bias(196, 0) == usb_audio.BIAS_PERIODIC_OUT
+    assert usb_audio._select_fifo_bias(196, 34) == usb_audio.BIAS_PERIODIC_OUT
 
 
-def test_platforms_request_usb_fifo_space(
-    set_core_config: SetCoreConfigCallable,
-) -> None:
-    # 48 kHz 16-bit stereo packets carry up to 49 frames of 4 bytes; 16 kHz 16-bit mono up to 17 frames of 2 bytes.
-    set_core_config(PlatformFramework.ESP32_IDF)
-    usb_audio.request_speaker_fifo(_stream(48000, 2, 16, 6400))
-    usb_audio.request_microphone_fifo(_stream(16000, 1, 16, 6400))
-    assert CORE.data[usb_host.DOMAIN][usb_host.KEY_PERIODIC_FIFO] == [34, 196]
+def test_fifo_bias_capture_alone_keeps_the_default() -> None:
+    assert usb_audio._select_fifo_bias(0, 196) == usb_audio.BIAS_BALANCED
+    assert usb_audio._select_fifo_bias(0, 600) == usb_audio.BIAS_IN
+
+
+def test_fifo_bias_no_split_fits() -> None:
+    assert usb_audio._select_fifo_bias(196, 196) is None
+    assert usb_audio._select_fifo_bias(601, 0) is None
+
+
+def test_microphone_channels_valid() -> None:
+    config = {CONF_NUM_CHANNELS: 2, CONF_CHANNELS: [1]}
+    assert usb_microphone._validate_enabled_channels(config) is config
+
+
+def test_microphone_channels_duplicate_rejected() -> None:
+    with pytest.raises(cv.Invalid, match="must be unique"):
+        usb_microphone._validate_enabled_channels(
+            {CONF_NUM_CHANNELS: 2, CONF_CHANNELS: [0, 0]}
+        )
+
+
+def test_microphone_channels_out_of_range_rejected() -> None:
+    with pytest.raises(cv.Invalid, match="out of range"):
+        usb_microphone._validate_enabled_channels(
+            {CONF_NUM_CHANNELS: 2, CONF_CHANNELS: [2]}
+        )
+
+
+def test_microphone_channels_empty_rejected() -> None:
+    with pytest.raises(cv.Invalid, match="At least one channel"):
+        usb_microphone._validate_enabled_channels(
+            {CONF_NUM_CHANNELS: 1, CONF_CHANNELS: []}
+        )

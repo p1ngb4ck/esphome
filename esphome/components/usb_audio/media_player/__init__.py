@@ -1,26 +1,17 @@
-import hashlib
-
-from esphome import automation, external_files
+from esphome import automation
 import esphome.codegen as cg
-from esphome.components import audio, esp32, media_player, psram
+from esphome.components import audio, audio_file, esp32, media_player, psram
 import esphome.components.speaker.media_player as speaker_mp
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BUFFER_SIZE,
-    CONF_FILE,
     CONF_FILES,
     CONF_FORMAT,
-    CONF_ID,
     CONF_NUM_CHANNELS,
-    CONF_PATH,
-    CONF_RAW_DATA_ID,
     CONF_SAMPLE_RATE,
     CONF_SPEAKER,
     CONF_TASK_STACK_IN_PSRAM,
-    CONF_TYPE,
-    CONF_URL,
 )
-from esphome.core import CORE, HexInt
 
 from .. import CONF_USB_AUDIO_ID, USBAudioClient, usb_audio_ns
 
@@ -92,45 +83,6 @@ def _build_supported_format_struct(pipeline, pipeline_type):
     return cg.StructInitializer(*args)
 
 
-def _compute_web_media_file_path(conf_file):
-    url = conf_file[CONF_URL]
-    digest = hashlib.new("sha256")
-    digest.update(url.encode())
-    key = digest.hexdigest()[:8]
-    base_dir = external_files.compute_local_file_dir(speaker_mp.DOMAIN)
-    return base_dir / key
-
-
-def _resolve_media_file_path(conf_file):
-    file_source = conf_file[CONF_TYPE]
-    if file_source == speaker_mp.TYPE_LOCAL:
-        return CORE.relative_config_path(conf_file[CONF_PATH])
-    if file_source == speaker_mp.TYPE_WEB:
-        return _compute_web_media_file_path(conf_file)
-    raise cv.Invalid("Unsupported file source")
-
-
-def _read_audio_file_and_type(file_config):
-    path = _resolve_media_file_path(file_config[CONF_FILE])
-    with open(path, "rb") as f:
-        data = f.read()
-
-    import puremagic
-
-    file_type: str = puremagic.from_string(data)
-    file_type = file_type.removeprefix(".")
-
-    media_file_type = audio.AUDIO_FILE_TYPE_ENUM["NONE"]
-    if file_type in ("wav",):
-        media_file_type = audio.AUDIO_FILE_TYPE_ENUM["WAV"]
-    elif file_type in ("mp3", "mpeg", "mpga"):
-        media_file_type = audio.AUDIO_FILE_TYPE_ENUM["MP3"]
-    elif file_type in ("flac",):
-        media_file_type = audio.AUDIO_FILE_TYPE_ENUM["FLAC"]
-
-    return data, media_file_type
-
-
 CONFIG_SCHEMA = cv.All(
     media_player.media_player_schema(USBAudioMediaPlayer).extend(
         {
@@ -145,7 +97,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(
                 speaker_mp.CONF_CODEC_SUPPORT_ENABLED, default=psram.supported()
             ): cv.boolean,
-            cv.Optional(CONF_FILES): cv.ensure_list(speaker_mp.MEDIA_FILE_TYPE_SCHEMA),
+            cv.Optional(CONF_FILES): audio_file.audio_files_schema(),
             cv.Optional(CONF_TASK_STACK_IN_PSRAM, default=False): cv.boolean,
             cv.Optional(speaker_mp.CONF_VOLUME_INCREMENT, default=0.05): cv.percentage,
             cv.Optional(speaker_mp.CONF_VOLUME_INITIAL, default=0.5): cv.percentage,
@@ -171,9 +123,6 @@ FINAL_VALIDATE_SCHEMA = speaker_mp.FINAL_VALIDATE_SCHEMA
 
 async def to_code(config):
     if config[speaker_mp.CONF_CODEC_SUPPORT_ENABLED]:
-        cg.add_define("USE_AUDIO_FLAC_SUPPORT", True)
-        cg.add_define("USE_AUDIO_MP3_SUPPORT", True)
-
         esp32.add_idf_sdkconfig_option("CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM", 16)
         esp32.add_idf_sdkconfig_option("CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM", 64)
         esp32.add_idf_sdkconfig_option("CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM", 64)
@@ -247,26 +196,7 @@ async def to_code(config):
                 )
             )
 
-    if on_mute := config.get(speaker_mp.CONF_ON_MUTE):
-        await automation.build_automation(var.get_mute_trigger(), [], on_mute)
-    if on_unmute := config.get(speaker_mp.CONF_ON_UNMUTE):
-        await automation.build_automation(var.get_unmute_trigger(), [], on_unmute)
-    if on_volume := config.get(speaker_mp.CONF_ON_VOLUME):
-        await automation.build_automation(
-            var.get_volume_trigger(), [(cg.float_, "x")], on_volume
-        )
+    await speaker_mp.volume_automations_to_code(var, config)
 
     for file_config in config.get(CONF_FILES, []):
-        data, media_file_type = _read_audio_file_and_type(file_config)
-
-        rhs = [HexInt(x) for x in data]
-        prog_arr = cg.progmem_array(file_config[CONF_RAW_DATA_ID], rhs)
-
-        media_files_struct = cg.StructInitializer(
-            audio.AudioFile,
-            ("data", prog_arr),
-            ("length", len(rhs)),
-            ("file_type", media_file_type),
-        )
-
-        cg.new_Pvariable(file_config[CONF_ID], media_files_struct)
+        audio_file.generate_audio_file_code(file_config)

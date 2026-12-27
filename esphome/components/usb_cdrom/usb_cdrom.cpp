@@ -87,6 +87,11 @@ void CdromDrive::stop() {
   }
 }
 
+void CdromDrive::release_device() {
+  usb_storage::USBStorageDevice *dev = this->dev_;
+  dev->client_->close_device(*dev->dev_);
+}
+
 bool CdromDrive::lock_(bool wait) {
   return xSemaphoreTake(this->dev_->io_lock_, wait ? portMAX_DELAY : 0) == pdTRUE;
 }
@@ -358,11 +363,14 @@ void CdromDrive::request_mount_() {
   this->check_mount_.store(true);
   USBCdrom *owner = this->owner_;
   CdromDrive *drive = this;
+  owner->mounts_out_++;
   const StorageError err = storage::global_storage_worker->async_mount(this, [owner, drive](StorageError e) {
+    owner->mounts_out_--;
     if (owner->has_drive(drive))
       drive->on_mount_done(e);
   });
   if (err != StorageError::STORAGE_ERROR_OK) {
+    owner->mounts_out_--;
     this->mount_pending_ = false;
     this->check_mount_.store(false);
   }
@@ -509,6 +517,22 @@ void USBCdrom::loop() {
     }
   }
   this->disable_loop();
+}
+
+bool USBCdrom::teardown() {
+  if (!package_stopping)
+    return true;
+  if (this->mounts_out_ != 0)
+    return false;
+  bool done = true;
+  for (auto *drive : this->drives_) {
+    if (drive == nullptr)
+      continue;
+    done = false;
+    if (!storage::global_storage_worker->is_busy_with(drive))
+      drive->release_device();
+  }
+  return done;
 }
 
 void USBCdrom::dump_config() {

@@ -111,35 +111,34 @@ std::vector<CdcEps> USBUartTypeCdcAcm::parse_descriptors(usb_device_handle_t dev
   return cdc_devs;
 }
 
-void RingBuffer::push(uint8_t item) {
-  if (this->buffer_ == nullptr || this->get_free_space() == 0)
-    return;
-  this->buffer_[this->insert_pos_] = item;
-  this->insert_pos_ = (this->insert_pos_ + 1) % this->buffer_size_;
-}
+void RingBuffer::push(uint8_t item) { this->push(&item, 1); }
 void RingBuffer::push(const uint8_t *data, size_t len) {
   if (this->buffer_ == nullptr)
     return;
   size_t free = this->get_free_space();
   if (len > free)
     len = free;
+  uint16_t at = this->insert_pos_.load(std::memory_order_relaxed);
   for (size_t i = 0; i != len; i++) {
-    this->buffer_[this->insert_pos_] = *data++;
-    this->insert_pos_ = (this->insert_pos_ + 1) % this->buffer_size_;
+    this->buffer_[at] = *data++;
+    at = (at + 1) % this->buffer_size_;
   }
+  this->insert_pos_.store(at, std::memory_order_release);
 }
 
 uint8_t RingBuffer::pop() {
-  uint8_t item = this->buffer_[this->read_pos_];
-  this->read_pos_ = (this->read_pos_ + 1) % this->buffer_size_;
+  uint8_t item = 0;
+  this->pop(&item, 1);
   return item;
 }
 size_t RingBuffer::pop(uint8_t *data, size_t len) {
   len = std::min(len, this->get_available());
+  uint16_t at = this->read_pos_.load(std::memory_order_relaxed);
   for (size_t i = 0; i != len; i++) {
-    *data++ = this->buffer_[this->read_pos_];
-    this->read_pos_ = (this->read_pos_ + 1) % this->buffer_size_;
+    *data++ = this->buffer_[at];
+    at = (at + 1) % this->buffer_size_;
   }
+  this->read_pos_.store(at, std::memory_order_release);
   return len;
 }
 
@@ -212,6 +211,20 @@ bool USBUartChannelBase::peek_byte(uint8_t *data) {
   *data = this->input_buffer_.peek();
   return true;
 }
+bool USBUartChannelBase::hold() {
+  if (!this->initialised_.load())
+    return false;
+  this->holders_.fetch_add(1, std::memory_order_acq_rel);
+  return true;
+}
+
+void USBUartChannelBase::release() {
+  if (this->holders_.fetch_sub(1, std::memory_order_acq_rel) != 1 || this->parent_ == nullptr)
+    return;
+  this->parent_->client_->enable_loop_soon_any_context();
+  App.wake_loop_threadsafe();
+}
+
 bool USBUartChannelBase::read_array(uint8_t *data, size_t len) {
   if (!this->initialised_.load() && !this->destroying_.load()) {
     ESP_LOGV(TAG, "Channel not initialised - read ignored");
@@ -289,7 +302,7 @@ bool USBUartComponent::loop() {
   // input_buffer_ has been fully consumed by the application, release its backing memory.
   if (this->usb_data_queue_.empty()) {
     for (auto *channel : this->channels_) {
-      if (channel->destroying_.load() && channel->input_buffer_.is_empty()) {
+      if (channel->destroying_.load() && !channel->held() && channel->input_buffer_.is_empty()) {
         channel->input_buffer_.free_buffer();
         channel->destroying_.store(false);
       }
@@ -443,7 +456,7 @@ void USBUartTypeCdcAcm::on_connected() {
     return;
   }
   ESP_LOGD(TAG, "Found %zu CDC-ACM devices", cdc_devs.size());
-  // A driver may address a port by its place on the chip
+  // Numbered before the filter drops any: a driver may address a port by its place on the chip
   for (size_t port = 0; port != cdc_devs.size(); port++)
     cdc_devs[port].device_port = port;
   if (this->channels_.empty())
@@ -466,6 +479,8 @@ void USBUartTypeCdcAcm::on_connected() {
     channel->destroying_.store(false);
     channel->cdc_dev_ = cdc_devs[i++];
     channel->initialised_.store(true);
+    if (channel->connection_callback_)
+      channel->connection_callback_(true);
     // Claim the communication (interrupt) interface so CDC class requests are accepted
     // by the device. Some CDC ACM implementations (e.g. EFR32 NCP) require this before
     // they enable data flow on the bulk endpoints.
@@ -550,12 +565,14 @@ void USBUartTypeCdcAcm::on_disconnected() {
       }
     }
     channel->initialised_.store(false);
+    if (channel->connection_callback_)
+      channel->connection_callback_(false);
     // Signal loop() to free the RX buffer once usb_data_queue_ and input_buffer_ are drained.
     channel->destroying_.store(true);
     // The descriptors these point into are freed with the device
     channel->cdc_dev_ = {};
-    channel->dtr_ = false;
-    channel->rts_ = false;
+    channel->dtr_ = channel->dtr_on_connect_;
+    channel->rts_ = channel->rts_on_connect_;
   }
 }
 
@@ -607,26 +624,6 @@ void USBUartTypeCdcAcm::modem_control_transfer(USBUartChannelBase *channel) {
   ESP_LOGD(TAG, "SET_CONTROL_LINE_STATE: DTR=%s RTS=%s", ONOFF(channel->dtr_), ONOFF(channel->rts_));
   this->config_transfer_(CDC_REQUEST_TYPE, CDC_SET_CONTROL_LINE_STATE, value,
                          channel->cdc_dev_.interrupt_interface_number);
-}
-
-void USBUartChannelBase::set_interface_description_(const usb_str_desc_t *desc) {
-  char text[usb_host::DESC_STRING_BUF_SIZE];
-  if (desc == nullptr || !usb_host::copy_descriptor_string(desc, text) || text[0] == '\0')
-    return;
-  const size_t size = strlen(text) + 1;
-  RAMAllocator<char> allocator(RAMAllocator<char>::ALLOC_EXTERNAL);
-  this->interface_description_ = allocator.allocate(size);
-  if (this->interface_description_ != nullptr)
-    memcpy(this->interface_description_, text, size);
-}
-
-void USBUartChannelBase::clear_interface_description_() {
-  this->description_read_ = false;
-  if (this->interface_description_ == nullptr)
-    return;
-  RAMAllocator<char> allocator(RAMAllocator<char>::ALLOC_EXTERNAL);
-  allocator.deallocate(this->interface_description_, strlen(this->interface_description_) + 1);
-  this->interface_description_ = nullptr;
 }
 
 void USBUartComponent::enable_channels() {
@@ -692,14 +689,12 @@ void USBUartComponent::config_transfer_(uint8_t type, uint8_t request, uint16_t 
         if (!status.success) {
           ESP_LOGW(TAG, "Config control transfer failed: %s", esp_err_to_name(status.error_code));
         } else {
-          // The buffer and its length both start with the setup packet
-          const uint8_t *payload = status.data + usb_host::SETUP_PACKET_SIZE;
-          const size_t received =
-              status.data_len > usb_host::SETUP_PACKET_SIZE ? status.data_len - usb_host::SETUP_PACKET_SIZE : 0;
+          // usb_host has already taken the setup packet off
+          const size_t received = status.data_len;
           if (this->cfg_read_dest_ == nullptr) {
-            memcpy(this->cfg_response_, payload, std::min(received, sizeof(this->cfg_response_)));
+            memcpy(this->cfg_response_, status.data, std::min(received, sizeof(this->cfg_response_)));
           } else if (received == this->cfg_read_len_) {
-            memcpy(this->cfg_read_dest_, payload, received);
+            memcpy(this->cfg_read_dest_, status.data, received);
           } else {
             ESP_LOGW(TAG, "Config read returned %zu of %zu bytes", received, this->cfg_read_len_);
             this->cfg_ok_ = false;
@@ -762,12 +757,6 @@ bool USBUartComponent::run_config_machine_() {
       // otherwise, leave the already-working channel as it was.
       if (init)
         channel->initialised_.store(false);
-    } else if (!this->cfg_ok_) {
-      // For CDC ACM devices: some firmware (like Marlin LPC176x) STALLs or ignores
-      // optional CDC class requests (such as SET_LINE_CODING / SET_CONTROL_LINE_STATE).
-      // Do not abort or disable the channel on a rejected CDC class request.
-      ESP_LOGW(TAG, "CDC config step %d was rejected by device, continuing anyway", this->cfg_step_ - 1);
-      this->cfg_ok_ = true;
     } else if (this->cfg_mode_ == ConfigMode::CONFIG_MODE_MODEM) {
       // A single transfer, so only the first step issues one
       if (this->cfg_step_ == 0) {
@@ -827,6 +816,26 @@ bool USBUartComponent::run_config_machine_() {
   return true;
 }
 
+void USBUartChannelBase::set_interface_description_(const usb_str_desc_t *desc) {
+  char text[usb_host::DESC_STRING_BUF_SIZE];
+  if (desc == nullptr || !usb_host::copy_descriptor_string(desc, text) || text[0] == '\0')
+    return;
+  const size_t size = strlen(text) + 1;
+  RAMAllocator<char> allocator(RAMAllocator<char>::ALLOC_EXTERNAL);
+  this->interface_description_ = allocator.allocate(size);
+  if (this->interface_description_ != nullptr)
+    memcpy(this->interface_description_, text, size);
+}
+
+void USBUartChannelBase::clear_interface_description_() {
+  this->description_read_ = false;
+  if (this->interface_description_ == nullptr)
+    return;
+  RAMAllocator<char> allocator(RAMAllocator<char>::ALLOC_EXTERNAL);
+  allocator.deallocate(this->interface_description_, strlen(this->interface_description_) + 1);
+  this->interface_description_ = nullptr;
+}
+
 LineStopBits USBUartChannelBase::line_stop_bits_() const {
   switch (this->stop_bits_) {
     case UART_CONFIG_STOP_BITS_1_5:
@@ -862,13 +871,17 @@ void USBUartChannelBase::load_settings(bool /*dump_config*/) {
 bool USBUartChannelBase::set_modem_control(bool dtr, bool rts) {
   if (!this->initialised_.load() || this->parent_ == nullptr)
     return false;
+  const bool pins = (!dtr || this->has_dtr_) && (!rts || this->has_rts_);
+  dtr = dtr && this->has_dtr_;
+  rts = rts && this->has_rts_;
   const bool changed = dtr != this->dtr_ || rts != this->rts_;
   this->dtr_ = dtr;
   this->rts_ = rts;
+  this->rts_by_flow_ = false;
   // Nothing to send when the request matches the previous one
   if (changed)
     this->parent_->apply_modem_control(this);
-  return true;
+  return pins;
 }
 
 
@@ -965,11 +978,55 @@ constexpr DefaultType DEFAULT_TYPES[] = {
 };
 }  // namespace
 
+static USBUartComponent *make_cdc_acm(USBUartClient *client, usb_host::UsbDevice *dev) {
+  return new USBUartTypeCdcAcm(client, dev);
+}
+
 USBUartClient::USBUartClient(uint16_t vid, uint16_t pid) : usb_host::USBClient(vid, pid) {
   // Any device with a CDC ACM communication interface (class 02/02), and the vendor adapters
   this->add_class_match(0x02, 0x02);
   for (const auto &t : DEFAULT_TYPES)
     this->add_vendor_match(t.vid, t.pid);
+  this->drivers_[static_cast<uint8_t>(UartType::CDC_ACM)] = make_cdc_acm;
+}
+
+void USBUartClient::register_driver(UartType type, USBUartDriverFactory factory) {
+  const auto index = static_cast<uint8_t>(type);
+  this->drivers_[index] = factory;
+  note_registration(&USBUartClient::undo_driver_, this, reinterpret_cast<void *>(static_cast<uintptr_t>(index)),
+                    reinterpret_cast<void *>(factory));
+  if (App.is_setup_complete() && this->host_ != nullptr)
+    this->host_->forget_declined(this);
+}
+
+bool USBUartClient::retire_driver(UartType type) {
+  const auto index = static_cast<uint8_t>(type);
+  if (this->drivers_[index] != nullptr) {
+    this->drivers_[index] = nullptr;
+    for (size_t i = this->adapters_.size(); i > 0; i--) {
+      USBUartComponent *adapter = this->adapters_[i - 1];
+      if (adapter->type_ == type)
+        adapter->disconnect();
+    }
+  }
+  for (auto *adapter : this->adapters_) {
+    if (adapter->type_ == type)
+      return false;
+  }
+  return true;
+}
+
+void USBUartClient::undo_driver_(void *target, void *type, void *factory) {
+  auto *self = static_cast<USBUartClient *>(target);
+  const auto index = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(type));
+  if (reinterpret_cast<void *>(self->drivers_[index]) != factory)
+    return;
+  self->drivers_[index] = nullptr;
+  for (size_t i = self->adapters_.size(); i > 0; i--) {
+    USBUartComponent *adapter = self->adapters_[i - 1];
+    if (static_cast<uint8_t>(adapter->type_) == index)
+      adapter->disconnect();
+  }
 }
 
 void USBUartClient::loop() {
@@ -979,7 +1036,8 @@ void USBUartClient::loop() {
   // A YAML entry's channel of a gone adapter: its RX buffer goes once the application read it
   for (auto &entry : this->entries_) {
     for (auto *channel : entry.channels) {
-      if (channel->destroying_.load() && channel->get_parent() == nullptr && channel->input_buffer_.is_empty()) {
+      if (channel->destroying_.load() && !channel->held() && channel->get_parent() == nullptr &&
+          channel->input_buffer_.is_empty()) {
         channel->input_buffer_.free_buffer();
         channel->destroying_.store(false);
       }
@@ -996,6 +1054,26 @@ void USBUartClient::dump_config() {
     ESP_LOGCONFIG(TAG, "  Entry %04X:%04X, %u channels", entry.vid, entry.pid,
                   static_cast<unsigned>(entry.channels.size()));
   }
+}
+
+uint32_t USBUartClient::skipped_endpoints_(const usb_device_desc_t *desc, const usb_config_desc_t *config,
+                                           const usb_intf_desc_t *alt) const {
+  if (alt->bInterfaceClass != USB_CLASS_COMM)
+    return 0;
+  for (const auto &entry : this->entries_) {
+    if ((entry.vid != 0 && entry.vid != desc->idVendor) || (entry.pid != 0 && entry.pid != desc->idProduct))
+      continue;
+    for (const auto *channel : entry.channels) {
+      if (entry.claim_comm_interface && channel->claim_notification_ep_)
+        return 0;
+    }
+  }
+  uint32_t skip = 0;
+  usb_host::for_each_alt_endpoint(config, alt, [&skip](const usb_ep_desc_t *ep) {
+    if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_INT)
+      skip |= usb_host::endpoint_bit(ep);
+  });
+  return skip;
 }
 
 USBUartEntry *USBUartClient::find_entry_(uint16_t vid, uint16_t pid) {
@@ -1026,43 +1104,36 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
         type = t.type;
     }
   }
-  USBUartComponent *adapter = nullptr;
-  // NOLINTBEGIN: deleted in free_device_context
-  switch (type) {
-    case UartType::CH34X:
-      adapter = new USBUartTypeCH34X(this, &dev);
-      break;
-    case UartType::CH934X:
-      adapter = new USBUartTypeCH934X(this, &dev);
-      break;
-    case UartType::CP210X:
-      adapter = new USBUartTypeCP210X(this, &dev);
-      break;
-    case UartType::FT23XX:
-      adapter = new USBUartTypeFT23XX(this, &dev);
-      break;
-    case UartType::PL2303:
-      adapter = new USBUartTypePL2303(this, &dev);
-      break;
-    default:
-      adapter = new USBUartTypeCdcAcm(this, &dev);
-      break;
+  const USBUartDriverFactory factory = this->drivers_[static_cast<uint8_t>(type)];
+  if (factory == nullptr) {
+    ESP_LOGI(TAG, "Adapter %04X:%04X declined: its driver is not loaded", vid, pid);
+    this->close_device(dev);
+    return;
   }
-  // NOLINTEND
+  USBUartComponent *adapter = factory(this, &dev);
+  adapter->type_ = type;
   if (entry != nullptr) {
     for (auto *channel : entry->channels) {
       channel->set_parent(adapter);
       adapter->channels_.push_back(channel);
     }
-    if (type == UartType::CH934X) {
-      static_cast<USBUartTypeCH934X *>(adapter)->set_init_lanes(entry->init_lanes);
-    } else if (type != UartType::CH34X && !entry->claim_comm_interface) {
-      static_cast<USBUartTypeCdcAcm *>(adapter)->set_claim_comm_interface(false);
-    }
+    adapter->set_init_lanes(entry->init_lanes);
+    if (!entry->claim_comm_interface)
+      adapter->set_claim_comm_interface(false);
   }
   dev.context = adapter;
   this->adapters_.push_back(adapter);
   adapter->on_connected();  // on failure the adapter is closed again (on_device_disconnected follows)
+#ifdef USE_PACKAGE_MANAGER
+  for (auto *channel : adapter->channels_) {
+    if (!adapter->own_channels_ || !channel->is_connected())
+      continue;
+    snprintf(channel->port_name_, sizeof(channel->port_name_), "usb_%04x_%04x_%u", vid, pid,
+             channel->get_interface_number());
+    channel->port_id_ = package_manager::IdEntry{channel->port_name_, channel, UART_PORT_ID_TYPE};
+    package_manager::register_ids(channel, &channel->port_id_, 1);
+  }
+#endif
   this->read_next_interface_string_();
 }
 
@@ -1096,6 +1167,10 @@ void USBUartClient::on_device_disconnected(usb_host::UsbDevice &dev) {
   if (adapter == nullptr)
     return;
   adapter->connected_ = false;
+#ifdef USE_PACKAGE_MANAGER
+  for (auto *channel : adapter->channels_)
+    package_manager::unregister_ids(channel);
+#endif
   adapter->on_disconnected();
   for (auto *channel : adapter->channels_) {
     if (channel == this->string_channel_)
@@ -1103,6 +1178,17 @@ void USBUartClient::on_device_disconnected(usb_host::UsbDevice &dev) {
     channel->clear_interface_description_();
   }
   this->adapters_.erase(std::remove(this->adapters_.begin(), this->adapters_.end(), adapter), this->adapters_.end());
+}
+
+bool USBUartClient::device_busy_(const usb_host::UsbDevice &dev) const {
+  const auto *adapter = static_cast<const USBUartComponent *>(dev.context);
+  if (adapter == nullptr)
+    return false;
+  for (const auto *channel : adapter->channels_) {
+    if (channel->held())
+      return true;
+  }
+  return false;
 }
 
 void USBUartClient::free_device_context(usb_host::UsbDevice &dev) {

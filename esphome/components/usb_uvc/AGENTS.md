@@ -16,4 +16,11 @@ Rules:
   main loop.
 - Streams start on request and return to `StreamState::IDLE` when stopped; keep stream buffers tied to the stream's
   lifetime.
+- `UvcCamera` takes the second place in `camera::Camera` (`Camera(true)`), beside a CSI camera; it never changes or
+  limits the CSI camera. Official ESPHome allows one camera because it has no USB camera.
+- One camera delivers one format at a time: its H.264 stream pauses while a JPEG picture or stream of the same camera is
+  asked for; the size shown before comes back after (`jpeg_pick_`, `raw_pick_`).
+- `show_on_canvas(camera, on, canvas)`: without a canvas the display's full screen canvas, with one that embedded canvas
+  (`video_output_canvas`; the Camera page, the Messenger's preview): MJPEG scaled through the scanout layer, YUY2 / UYVY
+  as the camera's own buffer (`VideoOutput::show_raw_on`, held until drawn); the full screen canvas takes MJPEG only.
 - Isochronous bandwidth is the scarce resource: request the camera's real need, never the largest alternate setting.

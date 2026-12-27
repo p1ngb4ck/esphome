@@ -8,11 +8,15 @@
 #include "esphome/core/string_ref.h"
 #include "esphome/components/uart/uart_component.h"
 #include "esphome/components/usb_host/usb_host.h"
+#ifdef USE_PACKAGE_MANAGER
+#include "esphome/components/package_manager/ids.h"
+#endif
 #include "esphome/core/lock_free_queue.h"
 #include "esphome/core/event_pool.h"
 #include "esphome/core/log.h"
 #include <array>
 #include <atomic>
+#include <functional>
 
 namespace esphome::usb_uart {
 
@@ -51,54 +55,6 @@ struct CdcEps {
   // drivers whose ports are separate interfaces use the interface number
   uint8_t device_port{0};
 };
-
-enum CH34xChipType : uint8_t {
-  CHIP_CH342F = 0,
-  CHIP_CH342K,
-  CHIP_CH343GP,
-  CHIP_CH343G_AUTOBAUD,
-  CHIP_CH343K,
-  CHIP_CH343J,
-  CHIP_CH344L,
-  CHIP_CH344L_V2,
-  CHIP_CH344Q,
-  CHIP_CH347TF,
-  CHIP_CH9101UH,
-  CHIP_CH9101RY,
-  CHIP_CH9102F,
-  CHIP_CH9102X,
-  CHIP_CH9103M,
-  CHIP_CH9104L,
-  CHIP_CH340B,
-  CHIP_CH339W,
-  CHIP_CH9111L_M0,
-  CHIP_CH9111L_M1,
-  CHIP_CH9114L,
-  CHIP_CH9114W,
-  CHIP_CH9114F,
-  CHIP_CH346C_M0,
-  CHIP_CH346C_M1,
-  CHIP_CH346C_M2,
-  CHIP_UNKNOWN = 0xFF,
-};
-
-struct Ch934xEps {
-  const usb_ep_desc_t *in_ep{nullptr};
-  const usb_ep_desc_t *out_ep{nullptr};
-  const usb_ep_desc_t *ep_cmd_read{nullptr};
-  const usb_ep_desc_t *ep_cmd_write{nullptr};
-  uint8_t data_interface{0};
-};
-
-// clang-format off
-enum CH934xChipType : uint8_t {
-  CHIP_CH9344L = 0,
-  CHIP_CH9344Q,
-  CHIP_CH348L,
-  CHIP_CH348Q,
-  CHIP_CH934X_UNKNOWN = 0xFF,
-};
-// clang-format on
 
 // 1 and 2 are the stop bit count the uart component uses, so a count set through the
 // UARTComponent API (as serial_proxy does) means the same here. 1.5 has no count.
@@ -146,30 +102,38 @@ class RingBuffer {
   void free_buffer() {
     delete[] this->buffer_;
     this->buffer_ = nullptr;
-    this->read_pos_ = this->insert_pos_ = 0;
+    this->clear();
   }
   bool has_buffer() const { return this->buffer_ != nullptr; }
-  bool is_empty() const { return this->buffer_ == nullptr || this->read_pos_ == this->insert_pos_; }
+  bool is_empty() const {
+    return this->buffer_ == nullptr ||
+           this->read_pos_.load(std::memory_order_relaxed) == this->insert_pos_.load(std::memory_order_acquire);
+  }
   size_t get_available() const {
     if (this->buffer_ == nullptr)
       return 0;
-    return (this->insert_pos_ + this->buffer_size_ - this->read_pos_) % this->buffer_size_;
+    return (this->insert_pos_.load(std::memory_order_acquire) + this->buffer_size_ -
+            this->read_pos_.load(std::memory_order_acquire)) %
+           this->buffer_size_;
   };
   size_t get_free_space() const {
     if (this->buffer_ == nullptr)
       return 0;
     return this->buffer_size_ - 1 - this->get_available();
   }
-  uint8_t peek() const { return this->buffer_[this->read_pos_]; }
+  uint8_t peek() const { return this->buffer_[this->read_pos_.load(std::memory_order_relaxed)]; }
   void push(uint8_t item);
   void push(const uint8_t *data, size_t len);
   uint8_t pop();
   size_t pop(uint8_t *data, size_t len);
-  void clear() { this->read_pos_ = this->insert_pos_ = 0; }
+  void clear() {
+    this->read_pos_.store(0, std::memory_order_relaxed);
+    this->insert_pos_.store(0, std::memory_order_release);
+  }
 
  protected:
-  uint16_t insert_pos_ = 0;
-  uint16_t read_pos_ = 0;
+  std::atomic<uint16_t> insert_pos_{0};
+  std::atomic<uint16_t> read_pos_{0};
   uint16_t buffer_size_;
   uint8_t *buffer_;
 };
@@ -299,6 +263,9 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   bool read_array(uint8_t *data, size_t len) override;
   size_t available() override { return this->input_buffer_.get_available(); }
   bool is_connected() override { return this->initialised_.load(); }
+  bool hold() override;
+  void release() override;
+  bool held() const { return this->holders_.load(std::memory_order_acquire) != 0; }
   uart::UARTFlushResult flush() override;
   // Re-apply the current line settings (baud, parity, etc) to this already-open channel.
   void load_settings(bool dump_config) override;
@@ -323,6 +290,16 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
         Callback<void()>::fits_inline<F>(),
         "pass a non-mutable lambda capturing at most one pointer, such as [this]; keep other state in members");
     this->rx_callback_ = Callback<void()>::create(std::forward<F>(callback));
+    note_registration(&USBUartChannelBase::undo_callback_, this, nullptr, nullptr);
+  }
+  void set_connection_callback(std::function<void(bool)> cb) {
+    this->connection_callback_ = std::move(cb);
+    note_registration(&USBUartChannelBase::undo_callback_, this, nullptr, nullptr);
+  }
+  static void undo_callback_(void *target, void *, void *) {
+    auto *self = static_cast<USBUartChannelBase *>(target);
+    self->rx_callback_ = Callback<void()>{};
+    self->connection_callback_ = nullptr;
   }
 
   /// Register a callback for the end of each run that sends this channel's line settings:
@@ -360,12 +337,14 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
     return this->interface_description_ != nullptr ? this->interface_description_ : "";
   }
 
-  /// Store DTR/RTS and send them to the device. False when not connected.
+  /// Store and send DTR/RTS. False: not connected, or a line set on has no pin
   bool set_modem_control(bool dtr, bool rts);
-  void set_dtr(bool dtr) { this->dtr_ = dtr; }
-  void set_rts(bool rts) { this->rts_ = rts; }
+  void set_dtr(bool dtr) { this->dtr_ = this->dtr_on_connect_ = dtr; }
+  void set_rts(bool rts) { this->rts_ = this->rts_on_connect_ = rts; }
   bool get_dtr() const { return this->dtr_; }
   bool get_rts() const { return this->rts_; }
+  bool has_dtr() const { return this->has_dtr_; }
+  bool has_rts() const { return this->has_rts_; }
 
  protected:
   // Not directly instantiable; construct a concrete channel type instead.
@@ -389,6 +368,7 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   // before push() can fail, preventing a pool slot leak.
   EventPool<UsbOutputChunk, USB_OUTPUT_CHUNK_COUNT - 1> output_pool_;
   Callback<void()> rx_callback_{};
+  std::function<void(bool)> connection_callback_{};
   LazyCallbackManager<void(bool)> settings_applied_callback_;
   CdcEps cdc_dev_{};
   StringRef debug_prefix_{};
@@ -396,6 +376,10 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
 #ifdef UART_DEBUGGER_ADD_SETTINGS
   bool debug_add_settings_{false};
 #endif
+#endif
+#ifdef USE_PACKAGE_MANAGER
+  package_manager::IdEntry port_id_{};
+  char port_name_[20]{};
 #endif
   // 4-byte fields
   uint32_t flush_timeout_ms_{100};
@@ -405,13 +389,20 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   std::atomic<bool> output_started_{true};
   std::atomic<bool> initialised_{false};
   std::atomic<bool> destroying_{false};
+  std::atomic<uint8_t> holders_{0};
   const uint8_t index_;
   bool debug_{};
   bool dummy_receiver_{};
   bool claim_notification_ep_{false};
-  // Default to false (inactive) on initial connection
-  bool dtr_{false};
-  bool rts_{false};
+  // Asserted whenever a device connects, as a host driver does when it opens the port
+  bool dtr_{true};
+  bool rts_{true};
+  bool dtr_on_connect_{true};
+  bool rts_on_connect_{true};
+  bool has_dtr_{true};
+  bool has_rts_{true};
+  // Flow control turned RTS on, not set_modem_control()
+  bool rts_by_flow_{false};
   // Line settings or DTR/RTS changed while the config machine was busy; sent once it is idle
   bool reload_pending_{false};
   bool modem_pending_{false};
@@ -428,6 +419,9 @@ class USBUartChannel final : public USBUartChannelBase {
 
 /// The serial adapter types; an adapter without a YAML entry gets its type from its vid:pid, else CDC ACM.
 enum class UartType : uint8_t { CDC_ACM, CH34X, CH934X, CP210X, FT23XX, PL2303 };
+static constexpr uint8_t USB_UART_TYPE_COUNT = static_cast<uint8_t>(UartType::PL2303) + 1;
+
+using USBUartDriverFactory = USBUartComponent *(*) (USBUartClient *client, usb_host::UsbDevice *dev);
 
 /// An optional YAML entry: an adapter it names (vid / pid) gets its type and its channels (with ids that
 /// consumers bind by uart_id).
@@ -445,6 +439,7 @@ struct USBUartEntry {
 // for this device are behind the same names the type drivers have always used (transfer_in, disconnect ...).
 class USBUartComponent {
   friend class USBUartClient;
+  friend class USBUartChannelBase;
 
  public:
   USBUartComponent(USBUartClient *client, usb_host::UsbDevice *dev);
@@ -456,6 +451,8 @@ class USBUartComponent {
 
   virtual void start_input(USBUartChannelBase *channel);
   void start_output(USBUartChannelBase *channel);
+  virtual void set_init_lanes(uint8_t lanes) {}
+  virtual void set_claim_comm_interface(bool claim) {}
 
   // Begin configuring all channels (full initialisation). Called from on_connected().
   virtual void enable_channels();
@@ -537,6 +534,7 @@ class USBUartComponent {
   uint16_t pid_;
   bool connected_{true};
   bool own_channels_{false};  // made by add_default_channels_(), deleted with the adapter
+  UartType type_{UartType::CDC_ACM};
 
   std::vector<USBUartChannelBase *> channels_{};
 
@@ -559,7 +557,7 @@ class USBUartComponent {
 class USBUartTypeCdcAcm : public USBUartComponent {
  public:
   USBUartTypeCdcAcm(USBUartClient *client, usb_host::UsbDevice *dev) : USBUartComponent(client, dev) {}
-  void set_claim_comm_interface(bool claim) { this->claim_comm_interface_ = claim; }
+  void set_claim_comm_interface(bool claim) override { this->claim_comm_interface_ = claim; }
 
  protected:
   virtual std::vector<CdcEps> parse_descriptors(usb_device_handle_t dev_hdl);
@@ -570,168 +568,6 @@ class USBUartTypeCdcAcm : public USBUartComponent {
   // Each claimed interface pins one host hardware channel per endpoint; skipping
   // the comm (interrupt) interface frees one on channel-poor hosts (ESP32-S3: 8).
   bool claim_comm_interface_{true};
-};
-
-// The block GET_FLOW and SET_FLOW transfer, little-endian on the wire as in memory
-struct CP210xFlowBlock {
-  uint32_t control_handshake;
-  uint32_t flow_replace;
-  uint32_t xon_limit;
-  uint32_t xoff_limit;
-};
-
-class USBUartTypeCP210X : public USBUartTypeCdcAcm {
- public:
-  USBUartTypeCP210X(USBUartClient *client, usb_host::UsbDevice *dev) : USBUartTypeCdcAcm(client, dev) {}
-
- protected:
-  // Matches max_channels of the CP210X type in __init__.py
-  static constexpr uint8_t MAX_CHANNELS = 3;
-
-  std::vector<CdcEps> parse_descriptors(usb_device_handle_t dev_hdl) override;
-  bool config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok, const uint8_t *response) override;
-  void modem_control_transfer(USBUartChannelBase *channel) override;
-  bool config_device_step(uint8_t step, bool ok, const uint8_t *response) override;
-  void set_flow_transfer_(USBUartChannelBase *channel);
-
-  // The block last read for each channel, so a DTR/RTS change under RTS/CTS is a single SET_FLOW
-  std::array<CP210xFlowBlock, MAX_CHANNELS> flow_blocks_{};
-  // A CP2102N whose firmware has erratum E104
-  bool no_flow_control_{false};
-};
-class USBUartTypeCH34X : public USBUartTypeCdcAcm {
- public:
-  USBUartTypeCH34X(USBUartClient *client, usb_host::UsbDevice *dev) : USBUartTypeCdcAcm(client, dev) {
-    // ch34x doesn't use the interrupt endpoint, and we don't have endpoints to spare. The
-    // comm interface is left in place unclaimed: on the CDC-style chips it is still the
-    // interface a host binds, and so the one the port is identified by.
-    this->claim_comm_interface_ = false;
-  }
-  void dump_config() override;
-
- protected:
-  bool config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok, const uint8_t *response) override;
-  void modem_control_transfer(USBUartChannelBase *channel) override;
-  bool config_device_step(uint8_t step, bool ok, const uint8_t *response) override;
-
- private:
-  CH34xChipType chiptype_{CHIP_UNKNOWN};
-  const char *chip_name_{"unknown"};
-  uint8_t num_ports_{1};
-};
-
-class USBUartTypeCH934X : public USBUartComponent {
- public:
-  USBUartTypeCH934X(USBUartClient *client, usb_host::UsbDevice *dev) : USBUartComponent(client, dev) {}
-
-  void start_input(USBUartChannelBase *channel) override;
-  // Max number of channels initialised in parallel (one in-flight command write each).
-  // Set from codegen and capped at the usb_host transfer-request pool size.
-  void set_init_lanes(uint8_t lanes) { this->init_lanes_ = lanes; }
-
- protected:
-  void on_connected() override;
-  void on_disconnected() override;
-  // Chip detection + one-time device/channel register setup. The CH934x configures its
-  // ports via fire-and-forget bulk writes on a command endpoint (not control transfers),
-  // so all init work is done here once detection completes; config_step() only re-applies
-  // per-channel settings for load_settings().
-  bool config_device_step(uint8_t step, bool ok, const uint8_t *response) override;
-  bool config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok, const uint8_t *response) override;
-  // DTR and RTS as two command writes (not a control transfer); the second one's completion ends the step.
-  void modem_control_transfer(USBUartChannelBase *channel) override;
-
-  bool parse_descriptors_(usb_device_handle_t dev_hdl);
-  USBUartChannelBase *make_channel_(uint8_t index, uint16_t buffer_size) override;
-  // Build the idx-th init register write for a channel into a stack buffer. Stateless and
-  // deterministic, so the paced config machine can re-derive any write per round without
-  // storing them. Returns false when idx is past this chip's per-channel write count.
-  bool build_channel_write_(USBUartChannelBase *channel, uint8_t idx, uint8_t *buffer, uint8_t *len);
-  // Submit one init command write on the shared command endpoint as part of a paced round:
-  // records per-port failure, and the write that finishes the round releases the config
-  // machine (cfg_done_). Returns false if submission failed (no free transfer slot).
-  bool config_bulk_write_(USBUartChannelBase *channel, const uint8_t *data, uint16_t len);
-  // Wire the shared TX endpoint/routing, mark successfully-configured channels initialised,
-  // and start the RX/CMD readers. Runs once, after every channel's registers are written.
-  void finalize_init_();
-  uint8_t get_reg_address_(uint8_t portnum);
-
-  void start_rx_reader_();
-  bool demux_rx_data_(const uint8_t *data, size_t len);
-  void start_command_reader_();
-  void handle_command_data_(const uint8_t *data, size_t len);
-
-  Ch934xEps uart_host_dev_{};
-  CH934xChipType chiptype_{CHIP_CH934X_UNKNOWN};
-  uint8_t num_ports_{0};
-  uint8_t port_offset_{0};
-  std::atomic<bool> rx_running_{false};
-  std::atomic<bool> cmd_running_{false};
-
-  // Paced parallel init state (see config_device_step()).
-  uint8_t init_lanes_{1};                        // max channels configured in parallel per round
-  uint8_t channel_write_count_{0};               // register writes per channel for the detected chip
-  uint8_t init_group_start_{0};                  // first channel index of the current parallel group
-  uint8_t init_write_idx_{0};                    // write index within the current group's lockstep rounds
-  std::atomic<int> init_pending_{0};             // command writes still outstanding in the current round
-  std::atomic<uint8_t> init_failed_mask_{0};     // per-port failure bits (bit N = port N failed)
-  std::atomic<bool> init_device_failed_{false};  // a device-level init write failed
-};
-
-class CH934XChannel final : public USBUartChannelBase {
-  friend class USBUartTypeCH934X;
-
- public:
-  // TX header is 3 bytes: [port, len_lo, len_hi] — max data per packet is reduced accordingly
-  static constexpr size_t TX_HEADER_SIZE = 3;
-  static constexpr size_t TX_MAX_DATA = UsbOutputChunk::MAX_CHUNK_SIZE - TX_HEADER_SIZE;
-
-  CH934XChannel(uint8_t index, uint16_t buffer_size) : USBUartChannelBase(index, buffer_size) {}
-  void write_array(const uint8_t *data, size_t len) override;
-  uart::UARTFlushResult flush() override;
-
- protected:
-  USBUartChannelBase *tx_shared_channel_{nullptr};
-  uint8_t tx_port_byte_{0};
-};
-
-class USBUartTypeFT23XX : public USBUartTypeCdcAcm {
- public:
-  USBUartTypeFT23XX(USBUartClient *client, usb_host::UsbDevice *dev) : USBUartTypeCdcAcm(client, dev) {}
-
-  void start_input(USBUartChannelBase *channel) override;
-  void on_rx_overflow(USBUartChannelBase *channel) override;
-
- protected:
-  std::vector<CdcEps> parse_descriptors(usb_device_handle_t dev_hdl) override;
-  bool config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok, const uint8_t *response) override;
-  void modem_control_transfer(USBUartChannelBase *channel) override;
-
-  uint8_t chip_type_{255};
-};
-
-enum Pl2303ChipType : uint8_t {
-  PL2303_TYPE_H = 0,  // Legacy, max 1.2Mbaud
-  PL2303_TYPE_HX,     // max 6Mbaud, divisor encoding
-  PL2303_TYPE_TA,     // max 6Mbaud, alt divisor encoding
-  PL2303_TYPE_TB,     // max 12Mbaud, alt divisor encoding
-  PL2303_TYPE_HXD,    // max 12Mbaud, divisor encoding
-  PL2303_TYPE_HXN,    // G-series, max 12Mbaud, direct encoding only
-  PL2303_TYPE_UNKNOWN = 0xFF,
-};
-
-class USBUartTypePL2303 : public USBUartTypeCdcAcm {
-  friend class USBUartChannelBase;
-
- public:
-  USBUartTypePL2303(USBUartClient *client, usb_host::UsbDevice *dev) : USBUartTypeCdcAcm(client, dev) {}
-
- protected:
-  std::vector<CdcEps> parse_descriptors(usb_device_handle_t dev_hdl) override;
-  bool config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok, const uint8_t *response) override;
-  void modem_control_transfer(USBUartChannelBase *channel) override;
-
-  Pl2303ChipType chip_type_{PL2303_TYPE_UNKNOWN};
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -753,12 +589,18 @@ class USBUartClient : public usb_host::USBClient {
       this->add_vendor_match(vid, pid);  // routed here even when its class does not say serial
   }
   void add_entry_channel(USBUartChannelBase *channel) { this->entries_.back().channels.push_back(channel); }
+  void register_driver(UartType type, USBUartDriverFactory factory);
+  bool retire_driver(UartType type);
 
  protected:
+  static void undo_driver_(void *target, void *type, void *factory);
   bool accepts_more_devices_() const override { return true; }
+  uint32_t skipped_endpoints_(const usb_device_desc_t *desc, const usb_config_desc_t *config,
+                              const usb_intf_desc_t *alt) const override;
   void on_device_connected(usb_host::UsbDevice &dev) override;
   void on_device_disconnected(usb_host::UsbDevice &dev) override;
   void free_device_context(usb_host::UsbDevice &dev) override;
+  bool device_busy_(const usb_host::UsbDevice &dev) const override;
   void on_interface_string(uint8_t interface_number, const usb_str_desc_t *desc) override;
   void read_next_interface_string_();
 
@@ -767,8 +609,19 @@ class USBUartClient : public usb_host::USBClient {
 
   std::vector<USBUartEntry> entries_{};
   std::vector<USBUartComponent *> adapters_{};
+  USBUartDriverFactory drivers_[USB_UART_TYPE_COUNT]{};
   USBUartChannelBase *string_channel_{nullptr};
   bool string_busy_{false};
+};
+
+class USBUartDriverLink : public Component {
+ public:
+  USBUartDriverLink(USBUartClient *client, UartType type) : client_(client), type_(type) {}
+  bool teardown() override { return registration_hook == nullptr || this->client_->retire_driver(this->type_); }
+
+ protected:
+  USBUartClient *client_;
+  UartType type_;
 };
 
 }  // namespace esphome::usb_uart

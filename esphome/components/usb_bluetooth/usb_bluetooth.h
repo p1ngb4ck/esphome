@@ -5,13 +5,28 @@
 
 #include "esphome/components/usb_host/usb_host.h"
 #include "esphome/core/component.h"
+#ifdef USE_USB_BLUETOOTH_C6_OFFLOAD
+#include "esphome/components/bt_offload/tunnel.h"
+#endif
+#ifdef USE_USB_BLUETOOTH_HCI_SPLIT
+#include "esphome/components/bt_hci_split/hci_split.h"
+#endif
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <vector>
 
+#ifdef USE_STORAGE_WORKER
+#include "esphome/components/storage/storage.h"
+#include "esphome/components/storage/storage_worker.h"
+#endif
+
 namespace esphome::usb_bluetooth {
+
+#ifdef USE_USB_BLUETOOTH_C6_OFFLOAD
+namespace c6_offload = bt_offload::tunnel;
+#endif
 
 // A USB Bluetooth dongle as a usb_host client (Bluetooth Core Specification, USB transport):
 // HCI commands as class requests on endpoint 0, events on the interrupt IN endpoint, ACL data
@@ -37,6 +52,9 @@ class USBBluetooth : public usb_host::USBClient {
 
   /// An HCI command: opcode (little endian), parameter length, parameters.
   bool send_command(const uint8_t *packet, size_t len);
+#ifdef USE_USB_BLUETOOTH_C6_OFFLOAD
+  ~USBBluetooth();
+#endif
 
   /// The controller's manufacturer (Bluetooth SIG company identifier), once it is probed.
   uint16_t manufacturer() const { return this->manufacturer_; }
@@ -45,17 +63,28 @@ class USBBluetooth : public usb_host::USBClient {
   void add_realtek_firmware(uint16_t lmp_subver, uint8_t rom_version, const uint8_t *data, size_t length) {
     this->realtek_images_.push_back({lmp_subver, rom_version, data, length});
   }
+  void set_firmware_file(const char *path) { this->firmware_file_ = path; }
+  void set_firmware_config_file(const char *path) { this->firmware_config_file_ = path; }
+  bool teardown() override;
+#ifdef USE_USB_BLUETOOTH_HCI_SPLIT
+  void setup() override;
+#endif
 
 #ifdef USE_USB_BLUETOOTH_H4
   // Bluedroid's transport operations; its HCI task calls these.
   void hci_send(uint8_t *data, uint16_t len);
   bool hci_send_available();
+  bool hci_write(const uint8_t *data, uint16_t len);
+#endif
+#ifdef USE_USB_BLUETOOTH_C6_OFFLOAD
+  void resume_held();
 #endif
 
  protected:
   static constexpr uint8_t HCI_CLASS = 0xE0;
   static constexpr size_t EVENT_MAX = 2 + 255;
   static constexpr size_t ACL_MAX = 4 + 1021;
+  static constexpr size_t ACL_REST = 512;
 
   void on_connected() override;
   void on_disconnected() override;
@@ -74,6 +103,12 @@ class USBBluetooth : public usb_host::USBClient {
   void probe_start_();
   void probe_identity_();
   void realtek_();
+  void realtek_load_(uint8_t step);
+  void realtek_stat_done_(bool ok);
+  void realtek_read_next_();
+  void realtek_read_done_(bool ok);
+  void realtek_file_done_(bool ok);
+  void realtek_free_();
   void download_fragment_(uint32_t i);
   void probe_done_(bool ok);
   // USB task: a command or ACL transfer finished.
@@ -84,10 +119,15 @@ class USBBluetooth : public usb_host::USBClient {
 #ifdef USE_USB_BLUETOOTH_H4
   bool send_acl_(const uint8_t *data, size_t len);
   // USB task: an H4 packet from the dongle to the host stack.
-  void to_stack_(uint8_t *h4, size_t len);
+  bool to_stack_(uint8_t *h4, size_t len);
+  bool feed_acl_(const uint8_t *in, size_t count);
 #endif
 #ifdef USE_USB_BLUETOOTH_HCI_SPLIT
   void start_split_();
+  void release_ble_wait_();
+#endif
+#ifdef USE_USB_BLUETOOTH_C6_OFFLOAD
+  void start_c6_();
 #endif
 
   uint8_t intf_{0xFF};
@@ -126,6 +166,24 @@ class USBBluetooth : public usb_host::USBClient {
     size_t length;
   };
   std::vector<RealtekImage> realtek_images_{};
+  const char *firmware_file_{""};
+  const char *firmware_config_file_{""};
+  uint8_t *rtl_file_[2]{nullptr, nullptr};
+  size_t rtl_file_size_[2]{0, 0};
+  uint8_t *rtl_image_{nullptr};
+  RealtekImage rtl_loaded_{};
+  bool rtl_reading_{false};
+  bool rtl_again_{false};
+  uint8_t rtl_step_{0};
+  uint32_t rtl_generation_{0};
+#ifdef USE_STORAGE_WORKER
+  storage::StreamHandle rtl_stream_{};
+  storage::FileStat *rtl_stat_{nullptr};
+  storage::PathStorage *rtl_storage_{nullptr};
+  const char *rtl_relative_{nullptr};
+  size_t rtl_read_{0};
+  size_t rtl_chunk_{0};
+#endif
 
   // Probe, main loop.
   uint16_t pending_opcode_{0};
@@ -133,6 +191,41 @@ class USBBluetooth : public usb_host::USBClient {
   uint16_t manufacturer_{0};
   uint16_t lmp_subver_{0};
   const RealtekImage *download_{nullptr};
+
+#ifdef USE_USB_BLUETOOTH_C6_OFFLOAD
+  class TunnelLink : public bt_offload::tunnel::Controller {
+   public:
+    explicit TunnelLink(USBBluetooth *dongle) : dongle_(dongle) {}
+    bool send_available() override { return this->dongle_->hci_send_available(); }
+    bool write(const uint8_t *h4, uint16_t len) override { return this->dongle_->hci_write(h4, len); }
+    void resume() override { this->dongle_->resume_held(); }
+
+   protected:
+    USBBluetooth *dongle_;
+  };
+  std::atomic<bool> held_event_{false};
+  std::atomic<bool> held_acl_{false};
+  size_t held_event_len_{0};
+  size_t held_acl_len_{0};
+  uint8_t *acl_rest_{nullptr};
+  size_t acl_rest_len_{0};
+  TunnelLink tunnel_link_{this};
+  std::atomic<bool> c6_mode_{false};
+#endif
+#ifdef USE_USB_BLUETOOTH_HCI_SPLIT
+  class SplitLink final : public bt_hci_split::BrLink {
+   public:
+    explicit SplitLink(USBBluetooth *dongle) : dongle_(dongle) {}
+    void hci_send(uint8_t *data, uint16_t len) override { this->dongle_->hci_send(data, len); }
+    bool hci_send_available() override { return this->dongle_->hci_send_available(); }
+    uint16_t manufacturer() const override { return this->dongle_->manufacturer(); }
+
+   protected:
+    USBBluetooth *dongle_;
+  };
+  SplitLink split_link_{this};
+  bool ble_wait_set_{false};
+#endif
 };
 
 }  // namespace esphome::usb_bluetooth

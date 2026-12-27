@@ -62,8 +62,7 @@ void UVCClient::loop() {
                  cam->n_bad.exchange(0), cam->n_busy.exchange(0));
         cam->stats_since = now;
       }
-      for (auto &cb : this->frame_callbacks_)
-        cb(static_cast<uint8_t>(cam->dev->addr), data, cam->ready_len, info);
+      this->frame_callbacks_.call(static_cast<uint8_t>(cam->dev->addr), data, cam->ready_len, info);
       if (!cam->held)
         cam->ready.store(false, std::memory_order_release);
     }
@@ -92,6 +91,24 @@ void UVCClient::loop() {
     }
   }
   usb_host::USBClient::loop();
+}
+
+bool UVCClient::teardown() {
+#ifdef USE_UVC_VIDEO_OUTPUT
+  if (this->output_ != nullptr) {
+    this->output_camera_ = 0;
+    this->output_->loop();
+    if (this->holds_()) {
+      if (this->canvas_->busy())
+        return false;
+      this->canvas_->close();
+      if (this->holds_())
+        return false;
+    }
+    this->canvas_ = nullptr;
+  }
+#endif
+  return usb_host::USBClient::teardown();
 }
 
 UVCClient::Camera *UVCClient::find_(uint8_t camera) const {
@@ -352,7 +369,7 @@ int UVCClient::best_frame_(const Camera &cam) const {
     const uint32_t fps = interval != 0 ? (10000000u + interval - 1) / interval : 0;
     if (f.format == UvcFormat::MJPEG && (this->req_width_ == 0 || f.width == this->req_width_) &&
         (this->req_height_ == 0 || f.height == this->req_height_) &&
-        this->output_->fits(f.width, f.height, fps, true, this) &&
+        this->output_->fits_screen(f.width, f.height, fps, true) &&
         (pick < 0 || static_cast<uint32_t>(f.width) * f.height >
                          static_cast<uint32_t>(cam.frames[pick].width) * cam.frames[pick].height))
       pick = i;
@@ -406,22 +423,108 @@ void UVCClient::set_video_output(display::VideoOutput *output) {
   this->output_ = output;
 }
 
-void UVCClient::show_on_canvas(uint8_t camera, bool on) {
+void UVCClient::show_on_canvas(uint8_t camera, bool on, display::VideoCanvas *canvas) {
   if (on) {
     this->output_camera_ = camera;
+    this->wanted_canvas_ = canvas;
+    this->output_refused_ = 0;
   } else if (camera == this->output_camera_) {
     this->output_camera_ = 0;
+    this->wanted_canvas_ = nullptr;
   }
   this->enable_loop();
 }
 
+static uint32_t interval_fps(uint32_t interval) { return interval != 0 ? (10000000u + interval - 1) / interval : 0; }
+
+bool UVCClient::full_screen_possible(uint8_t camera) const {
+  const Camera *cam = this->find_(camera);
+  if (cam == nullptr || cam->selected < 0 || this->output_ == nullptr ||
+      (!this->turned_ && this->wanted_canvas_ != nullptr && this->wanted_canvas_->turns_in_software()))
+    return false;
+  const UvcFrameInfo &f = cam->frames[cam->selected];
+  return f.format == UvcFormat::MJPEG &&
+         this->output_->fits(f.width, f.height, interval_fps(cam->interval), true, this);
+}
+
+bool UVCClient::fits_canvas(uint8_t camera, int index, const display::VideoCanvas *canvas, int32_t max_width,
+                            int32_t max_height) const {
+  const UvcFrameInfo *f = index >= 0 ? this->frame_info(camera, static_cast<size_t>(index)) : nullptr;
+  if (f == nullptr || canvas == nullptr)
+    return false;
+  if (f->format != UvcFormat::MJPEG)
+    return f->format == UvcFormat::UNCOMPRESSED;
+  if (!this->turned_ || !canvas->turns_in_software())
+    return true;
+  uint32_t native_w = 0;
+  uint32_t native_h = 0;
+  return static_cast<int32_t>(f->width) <= max_width && static_cast<int32_t>(f->height) <= max_height &&
+         canvas->native_size(&native_w, &native_h) && f->width != native_w &&
+         canvas->fits(f->width, f->height, interval_fps(f->default_interval), false, false);
+}
+
+int UVCClient::fitting_frame(uint8_t camera, const display::VideoCanvas *canvas, int32_t max_width,
+                             int32_t max_height) const {
+  int best = -1;
+  uint32_t best_area = 0;
+  for (size_t i = 0; i < this->frame_count(camera); i++) {
+    const UvcFrameInfo *f = this->frame_info(camera, i);
+    const uint32_t area = static_cast<uint32_t>(f->width) * f->height;
+    if (f->format != UvcFormat::MJPEG || area <= best_area ||
+        !this->fits_canvas(camera, static_cast<int>(i), canvas, max_width, max_height))
+      continue;
+    best_area = area;
+    best = static_cast<int>(i);
+  }
+  return best;
+}
+
+void UVCClient::output_raw_(uint8_t camera, const uint8_t *data, const UvcFrameInfo &info) {
+  const bool yuyv = info.fourcc == 0x32595559;
+  if (this->wanted_canvas_ == nullptr || this->raw_busy_ || (!yuyv && info.fourcc != 0x59565955))
+    return;
+  if (this->holds_() && (this->canvas_ != this->wanted_canvas_ || !this->canvas_->shows_raw())) {
+    if (!this->canvas_->busy())
+      this->canvas_->close();
+    return;
+  }
+  const Camera *cam = this->find_(camera);
+  const uint32_t fps = interval_fps(cam != nullptr ? cam->interval : 0);
+  const uint32_t token = this->hold_frame(camera);
+  if (token == 0)
+    return;
+  this->raw_busy_ = true;
+  if (!this->output_->show_raw_on(this->wanted_canvas_, data, info.width, info.height, fps,
+                                  yuyv ? PPA_SRM_COLOR_MODE_YUV422_YUYV : PPA_SRM_COLOR_MODE_YUV422_UYVY, this,
+                                  [this, token]() {
+                                    this->raw_busy_ = false;
+                                    this->release_frame(token);
+                                  },
+                                  this->turned_)) {
+    this->raw_busy_ = false;
+    this->release_frame(token);
+  }
+  if (this->output_->held(this) == this->wanted_canvas_)
+    this->canvas_ = this->wanted_canvas_;
+}
+
 void UVCClient::output_frame_(uint8_t camera, const uint8_t *data, size_t len, const UvcFrameInfo &info) {
-  if (info.format != UvcFormat::MJPEG || camera != this->output_camera_ || this->output_camera_ == 0)
+  if (camera != this->output_camera_ || this->output_camera_ == 0)
+    return;
+  if (info.format == UvcFormat::UNCOMPRESSED) {
+    this->output_raw_(camera, data, info);
+    return;
+  }
+  if (info.format != UvcFormat::MJPEG)
     return;
   if (this->holds_()) {
     if (this->canvas_->busy())
       return;
-    if (info.width != this->canvas_->width() || info.height != this->canvas_->height()) {
+    const bool moved = this->canvas_->shows_raw() || (this->wanted_canvas_ != nullptr
+                                                          ? this->canvas_ != this->wanted_canvas_
+                                                          : this->canvas_->embedded()) ||
+                       this->canvas_turned_ != this->turned_;
+    if (moved || info.width != this->canvas_->width() || info.height != this->canvas_->height()) {
       this->canvas_->close();
       if (this->holds_())
         return;
@@ -431,7 +534,12 @@ void UVCClient::output_frame_(uint8_t camera, const uint8_t *data, size_t len, c
     const Camera *cam = this->find_(camera);
     const uint32_t interval = cam != nullptr ? cam->interval : 0;
     const uint32_t fps = interval != 0 ? (10000000u + interval - 1) / interval : 0;
-    this->canvas_ = this->output_->open(info.width, info.height, fps, true, this);
+    this->canvas_turned_ = this->turned_;
+    this->canvas_ =this->wanted_canvas_ != nullptr
+                        ? this->output_->open_on(this->wanted_canvas_, info.width, info.height, fps, true, this,
+                                                 !this->turned_ || !this->wanted_canvas_->turns_in_software(),
+                                                 this->turned_)
+                        : this->output_->open(info.width, info.height, fps, true, this);
     if (this->canvas_ == nullptr) {
       const uint32_t key = (static_cast<uint32_t>(info.width) << 16) | info.height;
       if (this->output_refused_ != key) {
@@ -507,8 +615,7 @@ void UVCClient::on_device_connected(usb_host::UsbDevice &dev) {
     return;
   }
   this->select_default_(*cam);
-  for (auto &cb : this->camera_callbacks_)
-    cb(static_cast<uint8_t>(dev.addr), true);
+  this->camera_callbacks_.call(static_cast<uint8_t>(dev.addr), true);
 }
 
 // Main loop: the selected frame size negotiated, then the stream opened
@@ -695,8 +802,7 @@ void UVCClient::on_device_disconnected(usb_host::UsbDevice &dev) {
   if (cam->held)
     this->gone_.push_back(cam);  // its frame is still read: freed once released
   ESP_LOGI(TAG, "Camera disconnected");
-  for (auto &cb : this->camera_callbacks_)
-    cb(static_cast<uint8_t>(dev.addr), false);
+  this->camera_callbacks_.call(static_cast<uint8_t>(dev.addr), false);
 }
 
 bool UVCClient::device_busy_(const usb_host::UsbDevice &dev) const {
@@ -810,8 +916,13 @@ void UvcCamera::setup() {
                                            const UvcFrameInfo &info) { this->on_frame_(camera, data, length, info); });
   // An unplugged camera ends what this entity started on it
   this->client_->add_camera_callback([this](uint8_t camera, bool connected) {
-    if (!connected && camera == this->camera_)
+    if (!connected && camera == this->camera_) {
       this->camera_ = 0;
+      this->jpeg_pick_ = -1;
+      this->raw_pick_ = -1;
+      this->h264_picked_ = false;
+      this->stop_encoder_();
+    }
     if (connected && this->camera_ == 0)
       this->update_stream_();
   });
@@ -854,7 +965,7 @@ void UvcCamera::request_key_frame() {
 void UvcCamera::on_encoded_released() {
   this->encoded_held_.store(false);
   this->defer([this]() {
-    if (this->h264_ == 0)
+    if (this->h264_ == 0 || this->camera_ == 0)
       this->stop_encoder_();
   });
 }
@@ -866,14 +977,77 @@ void UvcCamera::stop_encoder_() {
   }
 }
 
+camera::CameraImageReader *UvcCamera::create_image_reader() { return new UvcImageReader(&this->readers_); }
+
+bool UvcCamera::teardown() {
+  if (this->single_ != 0 || this->streaming_ != 0 || this->h264_ != 0) {
+    this->single_ = 0;
+    this->streaming_ = 0;
+    this->h264_ = 0;
+    this->update_stream_();
+  }
+  if (!package_stopping)
+    return true;
+  if (this->encoded_held_.load() || this->readers_.load() != 0)
+    return false;
+  this->stop_encoder_();
+  note_registration_target_gone(&this->listeners_);
+  note_registration_target_gone(this);
+  std::vector<camera::CameraListener *>().swap(this->listeners_);
+  return true;
+}
+
 UvcEncodedImage::~UvcEncodedImage() { this->camera_->on_encoded_released(); }
 
 static constexpr uint32_t FOURCC_H264 = 0x34363248;
 static constexpr uint32_t FOURCC_YUY2 = 0x32595559;
 
-void UvcCamera::pick_format_() {
-  if (this->camera_ == 0)
+void UvcCamera::pick_jpeg_() {
+  const bool wanted = this->single_ != 0 || this->streaming_ != 0;
+  if (!wanted) {
+    if (this->raw_pick_ >= 0 && !this->h264_picked_ && this->raw_pick_ != this->client_->selected(this->camera_))
+      this->client_->select(this->camera_, static_cast<size_t>(this->raw_pick_));
+    this->raw_pick_ = -1;
     return;
+  }
+  const int now = this->client_->selected(this->camera_);
+  const UvcFrameInfo *shown = now >= 0 ? this->client_->frame_info(this->camera_, now) : nullptr;
+  if (shown == nullptr || shown->format == UvcFormat::MJPEG)
+    return;
+  int best = -1;
+  uint32_t best_area = 0;
+  for (size_t i = 0; i < this->client_->frame_count(this->camera_); i++) {
+    const UvcFrameInfo *f = this->client_->frame_info(this->camera_, i);
+    if (f->format != UvcFormat::MJPEG)
+      continue;
+    const uint32_t area = static_cast<uint32_t>(f->width) * f->height;
+    if (f->width == shown->width && f->height == shown->height) {
+      best = static_cast<int>(i);
+      break;
+    }
+    if (area > best_area && area <= 1280u * 720u) {
+      best = static_cast<int>(i);
+      best_area = area;
+    }
+  }
+  if (best < 0) {
+    if (this->single_ != 0) {
+      ESP_LOGW(TAG, "The camera offers no MJPEG size: no picture");
+      this->single_ = 0;
+      this->defer([this]() { this->update_stream_(); });
+    }
+    return;
+  }
+  this->raw_pick_ = static_cast<int16_t>(now);
+  this->client_->select(this->camera_, static_cast<size_t>(best));
+}
+
+void UvcCamera::pick_format_() {
+  if (this->camera_ == 0) {
+    if (this->h264_ == 0)
+      this->stop_encoder_();
+    return;
+  }
   const bool h264 = this->h264_ != 0 && this->single_ == 0 && this->streaming_ == 0;
   if (h264 && !this->h264_picked_) {
     int native = -1;
@@ -898,9 +1072,11 @@ void UvcCamera::pick_format_() {
       this->h264_warned_ = true;
       return;
     }
-    this->jpeg_pick_ = static_cast<int16_t>(this->client_->selected(this->camera_));
+    const int now = this->client_->selected(this->camera_);
+    this->jpeg_pick_ = this->raw_pick_ >= 0 ? this->raw_pick_ : static_cast<int16_t>(now);
+    this->raw_pick_ = -1;
     this->h264_picked_ = true;
-    if (pick != this->jpeg_pick_)
+    if (pick != now)
       this->client_->select(this->camera_, static_cast<size_t>(pick));
   } else if (!h264 && this->h264_picked_) {
     this->h264_picked_ = false;
@@ -908,6 +1084,7 @@ void UvcCamera::pick_format_() {
       this->client_->select(this->camera_, static_cast<size_t>(this->jpeg_pick_));
     this->jpeg_pick_ = -1;
   }
+  this->pick_jpeg_();
   if (this->h264_ == 0)
     this->stop_encoder_();
 }
@@ -939,14 +1116,14 @@ void UvcCamera::on_h264_frame_(uint8_t camera, const uint8_t *data, size_t lengt
       this->encoded_held_.load())
     return;
   camera::CameraImageSpec spec{info.width, info.height, camera::PIXEL_FORMAT_YUYV};
+  this->encoder_started_ = this->h264_encoder_->start(spec);
   if (!this->encoder_started_) {
-    if (!this->h264_encoder_->start(spec)) {
-      this->h264_ = 0;
-      this->pick_format_();
-      this->update_stream_();
+    if (this->h264_encoder_->busy())
       return;
-    }
-    this->encoder_started_ = true;
+    this->h264_ = 0;
+    this->pick_format_();
+    this->update_stream_();
+    return;
   }
   class Frame : public camera::Buffer {
    public:

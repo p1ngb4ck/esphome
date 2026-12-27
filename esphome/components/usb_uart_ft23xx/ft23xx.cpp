@@ -1,6 +1,6 @@
 #if defined(USE_ESP32_VARIANT_ESP32S2) || defined(USE_ESP32_VARIANT_ESP32S3) || defined(USE_ESP32_VARIANT_ESP32P4) || \
     defined(USE_ESP32_VARIANT_ESP32S31) || defined(USE_ESP32_VARIANT_ESP32H4)
-#include "usb_uart.h"
+#include "usb_uart_ft23xx.h"
 #include "usb/usb_host.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
@@ -14,20 +14,15 @@ using namespace bytebuffer;
 
 static constexpr uint8_t SIO_SET_MODEM_CTRL = 0x01;
 static constexpr uint8_t SIO_SET_FLOW_CTRL = 0x02;
-// The high byte of wIndex selects the flow control mode, the low byte the channel
 static constexpr uint16_t SIO_DISABLE_FLOW_CTRL = 0x0000;
 static constexpr uint16_t SIO_RTS_CTS_HS = 0x0100;
 static constexpr uint16_t SIO_XON_XOFF_HS = 0x0400;
-// wValue carries the XOFF and XON characters, which the termios defaults fix as DC3 and DC1
 static constexpr uint16_t SIO_XON_XOFF_CHARS = 0x1311;
-// The high byte selects which lines the low byte changes
 static constexpr uint16_t SIO_SET_DTR_MASK = 0x0100;
 static constexpr uint16_t SIO_SET_RTS_MASK = 0x0200;
 static constexpr uint16_t SIO_DTR_HIGH = 0x0001;
 static constexpr uint16_t SIO_RTS_HIGH = 0x0002;
 
-// FTDI chip family identifiers. These map to USB device bcdDevice values
-// and determine how baudrate divisors and clock sources are calculated.
 enum FtdiChipType {
   TYPE_AM = 0,
   TYPE_BM = 1,
@@ -64,7 +59,6 @@ static int ftdi_to_clkbits_am(int baudrate, uint32_t *encoded_divisor) {
     } else {
       try_divisor += AM_ADJUST_UP[try_divisor & 7];
       if (try_divisor > 0x1FFF8) {
-        // Round down to maximum supported divisor value (for AM)
         try_divisor = 0x1FFF8;
       }
     }
@@ -81,9 +75,9 @@ static int ftdi_to_clkbits_am(int baudrate, uint32_t *encoded_divisor) {
   }
   *encoded_divisor = (best_divisor >> 3) | (FRAC_CODE[best_divisor & 7] << 14);
   if (*encoded_divisor == 1) {
-    *encoded_divisor = 0;  // 3000000 baud
+    *encoded_divisor = 0;
   } else if (*encoded_divisor == 0x4001) {
-    *encoded_divisor = 1;  // 2000000 baud (BM only)
+    *encoded_divisor = 1;
   }
   return best_baud;
 }
@@ -133,7 +127,7 @@ static FtdiConfig ftdi_convert_baudrate(int baudrate, uint8_t chip_type, uint8_t
   if ((chip_type == TYPE_2232H) || (chip_type == TYPE_4232H) || (chip_type == TYPE_232H)) {
     if (baudrate * 10 > H_CLK / 0x3fff) {
       config.best_baud = ftdi_to_clkbits(baudrate, H_CLK, 10, &encoded_divisor);
-      encoded_divisor |= 0x20000; /* switch on CLK/10*/
+      encoded_divisor |= 0x20000;
     } else {
       config.best_baud = ftdi_to_clkbits(baudrate, C_CLK, 16, &encoded_divisor);
     }
@@ -276,9 +270,6 @@ void USBUartTypeFT23XX::start_input(USBUartChannelBase *channel) {
   if (!channel->initialised_.load())
     return;
 
-  // Use compare_exchange_strong to avoid a check-then-act race: start_input() is called
-  // from both the USB task (self-restart on success) and the main loop (backpressure
-  // restart), so a plain load()/store() pair can let both threads submit a transfer.
   auto started = false;
   if (!channel->input_started_.compare_exchange_strong(started, true))
     return;
@@ -292,7 +283,6 @@ void USBUartTypeFT23XX::start_input(USBUartChannelBase *channel) {
       return;
     }
 
-    // FTDI prepends a 2-byte modem/line status header to every bulk IN packet.
     size_t uart_data_len = (status.data_len > 2) ? (status.data_len - 2) : 0;
 
     if (uart_data_len > 0) {
@@ -302,13 +292,10 @@ void USBUartTypeFT23XX::start_input(USBUartChannelBase *channel) {
         if (chunk == nullptr) {
           this->usb_data_queue_.increment_dropped_count();
           channel->input_started_.store(false);
-          // Queue is full — wake the main loop to drain it, then let read_array()
-          // retrigger start_input() rather than spinning here in the USB task.
           this->enable_loop_soon_any_context();
           App.wake_loop_threadsafe();
           return;
         }
-        // Strip the 2-byte FTDI header before queuing.
         memcpy(chunk->data, status.data + 2, uart_data_len);
         chunk->length = static_cast<uint16_t>(uart_data_len);
         chunk->channel = channel;
@@ -338,16 +325,14 @@ void USBUartTypeFT23XX::on_rx_overflow(USBUartChannelBase *channel) {
 
 bool USBUartTypeFT23XX::config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok,
                                     const uint8_t *response) {
-  // On reload (settings change on an open channel) skip the SIO reset; the FTDI set_termios
-  // path only re-applies baud + line properties and does not re-assert DTR/RTS.
   if (reload)
     step++;
   switch (step) {
-    case 0:  // SIO reset (init only)
+    case 0:
       this->config_transfer_(USB_VENDOR_DEV | usb_host::USB_DIR_OUT, 0x00, 0x00,
                              channel->cdc_dev_.bulk_interface_number + 1);
       return true;
-    case 1: {  // set baudrate
+    case 1: {
       auto config =
           ftdi_convert_baudrate(channel->baud_rate_, this->chip_type_, channel->cdc_dev_.bulk_interface_number);
       uint16_t usb_index = (config.ftdi_index & 0xFF00) | (channel->cdc_dev_.bulk_interface_number + 1);
@@ -356,7 +341,7 @@ bool USBUartTypeFT23XX::config_step(USBUartChannelBase *channel, uint8_t step, b
       this->config_transfer_(USB_VENDOR_DEV | usb_host::USB_DIR_OUT, 0x03, config.value, usb_index);
       return true;
     }
-    case 2: {  // set line properties (data bits / parity / stop bits)
+    case 2: {
       uint16_t value = channel->data_bits_;
       value |= static_cast<uint8_t>(channel->line_parity_()) << 8;
       value |= static_cast<uint8_t>(channel->line_stop_bits_()) << 11;
@@ -365,7 +350,7 @@ bool USBUartTypeFT23XX::config_step(USBUartChannelBase *channel, uint8_t step, b
                              channel->cdc_dev_.bulk_interface_number + 1);
       return true;
     }
-    case 3: {  // set flow control, re-applied on every settings change
+    case 3: {
       uint16_t mode = SIO_DISABLE_FLOW_CTRL;
       uint16_t value = 0;
       if (channel->flow_control_ == uart::UART_FLOW_CONTROL_RTS_CTS) {
@@ -379,7 +364,7 @@ bool USBUartTypeFT23XX::config_step(USBUartChannelBase *channel, uint8_t step, b
                              mode | (channel->cdc_dev_.bulk_interface_number + 1));
       return true;
     }
-    case 4:  // set modem control DTR+RTS (init only)
+    case 4:
       if (reload)
         return false;
       this->modem_control_transfer(channel);
@@ -397,6 +382,10 @@ void USBUartTypeFT23XX::modem_control_transfer(USBUartChannelBase *channel) {
                          channel->cdc_dev_.bulk_interface_number + 1);
 }
 
-}  // namespace esphome::usb_uart
-#endif  // USE_ESP32_VARIANT_ESP32S2 || USE_ESP32_VARIANT_ESP32S3 || USE_ESP32_VARIANT_ESP32P4 ||
-        // USE_ESP32_VARIANT_ESP32S31 || USE_ESP32_VARIANT_ESP32H4
+USBUartComponent *make_ft23xx(USBUartClient *client, usb_host::UsbDevice *dev) {
+  return new USBUartTypeFT23XX(client, dev);
+}
+
+}
+
+#endif

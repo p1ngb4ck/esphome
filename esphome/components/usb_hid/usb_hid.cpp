@@ -67,16 +67,21 @@ void USBHIDClient::loop() {
   usb_host::USBClient::loop();
 }
 
-// A HID interface's output reports go over the control pipe (SET_REPORT): its interrupt OUT gets no pipe
-// (and holds no host channel) unless a pad driver talks to the device over it (hid/gamepad.h), or the
-// Thrustmaster wheel setup (thrustmaster_()). Vendor pad interfaces (Xbox, MCE) keep theirs.
+static bool xbox360_out_used(uint16_t vid, uint16_t pid) {
+  return vid == 0x045E || (vid == 0x046D && (pid == 0xC21E || pid == 0xC21F));
+}
+
 uint32_t USBHIDClient::skipped_endpoints_(const usb_device_desc_t *desc, const usb_config_desc_t *config,
                                           const usb_intf_desc_t *alt) const {
-  if (alt->bInterfaceClass != USB_CLASS_HID)
+  const bool xbox360_wired = alt->bInterfaceClass == 0xFF && alt->bInterfaceSubClass == XBOX_SUBCLASS &&
+                             alt->bInterfaceProtocol == XBOX_PROTOCOL_WIRED;
+  if (xbox360_wired) {
+    if (xbox360_out_used(desc->idVendor, desc->idProduct))
+      return 0;
+  } else if (alt->bInterfaceClass != USB_CLASS_HID || (desc->idVendor == 0x044F && desc->idProduct == 0xB65D) ||
+             hid::has_gamepad_driver(hid::HIDBus::USB, desc->idVendor, desc->idProduct)) {
     return 0;
-  if ((desc->idVendor == 0x044F && desc->idProduct == 0xB65D) ||
-      hid::has_gamepad_driver(hid::HIDBus::USB, desc->idVendor, desc->idProduct))
-    return 0;
+  }
   uint32_t skip = 0;
   usb_host::for_each_alt_endpoint(config, alt, [&skip](const usb_ep_desc_t *ep) {
     if ((ep->bEndpointAddress & 0x80) == 0 &&
@@ -142,6 +147,13 @@ uint8_t USBHIDClient::get_device_kinds() const {
   for (const auto *device : this->hid_devices_)
     kinds |= device->get_device_kinds();
   return kinds;
+}
+
+uint32_t USBHIDClient::get_button_mask() const {
+  uint32_t mask = 0;
+  for (const auto *device : this->hid_devices_)
+    mask |= device->pad_buttons();
+  return mask;
 }
 
 uint8_t USBHIDClient::input_device_kinds() const {
@@ -220,10 +232,12 @@ USBHIDDevice::USBHIDDevice(USBHIDClient *client, usb_host::UsbDevice *dev, uint3
   this->add_on_key_event_callback([client, this](uint16_t page, uint16_t usage, bool pressed) {
     client->key_source_ = this->key_source_;
     client->key_source_label_ = this->key_source_label_;
+    client->buttons_ = this->buttons_;
     client->key_cb_.call(page, usage, pressed);
   });
   this->add_on_text_callback([client](const std::string &text) { client->text_cb_.call(text); });
   this->add_on_pointer_callback([client](int16_t dx, int16_t dy, int16_t wheel, int16_t pan, uint8_t buttons) {
+    client->buttons_ = buttons;
     client->pointer_cb_.call(dx, dy, wheel, pan, buttons);
   });
   this->add_on_control_callback(
@@ -348,6 +362,15 @@ uint8_t USBHIDDevice::get_device_kinds() const {
     }
   }
   return kinds;
+}
+
+uint32_t USBHIDDevice::get_button_mask() const {
+  uint32_t mask = 0;
+  for (const auto &intf : this->interfaces_) {
+    if (intf.map != nullptr)
+      mask |= intf.map->button_mask();
+  }
+  return mask;
 }
 
 bool USBHIDDevice::find_interfaces_() {

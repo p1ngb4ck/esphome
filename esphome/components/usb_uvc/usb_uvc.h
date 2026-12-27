@@ -8,7 +8,7 @@
 #include "esphome/components/display/display.h"
 #endif
 #ifdef USE_UVC_VIDEO_OUTPUT
-#include "esphome/components/display/video_output.h"
+#include "esphome/components/lvgl/video_output.h"
 #endif
 #include "esphome/core/component.h"
 #include "esphome/core/defines.h"
@@ -69,6 +69,7 @@ class UVCClient : public usb_host::USBClient {
   UVCClient() : usb_host::USBClient(0, 0) { this->add_class_match(USB_CLASS_VIDEO); }
 
   void loop() override;
+  bool teardown() override;
 
   void set_vid(uint16_t vid) { this->vid_ = vid; }
   void set_pid(uint16_t pid) { this->pid_ = pid; }
@@ -82,19 +83,25 @@ class UVCClient : public usb_host::USBClient {
 #endif
 #ifdef USE_UVC_VIDEO_OUTPUT
   void set_video_output(display::VideoOutput *output);
-  void show_on_canvas(uint8_t camera, bool on);
+  void show_on_canvas(uint8_t camera, bool on, display::VideoCanvas *canvas = nullptr);
+  bool full_screen_possible(uint8_t camera) const;
+  bool fits_canvas(uint8_t camera, int index, const display::VideoCanvas *canvas, int32_t max_width,
+                   int32_t max_height) const;
+  int fitting_frame(uint8_t camera, const display::VideoCanvas *canvas, int32_t max_width, int32_t max_height) const;
   bool can_show(uint16_t width, uint16_t height, uint8_t fps) const {
     return this->output_->fits(width, height, fps, true, this);
   }
 #endif
+  void set_turned(bool turned) { this->turned_ = turned; }
+  bool is_turned() const { return this->turned_; }
   void set_num_urbs(uint8_t n) { this->num_urbs_ = n; }
   void set_buffer_allocator(BufferAlloc alloc, BufferFree free) {
     this->alloc_ = alloc;
     this->free_ = free;
   }
 
-  void add_frame_callback(frame_cb_t cb) { this->frame_callbacks_.push_back(std::move(cb)); }
-  void add_camera_callback(camera_cb_t cb) { this->camera_callbacks_.push_back(std::move(cb)); }
+  template<typename F> void add_frame_callback(F &&cb) { this->frame_callbacks_.add(std::forward<F>(cb)); }
+  template<typename F> void add_camera_callback(F &&cb) { this->camera_callbacks_.add(std::forward<F>(cb)); }
 
   // Main loop. Cameras by their bus address.
   uint8_t camera_count() const { return static_cast<uint8_t>(this->cameras_.size()); }
@@ -190,6 +197,7 @@ class UVCClient : public usb_host::USBClient {
   Camera *find_(uint8_t camera) const;
 #ifdef USE_UVC_VIDEO_OUTPUT
   void output_frame_(uint8_t camera, const uint8_t *data, size_t len, const UvcFrameInfo &info);
+  void output_raw_(uint8_t camera, const uint8_t *data, const UvcFrameInfo &info);
   int best_frame_(const Camera &cam) const;
 #endif
   Camera *find_camera_(uint32_t id) const;
@@ -220,18 +228,22 @@ class UVCClient : public usb_host::USBClient {
   display::Display *display_{nullptr};
 #endif
 #ifdef USE_UVC_VIDEO_OUTPUT
-  bool holds_() const { return this->canvas_ != nullptr && this->canvas_->held_by(this); }
+  bool holds_() const { return this->canvas_ != nullptr && this->output_->held(this) == this->canvas_; }
   display::VideoOutput *output_{nullptr};
   display::VideoCanvas *canvas_{nullptr};
+  display::VideoCanvas *wanted_canvas_{nullptr};
   uint8_t output_camera_{0};
+  bool canvas_turned_{true};
+  bool raw_busy_{false};
   uint32_t output_refused_{0};
 #endif
+  bool turned_{true};
   uint8_t num_urbs_{3};
   BufferAlloc alloc_{nullptr};
   BufferFree free_{nullptr};
 
-  std::vector<frame_cb_t> frame_callbacks_{};
-  std::vector<camera_cb_t> camera_callbacks_{};
+  CallbackManager<void(uint8_t, const uint8_t *, size_t, const UvcFrameInfo &)> frame_callbacks_{};
+  CallbackManager<void(uint8_t, bool)> camera_callbacks_{};
 };
 
 #ifdef USE_CAMERA
@@ -291,6 +303,8 @@ class UvcEncodedImage : public camera::CameraImage {
 
 class UvcImageReader : public camera::CameraImageReader {
  public:
+  explicit UvcImageReader(std::atomic<uint8_t> *count) : count_(count) { this->count_->fetch_add(1); }
+  ~UvcImageReader() override { this->count_->fetch_sub(1); }
   void set_image(std::shared_ptr<camera::CameraImage> image) override {
     this->image_ = std::move(image);
     this->offset_ = 0;
@@ -303,6 +317,7 @@ class UvcImageReader : public camera::CameraImageReader {
   void return_image() override { this->image_.reset(); }
 
  protected:
+  std::atomic<uint8_t> *count_;
   std::shared_ptr<camera::CameraImage> image_;
   size_t offset_{0};
 };
@@ -311,6 +326,7 @@ class UvcImageReader : public camera::CameraImageReader {
 /// stream runs (counted start) while an image or a stream is asked for.
 class UvcCamera : public camera::Camera {
  public:
+  UvcCamera() : camera::Camera(true) {}
   void set_client(UVCClient *client) { this->client_ = client; }
   void set_h264_encoder(camera::Encoder *encoder) { this->h264_encoder_ = encoder; }
   bool supports_format(camera::ImageFormat) const override { return true; }
@@ -319,8 +335,14 @@ class UvcCamera : public camera::Camera {
   void request_key_frame() override;
   void on_encoded_released();
   void setup() override;
-  void add_listener(camera::CameraListener *listener) override { this->listeners_.push_back(listener); }
-  camera::CameraImageReader *create_image_reader() override { return new UvcImageReader(); }  // NOLINT
+  void add_listener(camera::CameraListener *listener) override {
+    if (camera::has_listener(this->listeners_, listener))
+      return;
+    this->listeners_.push_back(listener);
+    camera::note_listener(this->listeners_, listener);
+  }
+  camera::CameraImageReader *create_image_reader() override;
+  bool teardown() override;
   void request_image(camera::CameraRequester requester) override;
   void start_stream(camera::CameraRequester requester) override;
   void stop_stream(camera::CameraRequester requester) override;
@@ -331,14 +353,17 @@ class UvcCamera : public camera::Camera {
   void pick_format_();
   void on_h264_frame_(uint8_t camera, const uint8_t *data, size_t length, const UvcFrameInfo &info);
   void stop_encoder_();
+  void pick_jpeg_();
 
   UVCClient *client_{nullptr};
   camera::Encoder *h264_encoder_{nullptr};
   uint8_t h264_{0};
   int16_t jpeg_pick_{-1};
+  int16_t raw_pick_{-1};
   bool h264_picked_{false};
   bool encoder_started_{false};
   std::atomic<bool> encoded_held_{false};
+  std::atomic<uint8_t> readers_{0};
   bool h264_warned_{false};
   std::vector<camera::CameraListener *> listeners_{};
   uint8_t single_{0};     // requesters waiting for one image

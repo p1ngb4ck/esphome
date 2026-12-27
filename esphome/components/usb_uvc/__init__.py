@@ -1,3 +1,4 @@
+from esphome import automation
 import esphome.codegen as cg
 from esphome.components import display, esp32
 from esphome.components.esp32 import (
@@ -15,7 +16,12 @@ from esphome.components.lvgl.video_output import (
     video_output_to_code,
 )
 from esphome.components.camera import CONF_ENCODER, ENCODER_SCHEMA, encoder_to_code
-from esphome.components.usb_host import USB_BLACKLIST_SCHEMA, setup_usb_match, usb_host_ns
+from esphome.components.usb_host import (
+    USB_BLACKLIST_SCHEMA,
+    require_isoc_transfers,
+    setup_usb_match,
+    usb_host_ns,
+)
 import esphome.config_validation as cv
 from esphome.const import CONF_DISPLAY_ID, CONF_ID
 from esphome.core.entity_helpers import setup_entity
@@ -24,6 +30,7 @@ CODEOWNERS = ["@p1ngb4ck"]
 DEPENDENCIES = ["esp32"]
 AUTO_LOAD = ["usb_host", "camera"]
 MULTI_CONF = True
+PACKAGE_CORE_REQUIRES = (esp32.require_hw_jpeg,)
 
 CONF_FORMAT = "format"
 CONF_WIDTH = "width"
@@ -43,6 +50,25 @@ UVCClient = usb_uvc_ns.class_(
 )
 
 UvcCamera = usb_uvc_ns.class_("UvcCamera", cg.Component)
+CameraReadAction = usb_uvc_ns.class_(
+    "CameraReadAction", automation.Action, cg.Parented.template(UVCClient)
+)
+FrameReadAction = usb_uvc_ns.class_(
+    "FrameReadAction", automation.Action, cg.Parented.template(UVCClient)
+)
+SelectAction = usb_uvc_ns.class_(
+    "SelectAction", automation.Action, cg.Parented.template(UVCClient)
+)
+TurnAction = usb_uvc_ns.class_("TurnAction", automation.Action, cg.Parented.template(UVCClient))
+CameraPresentCondition = usb_uvc_ns.class_(
+    "CameraPresentCondition", automation.Condition, cg.Parented.template(UVCClient)
+)
+
+CONF_FRAME = "frame"
+CONF_ON_READ = "on_read"
+CONF_ON_NONE = "on_none"
+CONF_ON_SELECTED = "on_selected"
+CONF_TURNED = "turned"
 UvcFormat = usb_uvc_ns.enum("UvcFormat", is_class=True)
 
 UVC_FORMATS = {
@@ -110,8 +136,7 @@ async def to_code(config):
         esp32.require_hw_jpeg()
         await video_output_to_code(var, config)
 
-    cg.add_define("USE_USB_ISOC_TRANSFERS")
-    cg.add_define("USE_USB_CONTROL_TRANSFERS")
+    require_isoc_transfers()
 
     if (camera := config.get(CONF_CAMERA)) is not None:
         cg.add_define("USE_CAMERA")
@@ -121,3 +146,122 @@ async def to_code(config):
         cg.add(cam.set_client(var))
         if (encoder := await encoder_to_code(camera[CONF_ENCODER])) is not None:
             cg.add(cam.set_h264_encoder(encoder))
+
+
+CAMERA_READ_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(UVCClient),
+        cv.Optional(CONF_CAMERA, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+    }
+)
+
+
+@automation.register_action(
+    "usb_uvc.camera_read", CameraReadAction, CAMERA_READ_SCHEMA, synchronous=True
+)
+async def usb_uvc_camera_read_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_camera(await cg.templatable(config[CONF_CAMERA], args, cg.int_)))
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [(cg.int_, "address"), (cg.int_, "count"), (cg.int_, "selected")],
+        config[CONF_ON_READ],
+    )
+    return var
+
+
+FRAME_READ_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(UVCClient),
+        cv.Optional(CONF_CAMERA, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Required(CONF_FRAME): cv.templatable(cv.int_range(min=0)),
+        cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        cv.Optional(CONF_ON_NONE): automation.validate_automation(single=True),
+    }
+)
+
+
+@automation.register_action(
+    "usb_uvc.frame_read", FrameReadAction, FRAME_READ_SCHEMA, synchronous=True
+)
+async def usb_uvc_frame_read_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_camera(await cg.templatable(config[CONF_CAMERA], args, cg.int_)))
+    cg.add(var.set_frame(await cg.templatable(config[CONF_FRAME], args, cg.int_)))
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [
+            (cg.int_, "index"),
+            (cg.std_string, "name"),
+            (cg.int_, "width"),
+            (cg.int_, "height"),
+            (cg.int_, "fps"),
+            (cg.bool_, "shown"),
+            (cg.bool_, "selected"),
+        ],
+        config[CONF_ON_READ],
+    )
+    if none_conf := config.get(CONF_ON_NONE):
+        await automation.build_automation(var.get_none_trigger(), [], none_conf)
+    return var
+
+
+@automation.register_condition(
+    "usb_uvc.camera_present",
+    CameraPresentCondition,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(UVCClient),
+            cv.Optional(CONF_CAMERA, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        }
+    ),
+)
+async def usb_uvc_camera_present_to_code(config, condition_id, template_arg, args):
+    var = cg.new_Pvariable(condition_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_camera(await cg.templatable(config[CONF_CAMERA], args, cg.int_)))
+    return var
+
+
+SELECT_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.use_id(UVCClient),
+        cv.Optional(CONF_CAMERA, default=0): cv.templatable(cv.int_range(min=0, max=255)),
+        cv.Required(CONF_FRAME): cv.templatable(cv.int_range(min=0)),
+        cv.Optional(CONF_ON_SELECTED): automation.validate_automation(single=True),
+    }
+)
+
+
+@automation.register_action("usb_uvc.select", SelectAction, SELECT_SCHEMA, synchronous=True)
+async def usb_uvc_select_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_camera(await cg.templatable(config[CONF_CAMERA], args, cg.int_)))
+    cg.add(var.set_frame(await cg.templatable(config[CONF_FRAME], args, cg.int_)))
+    if selected_conf := config.get(CONF_ON_SELECTED):
+        await automation.build_automation(
+            var.get_selected_trigger(), [(cg.int_, "frame")], selected_conf
+        )
+    return var
+
+
+@automation.register_action(
+    "usb_uvc.turn",
+    TurnAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(UVCClient),
+            cv.Required(CONF_TURNED): cv.templatable(cv.boolean),
+        }
+    ),
+    synchronous=True,
+)
+async def usb_uvc_turn_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_turned(await cg.templatable(config[CONF_TURNED], args, cg.bool_)))
+    return var

@@ -14,9 +14,6 @@
 #include "esphome/core/string_ref.h"
 #include "usb/usb_helpers.h"
 #include "usb/usb_types_ch9.h"
-#ifdef USE_USB_CDROM
-#include "esphome/components/usb_cdrom/usb_cdrom.h"
-#endif
 
 #include <esp_heap_caps.h>
 
@@ -185,6 +182,8 @@ bool USBStorageDevice::recv_csw_(uint32_t expected_tag, bool check_condition_exp
   if (!this->client_->transfer_in(*this->dev_, this->bulk_in_ep_, cb, this->round_up_to_in_mps_(sizeof(MscCsw))))
     return false;
   if (!this->wait_transfer_()) {
+    if (this->stopping_.load(std::memory_order_acquire))
+      return false;
     // A stalled status phase: read the status once more after clearing the halt (BOT 5.3.3)
     if (!this->transfer_stalled_ || !this->clear_halt_(this->bulk_in_ep_))
       return false;
@@ -270,11 +269,9 @@ bool USBStorageDevice::scsi_inquiry_() {
   memcpy(product, resp.product_id, 16);
   ESP_LOGD(TAG, "SCSI INQUIRY: vendor='%s' product='%s' type=0x%02X", vendor, product,
            resp.peripheral_qualifier_type & 0x1F);
-#ifdef USE_USB_CDROM
   this->device_type_ = resp.peripheral_qualifier_type & 0x1F;
-  if (this->device_type_ == usb_cdrom::SCSI_TYPE_CDROM && this->client_->cdrom_ != nullptr)
+  if (this->device_type_ == SCSI_TYPE_CDROM && this->client_->cdrom_ != nullptr)
     return true;
-#endif
   return (resp.peripheral_qualifier_type & 0x1F) == 0x00;
 }
 
@@ -426,6 +423,8 @@ bool USBStorageDevice::data_command_(bool in, uint8_t *in_buf, const uint8_t *ou
     return false;
   }
   if (result != DataResult::OK) {
+    if (this->stopping_.load(std::memory_order_acquire))
+      return false;
     ESP_LOGE(TAG, "Data phase failed, reset recovery");
     this->reset_recovery_();
     return false;
@@ -439,12 +438,6 @@ bool USBStorageDevice::data_command_(bool in, uint8_t *in_buf, const uint8_t *ou
 bool USBStorageDevice::alloc_data_() {
   if (this->data_[0].xfer != nullptr)
     return true;
-#ifdef USE_ESP32_VARIANT_ESP32P4
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < DATA_XFER_SIZE + 64) {
-    ESP_LOGE(TAG, "No %u bytes of PSRAM for a data transfer", static_cast<unsigned>(DATA_XFER_SIZE));
-    return false;
-  }
-#endif
   xSemaphoreTake(this->io_lock_, portMAX_DELAY);
   bool ok = true;
   for (auto &d : this->data_) {
@@ -467,8 +460,9 @@ bool USBStorageDevice::alloc_data_() {
 
 // Waits for a SCSI command of the storage worker in progress; the device is gone, so its
 // transfers come back at once.
-void USBStorageDevice::free_data_() {
-  xSemaphoreTake(this->io_lock_, portMAX_DELAY);
+bool USBStorageDevice::free_data_() {
+  if (xSemaphoreTake(this->io_lock_, 0) != pdTRUE)
+    return false;
   for (auto &d : this->data_) {
     if (d.xfer != nullptr)
       usb_host_transfer_free(d.xfer);
@@ -476,18 +470,21 @@ void USBStorageDevice::free_data_() {
     d.busy = false;
   }
   xSemaphoreGive(this->io_lock_);
+  return true;
 }
 
 bool USBStorageDevice::scsi_read(uint32_t lba, uint8_t *buf, uint32_t count) {
   xSemaphoreTake(this->io_lock_, portMAX_DELAY);
-  const bool ok = this->data_[0].xfer != nullptr && this->scsi_read_(lba, buf, count);
+  const bool ok = this->data_[0].xfer != nullptr && !this->stopping_.load(std::memory_order_acquire) &&
+                  this->scsi_read_(lba, buf, count);
   xSemaphoreGive(this->io_lock_);
   return ok;
 }
 
 bool USBStorageDevice::scsi_write(uint32_t lba, const uint8_t *buf, uint32_t count) {
   xSemaphoreTake(this->io_lock_, portMAX_DELAY);
-  const bool ok = this->data_[0].xfer != nullptr && this->scsi_write_(lba, buf, count);
+  const bool ok = this->data_[0].xfer != nullptr && !this->stopping_.load(std::memory_order_acquire) &&
+                  this->scsi_write_(lba, buf, count);
   xSemaphoreGive(this->io_lock_);
   return ok;
 }
@@ -551,6 +548,47 @@ bool USBStorageDevice::scsi_write_(uint32_t lba, const uint8_t *buf, uint32_t co
 // USBStorageClient -- the sticks
 // ─────────────────────────────────────────────────────────────────────────────
 
+static constexpr uint32_t SCAN_TIMER_ID = 1;
+static constexpr uint32_t SCAN_STEP_MS = 1000;
+
+void USBStorageClient::setup() {
+  usb_host::USBClient::setup();
+  if (this->is_failed() || storage::global_storage_registry == nullptr)
+    return;
+  storage::global_storage_registry->removable_scan_begin();
+  this->scan_running_ = true;
+  this->host_->add_on_boot_settled_callback([this]() { this->scan_step_(); });
+}
+
+void USBStorageClient::on_shutdown() {
+  if (!this->scan_running_)
+    return;
+  this->scan_running_ = false;
+  this->cancel_timeout(SCAN_TIMER_ID);
+  if (storage::global_storage_registry != nullptr)
+    storage::global_storage_registry->removable_scan_end();
+}
+
+void USBStorageClient::scan_step_() {
+  if (!this->scan_running_)
+    return;
+  bool done = !this->host_->reroute_pending();
+  for (const auto &dev : this->devices())
+    done = done && dev->opened;
+  for (auto *stick : this->sticks_) {
+    bool connecting = !stick->disk_ready_;
+    connecting = connecting && stick->cdrom_ == nullptr;
+    done = done && !connecting;
+  }
+  if (done) {
+    this->scan_running_ = false;
+    if (storage::global_storage_registry != nullptr)
+      storage::global_storage_registry->removable_scan_end();
+    return;
+  }
+  this->set_timeout(SCAN_TIMER_ID, SCAN_STEP_MS, [this]() { this->scan_step_(); });
+}
+
 void USBStorageClient::loop() {
   // A safe eject waits until nothing references its stick
   bool waiting = false;
@@ -558,8 +596,17 @@ void USBStorageClient::loop() {
     if (stick->unmount_pending_.load(std::memory_order_acquire) && !stick->try_unmount_())
       waiting = true;
   }
+  for (const auto &dev : this->dead_devices_) {
+    if (dev->handle != nullptr)
+      waiting = true;
+  }
   if (!this->process_usb_events_() && !waiting)
     this->disable_loop();
+}
+
+bool USBStorageClient::device_close_pending_(usb_host::UsbDevice &dev) {
+  auto *stick = static_cast<USBStorageDevice *>(dev.context);
+  return stick != nullptr && !stick->finish_stop_();
 }
 
 USBStorageDevice *USBStorageClient::find_mounted(const char *mount_path) const {
@@ -696,14 +743,12 @@ void USBStorageDevice::start_() {
     return;
   }
 
-#ifdef USE_USB_CDROM
-  if (this->device_type_ == usb_cdrom::SCSI_TYPE_CDROM) {
-    this->cdrom_ = this->client_->cdrom_->attach(this);
+  if (this->device_type_ == SCSI_TYPE_CDROM) {
+    this->cdrom_ = this->client_->cdrom_ != nullptr ? this->client_->cdrom_->attach(this) : nullptr;
     if (this->cdrom_ == nullptr)
       this->client_->close_device(*this->dev_);
     return;
   }
-#endif
 
   this->ready_tries_ = 0;
   this->check_ready_();
@@ -837,7 +882,9 @@ void USBStorageDevice::unmount_filesystem_() {
   ESP_LOGI(TAG, "FAT filesystem unmounted from '%s'", this->mount_buf_);
 }
 
-void USBStorageDevice::stop_() {
+void USBStorageDevice::halt_bulk_() {
+  if (this->stopping_.exchange(true, std::memory_order_acq_rel))
+    return;
   // Transfers still out on the bulk endpoints come back now, so a SCSI command of the storage
   // worker ends at once instead of on its timeouts.
   if (this->dev_->handle != nullptr) {
@@ -846,14 +893,31 @@ void USBStorageDevice::stop_() {
         usb_host_endpoint_flush(this->dev_->handle, ep);
     }
   }
+}
+
+bool USBStorageDevice::io_idle_() {
+  this->halt_bulk_();
+#ifdef USE_STORAGE_WORKER
+  if (storage::global_storage_worker != nullptr && storage::global_storage_worker->has_active_task_io(this))
+    return false;
+#endif
+  if (this->io_lock_ == nullptr)
+    return true;
+  if (xSemaphoreTake(this->io_lock_, 0) != pdTRUE)
+    return false;
+  xSemaphoreGive(this->io_lock_);
+  return true;
+}
+
+void USBStorageDevice::stop_() {
+  this->halt_bulk_();
   App.scheduler.cancel_timeout(this);
   this->unmount_pending_.store(false, std::memory_order_release);
-#ifdef USE_USB_CDROM
   if (this->cdrom_ != nullptr) {
-    this->client_->cdrom_->detach(this->cdrom_);
+    if (this->client_->cdrom_ != nullptr)
+      this->client_->cdrom_->detach(this->cdrom_);
     this->cdrom_ = nullptr;
   }
-#endif
   if (this->fs_mounted_) {
     ESP_LOGI(TAG, "USB Storage Device disconnected (mount_path='%s')", this->mount_buf_);
     this->fs_mounted_ = false;
@@ -863,15 +927,19 @@ void USBStorageDevice::stop_() {
   this->disk_ready_ = false;
 
   this->unmount_filesystem_();
-  // Waits for a command still on the pipes: the IDF releases an interface only with none of its
-  // transfers in flight, and the device close after it needs that.
-  if (this->io_lock_ != nullptr)
-    this->free_data_();
+  this->finish_stop_();
+}
 
+bool USBStorageDevice::finish_stop_() {
+  if (!this->io_idle_())
+    return false;
+  if (this->io_lock_ != nullptr && !this->free_data_())
+    return false;
   if (this->msc_interface_ != 0xFF) {
     this->client_->release_interface(*this->dev_, this->msc_interface_);
     this->msc_interface_ = 0xFF;
   }
+  return true;
 }
 
 bool USBStorageDevice::remount_device() {
@@ -970,7 +1038,7 @@ storage::StorageError USBStorageDevice::get_info(storage::StorageInfo *info) {
     FATFS *fs;
     DWORD fre_clust;
     char path[8];
-    snprintf(path, sizeof(path), "%s/", this->mount_path_);
+    snprintf(path, sizeof(path), "%s/", this->fatfs_drive_str_);
     if (f_getfree(path, &fre_clust, &fs) == FR_OK) {
       DWORD tot_sect = (fs->n_fatent - 2) * fs->csize;
       DWORD fre_sect = fre_clust * fs->csize;

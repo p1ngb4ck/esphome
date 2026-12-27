@@ -56,14 +56,31 @@ usb_uart:
         data_bits: 7
         parity: odd
   - id: uart_7
-    type: pl2303
+    type: ch9344
     channels:
       - id: channel_7_1
         baud_rate: 115200
+      - id: channel_7_2
+        baud_rate: 9600
+        stop_bits: 2
+        data_bits: 7
+        parity: even
   - id: uart_8
-    type: pl2303gc
+    type: ch348
     channels:
       - id: channel_8_1
+        baud_rate: 115200
+      - id: channel_8_2
+        baud_rate: 9600
+  - id: uart_9
+    type: pl2303
+    channels:
+      - id: channel_9_1
+        baud_rate: 115200
+  - id: uart_10
+    type: pl2303gc
+    channels:
+      - id: channel_10_1
         baud_rate: 9600
         stop_bits: 2
         data_bits: 7
@@ -86,18 +103,3 @@ usb_uart:
     product: ZWA-2
     channels:
       - id: channel_10_1
-  # A HUSBZB-1: one CP2105 whose two ports are told apart by their interface strings
-  - id: uart_11
-    type: cp210x
-    pid: 0x8A2A
-    interface_description: HubZ Z-Wave Com Port
-    channels:
-      - id: channel_11_1
-        baud_rate: 115200
-  - id: uart_12
-    type: cp210x
-    pid: 0x8A2A
-    interface_description: HubZ ZigBee Com Port
-    channels:
-      - id: channel_12_1
-        baud_rate: 57600

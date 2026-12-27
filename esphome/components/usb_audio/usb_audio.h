@@ -11,6 +11,10 @@
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/static_task.h"
+#include "esphome/components/audio/audio_device_users.h"
+#ifdef USE_AUDIO_DEVICES
+#include "esphome/components/audio_devices/audio_devices.h"
+#endif
 #include "uac_types.h"
 
 #include <array>
@@ -130,6 +134,12 @@ using SpeakerRoute = std::function<void(speaker::Speaker *sink, const char *name
                                          uint8_t bits_per_sample, uint8_t channels, bool added)>;
 using MicrophoneRoute = std::function<void(microphone::Microphone *mic, const char *name, uint32_t key, bool added)>;
 
+struct RouteAttachment {
+  bool (*speaker_holds)(const speaker::Speaker *);
+  void (*speaker_forget)(speaker::Speaker *);
+  void (*microphone_forget)(microphone::Microphone *);
+};
+
 class USBAudioSink : public speaker::Speaker {
  public:
   explicit USBAudioSink(USBAudioClient *client) : client_(client) {}
@@ -169,6 +179,7 @@ class USBAudioSink : public speaker::Speaker {
   uint32_t last_play_ms() const { return this->last_play_ms_.load(std::memory_order_relaxed); }
   void check_finish();
   void set_timer_id(uint32_t id) { this->timer_id_ = id; }
+  void set_register_sink(bool register_sink) { this->register_sink_ = register_sink; }
 
  protected:
   size_t play_internal_(const uint8_t *data, size_t length, uint32_t time_budget_ms);
@@ -192,6 +203,7 @@ class USBAudioSink : public speaker::Speaker {
   // Throughput window (see check_throughput_). start 0 means "not started yet".
   uint32_t rate_window_start_ms_{0};
   size_t rate_window_bytes_{0};
+  bool register_sink_{false};
 };
 
 class USBAudioCapture : public microphone::Microphone {
@@ -213,6 +225,7 @@ class USBAudioCapture : public microphone::Microphone {
   bool running() const { return this->running_.load(std::memory_order_relaxed); }
   bool stopping() const { return this->state_ == microphone::STATE_STOPPING; }
   void set_delivering(bool delivering) { this->delivering_.store(delivering); }
+  bool delivering() const { return this->delivering_.load(); }
   void set_timer_id(uint32_t id) { this->timer_id_ = id; }
   void add_enabled_channel(uint8_t channel) { this->enabled_mask_ |= static_cast<uint8_t>(1u << channel); }
 
@@ -245,6 +258,35 @@ class USBAudioCapture : public microphone::Microphone {
   bool logged_invalid_frame_{false};
 };
 
+class USBAudioOutput : public audio_devices::OutputDevice {
+ public:
+  explicit USBAudioOutput(USBAudioDevice *device) : device_(device) {}
+  const char *device_name() const override;
+  uint32_t device_key() const override;
+  audio_devices::DeviceType device_type() const override { return audio_devices::DEVICE_USB; }
+  audio_devices::OutputFormat device_format() const override;
+  speaker::Speaker *open_output(audio_devices::OutputUser *user) override;
+  void close_output(audio_devices::OutputUser *user, speaker::Speaker *speaker) override;
+
+ protected:
+  USBAudioDevice *device_;
+};
+
+class USBAudioInput : public audio_devices::InputDevice {
+ public:
+  explicit USBAudioInput(USBAudioDevice *device) : device_(device) {}
+  const char *device_name() const override;
+  uint32_t device_key() const override;
+  audio_devices::DeviceType device_type() const override { return audio_devices::DEVICE_USB; }
+  microphone::Microphone *device_microphone() override;
+  uint8_t device_bits() const override;
+  int32_t device_gain() const override;
+  uint8_t device_channel_mask() const override;
+
+ protected:
+  USBAudioDevice *device_;
+};
+
 // -----------------------------------------------------------------------------
 // USBAudioDevice
 //
@@ -257,11 +299,14 @@ class USBAudioCapture : public microphone::Microphone {
 // -----------------------------------------------------------------------------
 class USBAudioDevice {
   friend class USBAudioClient;
+  friend class USBAudioOutput;
+  friend class USBAudioInput;
 
  public:
   static constexpr uint8_t MAX_SINKS = 4;
 
   USBAudioDevice(USBAudioClient *client, usb_host::UsbDevice *dev);
+  ~USBAudioDevice();
 
   bool speaker_available() const { return this->device_connected_ && this->spk_format_ok_; }
   bool microphone_available() const { return this->device_connected_ && this->mic_format_ok_; }
@@ -391,6 +436,7 @@ class USBAudioDevice {
   struct SinkSlot {
     std::atomic<USBAudioSink *> sink{nullptr};
     std::unique_ptr<ring_buffer::RingBuffer> ring;
+    std::atomic<SinkSlot *> next{nullptr};
   };
   SinkSlot slots_[MAX_SINKS];
   USBAudioCapture *capture_{nullptr};
@@ -477,6 +523,10 @@ class USBAudioDevice {
   uint32_t ctrl_seq_{0};
   uint32_t spk_rate_seq_{0};
   uint32_t mic_rate_seq_{0};
+  USBAudioOutput output_{this};
+  USBAudioInput input_{this};
+  bool output_listed_{false};
+  bool input_listed_{false};
 };
 
 // -----------------------------------------------------------------------------
@@ -490,6 +540,8 @@ class USBAudioClient : public usb_host::USBClient {
   friend class USBAudioDevice;
   friend class USBAudioSink;
   friend class USBAudioCapture;
+  friend class USBAudioOutput;
+  friend class USBAudioInput;
 
  public:
   // Only devices that describe an Audio Class interface are ours. Without this the client
@@ -497,6 +549,7 @@ class USBAudioClient : public usb_host::USBClient {
   // device it sees. vid and pid stay 0 by default, which the host reads as "any", and are
   // narrowed from the config when the user names a specific device.
   USBAudioClient() : usb_host::USBClient(0, 0) { this->add_class_match(USB_CLASS_AUDIO); }
+  ~USBAudioClient();
 
   void set_vid(uint16_t vid) { this->vid_ = vid; }
   void set_pid(uint16_t pid) { this->pid_ = pid; }
@@ -522,16 +575,28 @@ class USBAudioClient : public usb_host::USBClient {
   void add_device_quirk(uint16_t vid, uint16_t pid, VolumeEncoding encoding) {
     this->quirks_.push_back(UsbAudioQuirk{vid, pid, encoding});
   }
+  void set_device_quirks(const char *text);
   // Which pair of a multichannel device is driven as the stereo stream. Only consulted
   // when the device offers no plain stereo alt-setting.
   void set_channel_pair(UacChannelPair pair) { this->channel_pair_ = pair; }
 
   void add_speaker_route(SpeakerRoute route) { this->speaker_routes_.push_back(std::move(route)); }
   void add_microphone_route(MicrophoneRoute route) { this->microphone_routes_.push_back(std::move(route)); }
+  void attach_speaker(SpeakerRoute route, bool (*holds)(const speaker::Speaker *), void (*forget)(speaker::Speaker *));
+  void attach_microphone(MicrophoneRoute route, void (*forget)(microphone::Microphone *));
   void set_speaker(USBAudioSink *speaker) { this->speaker_ = speaker; }
   void set_microphone(USBAudioCapture *microphone) { this->microphone_ = microphone; }
+  void set_audio_devices(audio_devices::AudioDevices *audio_devices) { this->audio_devices_ = audio_devices; }
+  void set_microphone_source(uint8_t bits, int32_t gain, uint8_t channel_mask) {
+    this->source_bits_ = bits;
+    this->source_gain_ = gain;
+    this->source_channel_mask_ = channel_mask;
+  }
+  void set_microphone_gain(int32_t gain);
 
   bool device_connected() const;
+  /// Main loop only. An open speaker is available even while idle.
+  bool is_speaker_available() const;
   void set_speaker_volume_level(float volume);
   void set_speaker_mute_state(bool mute_state);
   float get_speaker_volume_level() const { return this->spk_volume_.load(); }
@@ -567,6 +632,12 @@ class USBAudioClient : public usb_host::USBClient {
   void attach_fixed_();
   void release_device_(USBAudioDevice *device);
   void make_name_unique_(USBAudioDevice *device);
+  bool stop_after_devices_();
+  static void undo_attachments_(void *target, void *first, void *second);
+  void enter_device_(USBAudioDevice *device);
+  USBAudioSink *open_output_(USBAudioDevice *device);
+  void close_output_(USBAudioDevice *device, speaker::Speaker *speaker);
+  void end_boot_wait_();
 
   static void ctrl_task(void *param);
   bool post_ctrl_(CtrlOp op, USBAudioDevice *device, uint32_t seq);
@@ -574,8 +645,9 @@ class USBAudioClient : public usb_host::USBClient {
   void capture_task_loop_();
   void wake_capture_task_();
 
-  std::vector<SpeakerRoute> speaker_routes_;
-  std::vector<MicrophoneRoute> microphone_routes_;
+  std::vector<SpeakerRoute, RAMAllocator<SpeakerRoute>> speaker_routes_;
+  std::vector<MicrophoneRoute, RAMAllocator<MicrophoneRoute>> microphone_routes_;
+  std::vector<RouteAttachment, RAMAllocator<RouteAttachment>> attachments_;
   USBAudioSink *speaker_{nullptr};
   USBAudioCapture *microphone_{nullptr};
   std::vector<USBAudioSink *> sinks_;
@@ -605,9 +677,17 @@ class USBAudioClient : public usb_host::USBClient {
   std::atomic<uint32_t> transfer_errors_{0};
 
   StaticTask capture_task_;
+  std::atomic<bool> tasks_stop_{false};
+  std::atomic<bool> ctrl_parked_{false};
+  std::atomic<bool> capture_parked_{false};
   SemaphoreHandle_t capture_lock_{nullptr};
   StaticSemaphore_t capture_lock_struct_{};
   std::vector<uint8_t> capture_buffer_;
+  audio_devices::AudioDevices *audio_devices_{nullptr};
+  int32_t source_gain_{1};
+  uint8_t source_bits_{16};
+  uint8_t source_channel_mask_{1};
+  bool boot_wait_pending_{false};
 };
 
 }  // namespace usb_audio

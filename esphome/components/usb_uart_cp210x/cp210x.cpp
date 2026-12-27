@@ -1,6 +1,6 @@
 #if defined(USE_ESP32_VARIANT_ESP32P4) || defined(USE_ESP32_VARIANT_ESP32S2) || defined(USE_ESP32_VARIANT_ESP32S3) || \
     defined(USE_ESP32_VARIANT_ESP32S31) || defined(USE_ESP32_VARIANT_ESP32H4)
-#include "usb_uart.h"
+#include "usb_uart_cp210x.h"
 #include "usb/usb_host.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -13,41 +13,37 @@
 namespace esphome::usb_uart {
 
 using namespace bytebuffer;
-/**
- * Silabs CP210x Commands
- */
 
-static constexpr uint8_t IFC_ENABLE = 0x00;       // Enable or disable the interface.
-static constexpr uint8_t SET_BAUDDIV = 0x01;      // Set the baud rate divisor.
-static constexpr uint8_t GET_BAUDDIV = 0x02;      // Get the baud rate divisor.
-static constexpr uint8_t SET_LINE_CTL = 0x03;     // Set the line control.
-static constexpr uint8_t GET_LINE_CTL = 0x04;     // Get the line control.
-static constexpr uint8_t SET_BREAK = 0x05;        // Set a BREAK.
-static constexpr uint8_t IMM_CHAR = 0x06;         // Send character out of order.
-static constexpr uint8_t SET_MHS = 0x07;          // Set modem handshaking.
-static constexpr uint8_t GET_MDMSTS = 0x08;       // Get modem status.
-static constexpr uint8_t SET_XON = 0x09;          // Emulate XON.
-static constexpr uint8_t SET_XOFF = 0x0A;         // Emulate XOFF.
-static constexpr uint8_t SET_EVENTMASK = 0x0B;    // Set the event mask.
-static constexpr uint8_t GET_EVENTMASK = 0x0C;    // Get the event mask.
-static constexpr uint8_t GET_EVENTSTATE = 0x16;   // Get the event state.
-static constexpr uint8_t SET_RECEIVE = 0x17;      // Set receiver max timeout.
-static constexpr uint8_t GET_RECEIVE = 0x18;      // Get receiver max timeout.
-static constexpr uint8_t SET_CHAR = 0x0D;         // Set special character individually.
-static constexpr uint8_t GET_CHARS = 0x0E;        // Get special characters.
-static constexpr uint8_t GET_PROPS = 0x0F;        // Get properties.
-static constexpr uint8_t GET_COMM_STATUS = 0x10;  // Get the serial status.
-static constexpr uint8_t RESET = 0x11;            // Reset.
-static constexpr uint8_t PURGE = 0x12;            // Purge.
-static constexpr uint8_t SET_FLOW = 0x13;         // Set flow control.
-static constexpr uint8_t GET_FLOW = 0x14;         // Get flow control.
-static constexpr uint8_t EMBED_EVENTS = 0x15;     // Control embedding of events in the data stream.
-static constexpr uint8_t GET_BAUDRATE = 0x1D;     // Get the baud rate.
-static constexpr uint8_t SET_BAUDRATE = 0x1E;     // Set the baud rate.
-static constexpr uint8_t SET_CHARS = 0x19;        // Set special characters.
-static constexpr uint8_t VENDOR_SPECIFIC = 0xFF;  // Vendor specific command.
+static constexpr uint8_t IFC_ENABLE = 0x00;
+static constexpr uint8_t SET_BAUDDIV = 0x01;
+static constexpr uint8_t GET_BAUDDIV = 0x02;
+static constexpr uint8_t SET_LINE_CTL = 0x03;
+static constexpr uint8_t GET_LINE_CTL = 0x04;
+static constexpr uint8_t SET_BREAK = 0x05;
+static constexpr uint8_t IMM_CHAR = 0x06;
+static constexpr uint8_t SET_MHS = 0x07;
+static constexpr uint8_t GET_MDMSTS = 0x08;
+static constexpr uint8_t SET_XON = 0x09;
+static constexpr uint8_t SET_XOFF = 0x0A;
+static constexpr uint8_t SET_EVENTMASK = 0x0B;
+static constexpr uint8_t GET_EVENTMASK = 0x0C;
+static constexpr uint8_t GET_EVENTSTATE = 0x16;
+static constexpr uint8_t SET_RECEIVE = 0x17;
+static constexpr uint8_t GET_RECEIVE = 0x18;
+static constexpr uint8_t SET_CHAR = 0x0D;
+static constexpr uint8_t GET_CHARS = 0x0E;
+static constexpr uint8_t GET_PROPS = 0x0F;
+static constexpr uint8_t GET_COMM_STATUS = 0x10;
+static constexpr uint8_t RESET = 0x11;
+static constexpr uint8_t PURGE = 0x12;
+static constexpr uint8_t SET_FLOW = 0x13;
+static constexpr uint8_t GET_FLOW = 0x14;
+static constexpr uint8_t EMBED_EVENTS = 0x15;
+static constexpr uint8_t GET_BAUDRATE = 0x1D;
+static constexpr uint8_t SET_BAUDRATE = 0x1E;
+static constexpr uint8_t SET_CHARS = 0x19;
+static constexpr uint8_t VENDOR_SPECIFIC = 0xFF;
 
-// VENDOR_SPECIFIC wValue reads
 static constexpr uint16_t GET_FW_VER_2N = 0x0010;
 static constexpr uint16_t GET_PARTNUM = 0x370B;
 
@@ -55,16 +51,13 @@ static constexpr uint8_t PARTNUM_CP2102N_QFN28 = 0x20;
 static constexpr uint8_t PARTNUM_CP2102N_QFN24 = 0x21;
 static constexpr uint8_t PARTNUM_CP2102N_QFN20 = 0x22;
 
-// CP2102N firmware up to 1.0.4 reads xon_limit as flow_replace (erratum E104)
 static constexpr uint32_t CP2102N_LAST_FW_WITHOUT_FLOW_CONTROL = 0x010004;
 
-// SET_MHS value bits. The high byte selects which lines the low byte changes.
 static constexpr uint16_t CONTROL_DTR = 0x0001;
 static constexpr uint16_t CONTROL_RTS = 0x0002;
 static constexpr uint16_t CONTROL_WRITE_DTR = 0x0100;
 static constexpr uint16_t CONTROL_WRITE_RTS = 0x0200;
 
-// CP210xFlowBlock::control_handshake bits
 static constexpr uint32_t SERIAL_DTR_MASK = 0x03;
 static constexpr uint32_t SERIAL_DTR_INACTIVE = 0x00;
 static constexpr uint32_t SERIAL_DTR_ACTIVE = 0x01;
@@ -73,7 +66,6 @@ static constexpr uint32_t SERIAL_DSR_HANDSHAKE = 1 << 4;
 static constexpr uint32_t SERIAL_DCD_HANDSHAKE = 1 << 5;
 static constexpr uint32_t SERIAL_DSR_SENSITIVITY = 1 << 6;
 
-// CP210xFlowBlock::flow_replace bits
 static constexpr uint32_t SERIAL_AUTO_TRANSMIT = 1 << 0;
 static constexpr uint32_t SERIAL_AUTO_RECEIVE = 1 << 1;
 static constexpr uint32_t SERIAL_RTS_MASK = 0xC0;
@@ -81,13 +73,9 @@ static constexpr uint32_t SERIAL_RTS_INACTIVE = 0x00;
 static constexpr uint32_t SERIAL_RTS_ACTIVE = 0x40;
 static constexpr uint32_t SERIAL_RTS_FLOW_CTL = 0x80;
 
-// Receive queue levels at which the chip sends XON and XOFF
 static constexpr uint32_t XON_XOFF_LIMIT = 128;
-// SET_CHARS block: EOF, error, break, event, XON and XOFF characters. XON and XOFF are the
-// termios defaults DC1 and DC3.
 static constexpr uint8_t SPECIAL_CHARS[] = {0, 0, 0, 0, 0x11, 0x13};
 
-// Put DTR and RTS into the block. Under RTS/CTS an asserted RTS hands the line to the chip.
 static void set_block_modem_lines(CP210xFlowBlock &block, bool dtr, bool rts) {
   block.control_handshake =
       (block.control_handshake & ~SERIAL_DTR_MASK) | (dtr ? SERIAL_DTR_ACTIVE : SERIAL_DTR_INACTIVE);
@@ -103,7 +91,6 @@ std::vector<CdcEps> USBUartTypeCP210X::parse_descriptors(usb_device_handle_t dev
   int conf_offset = 0, ep_offset;
   std::vector<CdcEps> cdc_devs{};
 
-  // Get required descriptors
   if (usb_host_get_device_descriptor(dev_hdl, &device_desc) != ESP_OK) {
     ESP_LOGE(TAG, "get_device_descriptor failed");
     return {};
@@ -154,7 +141,6 @@ std::vector<CdcEps> USBUartTypeCP210X::parse_descriptors(usb_device_handle_t dev
 bool USBUartTypeCP210X::config_device_step(uint8_t step, bool ok, const uint8_t *response) {
   switch (step) {
     case 0:
-      // A fresh device: the previous one's cached blocks must not steer modem_control_transfer()
       this->no_flow_control_ = false;
       this->flow_blocks_.fill({});
       this->config_transfer_(USB_VENDOR_DEV | usb_host::USB_DIR_IN, VENDOR_SPECIFIC, GET_PARTNUM, 0,
@@ -188,17 +174,13 @@ bool USBUartTypeCP210X::config_device_step(uint8_t step, bool ok, const uint8_t 
 
 bool USBUartTypeCP210X::config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok,
                                     const uint8_t *response) {
-  // On reload, skip the one-time IFC_ENABLE step (the interface is already enabled).
   if (reload)
     step++;
   const bool xon_xoff = channel->flow_control_ == uart::UART_FLOW_CONTROL_XON_XOFF;
   if (step >= 3) {
     if (this->no_flow_control_) {
-      // Firmware with erratum E104 takes flow_replace from xon_limit, so a SET_FLOW can drop RTS.
-      // Skip the flow control steps; the lines then stay on SET_MHS as the cached block has no CTS.
       step += 3;
     } else if (!xon_xoff) {
-      // SET_CHARS is only needed for XON/XOFF
       step++;
     }
   }
@@ -226,15 +208,12 @@ bool USBUartTypeCP210X::config_step(USBUartChannelBase *channel, uint8_t step, b
                              std::vector<uint8_t>(std::begin(SPECIAL_CHARS), std::end(SPECIAL_CHARS)));
       return true;
     case 4: {
-      // Read into the channel's cached block, which the next step edits and writes back
       this->config_transfer_(USB_VENDOR_IFC | usb_host::USB_DIR_IN, GET_FLOW, 0, intf,
                              std::vector<uint8_t>(sizeof(CP210xFlowBlock)),
                              reinterpret_cast<uint8_t *>(&this->flow_blocks_[channel->index_]));
       return true;
     }
     case 5: {
-      // Set flow control, re-applied on every settings change. The block also carries DTR and RTS,
-      // so this puts them on the wire too.
       auto &block = this->flow_blocks_[channel->index_];
       block.control_handshake &=
           ~(SERIAL_DSR_HANDSHAKE | SERIAL_DCD_HANDSHAKE | SERIAL_DSR_SENSITIVITY | SERIAL_CTS_HANDSHAKE);
@@ -250,7 +229,6 @@ bool USBUartTypeCP210X::config_step(USBUartChannelBase *channel, uint8_t step, b
       return true;
     }
     case 6:
-      // Raise the lines on open (init only)
       if (reload)
         return false;
       this->modem_control_transfer(channel);
@@ -261,7 +239,6 @@ bool USBUartTypeCP210X::config_step(USBUartChannelBase *channel, uint8_t step, b
 }
 
 void USBUartTypeCP210X::modem_control_transfer(USBUartChannelBase *channel) {
-  // Under RTS/CTS the chip drives RTS, so the lines go through SET_FLOW
   auto &block = this->flow_blocks_[channel->index_];
   if (block.control_handshake & SERIAL_CTS_HANDSHAKE) {
     set_block_modem_lines(block, channel->dtr_, channel->rts_);
@@ -283,7 +260,11 @@ void USBUartTypeCP210X::set_flow_transfer_(USBUartChannelBase *channel) {
   this->config_transfer_(USB_VENDOR_IFC | usb_host::USB_DIR_OUT, SET_FLOW, 0, channel->cdc_dev_.bulk_interface_number,
                          std::vector<uint8_t>(bytes, bytes + sizeof(block)));
 }
-}  // namespace esphome::usb_uart
 
-#endif  // USE_ESP32_VARIANT_ESP32P4 || USE_ESP32_VARIANT_ESP32S2 || USE_ESP32_VARIANT_ESP32S3 ||
-        // USE_ESP32_VARIANT_ESP32S31 || USE_ESP32_VARIANT_ESP32H4
+USBUartComponent *make_cp210x(USBUartClient *client, usb_host::UsbDevice *dev) {
+  return new USBUartTypeCP210X(client, dev);
+}
+
+}
+
+#endif

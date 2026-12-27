@@ -531,6 +531,23 @@ void SerialProxy::on_usb_connection_changed_(bool connected) {
 }
 #endif
 
+uint32_t SerialProxy::get_configured_modem_pins() const {
+  bool rts = this->rts_pin_ != nullptr;
+  bool dtr = this->dtr_pin_ != nullptr;
+#ifdef USE_SERIAL_PROXY_USB_IDENTITY
+  if (this->usb_channel_ != nullptr) {
+    rts |= this->usb_channel_->has_rts();
+    dtr |= this->usb_channel_->has_dtr();
+  }
+#endif
+#ifdef USE_SERIAL_PROXY_HOST_UART
+  if (this->host_uart_ != nullptr)
+    rts = dtr = true;
+#endif
+  return (rts ? static_cast<uint32_t>(SERIAL_PROXY_LINE_STATE_FLAG_RTS) : 0u) |
+         (dtr ? static_cast<uint32_t>(SERIAL_PROXY_LINE_STATE_FLAG_DTR) : 0u);
+}
+
 uint32_t SerialProxy::get_modem_pins() const {
   bool rts = this->rts_state_;
   bool dtr = this->dtr_state_;
