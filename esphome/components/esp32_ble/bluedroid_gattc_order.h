@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "esphome/core/helpers.h"
+#include "bluedroid_bytes.h"
 
 namespace esphome::esp32_ble {
 
@@ -17,7 +17,7 @@ static constexpr size_t ATT_MAX_MTU = 517;
 /// Sort records of `size` bytes that each start with a little-endian handle, in place; a partial tail is left alone.
 inline void sort_records_by_handle(uint8_t *records, size_t len, size_t size) {
   const size_t count = len / size;
-  auto handle = [records, size](size_t i) { return encode_uint16(records[i * size + 1], records[i * size]); };
+  auto handle = [records, size](size_t i) { return bt_get_le16(records + i * size); };
   for (size_t i = 1; i < count; i++) {
     const uint16_t current = handle(i);
     size_t j = i;

@@ -6,6 +6,7 @@
 #ifdef USE_BT_HID_SELECT
 #include "select/bt_hid_device_select.h"
 #endif
+#include "esphome/components/hid/gamepad.h"
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
 
@@ -677,8 +678,12 @@ bool BTHIDDevice::has_address() const {
 bool BTHIDDevice::is_pairing() const { return host().pairing == this; }
 
 void BTHIDDevice::setup() {
-  if (host().devices.empty())
+  if (host().devices.empty()) {
     bt_host::add_gap_handler(gap_cb, nullptr);
+    hid::set_bluetooth_address_source([]() -> const uint8_t * {
+      return esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED ? esp_bt_dev_get_address() : nullptr;
+    });
+  }
   host().devices.push_back(this);
 #ifdef USE_BT_PAIRING
   if (this->pairing_ != nullptr) {

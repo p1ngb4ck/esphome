@@ -2,11 +2,16 @@
 // (~16 KB with newlib, ~4 KB with picolibc).
 // Same parsing as espressif/esp-idf#19235; drop once ESPHome uses an ESP-IDF release that contains it.
 
+#if __has_include("esphome/core/defines.h")
 #include "esphome/core/defines.h"
+#endif
 
 #if defined(USE_ESP_IDF) && defined(USE_ESP32_BLE_BLUEDROID_HEX_WRAPS)
 
 #include "bluedroid_hex.h"
+
+#undef btc_config_get_bin
+#undef string_to_bdaddr
 
 // Set with Bluedroid's private include dirs for this file only (native ESP-IDF toolchain).
 // The headers only feed the drift checks below, so they are skipped where the headers are unreachable.

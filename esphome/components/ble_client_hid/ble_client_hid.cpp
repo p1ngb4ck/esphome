@@ -625,6 +625,17 @@ uint8_t BLEClientHID::get_device_kinds() const {
   return kinds;
 }
 
+uint32_t BLEClientHID::get_button_mask() const {
+  if (!this->hid_connected_)
+    return 0;
+  uint32_t mask = 0;
+  for (const auto &context : this->hid_services_) {
+    if (context.report_map != nullptr)
+      mask |= context.report_map->button_mask();
+  }
+  return mask;
+}
+
 void BLEClientHID::dump_config() {
   ESP_LOGCONFIG(TAG, "BLE Client HID:");
   ESP_LOGCONFIG(TAG, "  MAC address: %s", this->dynamic_ ? "set by pairing" : this->parent()->address_str());

@@ -8,6 +8,7 @@
 #include "ble_advertising.h"
 #endif
 
+#include <atomic>
 #include <functional>
 #include <span>
 
@@ -27,6 +28,12 @@
 #include <esp_gap_ble_api.h>
 #include <esp_gattc_api.h>
 #include <esp_gatts_api.h>
+
+#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
+namespace esphome::package_manager {
+class PackageManager;
+}
+#endif
 
 namespace esphome::esp32_ble {
 
@@ -103,6 +110,8 @@ enum BLEComponentState : uint8_t {
   BLE_COMPONENT_STATE_ENABLE,
   /** BLE is active. */
   BLE_COMPONENT_STATE_ACTIVE,
+  BLE_COMPONENT_STATE_STARTING,
+  BLE_COMPONENT_STATE_STOPPING,
 };
 
 class ESP32BLE final : public Component {
@@ -130,8 +139,17 @@ class ESP32BLE final : public Component {
     }
     this->request_state_(true);
   }
-  /// Codegen: usb_bluetooth (bluedroid: true) is in the config - Bluedroid starts only with its dongle ready.
-  void set_wait_for_usb_bluetooth(bool wait) { this->wait_usb_bt_ = wait; }
+  /// usb_bluetooth (bluedroid: true) runs: Bluedroid starts only with its dongle ready, or once USB enumeration
+  /// settled without a dongle (false).
+  void set_wait_for_usb_bluetooth(bool wait) {
+    this->wait_usb_bt_ = wait;
+    this->start_if_allowed_();
+  }
+#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
+  void set_package_manager(package_manager::PackageManager *package_manager) {
+    this->package_manager_ = package_manager;
+  }
+#endif
   /// usb_bluetooth: its dongle is fully initialized (firmware loaded, HCI attached).
   void usb_bluetooth_ready() {
     this->usb_bt_ready_ = true;
@@ -160,6 +178,7 @@ class ESP32BLE final : public Component {
 #endif
   ESPHOME_ALWAYS_INLINE bool is_active() { return this->state_ == BLE_COMPONENT_STATE_ACTIVE; }
   void setup() override;
+  bool teardown() override;
   void loop() override;
   void dump_config() override;
   /// Adapter MAC in printable (MSB-first) order; all-zero until the stack is up.
@@ -240,6 +259,9 @@ class ESP32BLE final : public Component {
 
   bool ble_setup_();
   bool ble_dismantle_();
+  bool start_work_(bool setup);
+  static void work_task_(void *arg);
+  void finish_work_();
   void request_state_(bool enable);
   // Drop what the old stack queued; the next stack reuses the same interface ids.
   void drain_ble_events_() {
@@ -329,7 +351,10 @@ class ESP32BLE final : public Component {
   BLEComponentState state_{BLE_COMPONENT_STATE_OFF};  // 1 byte (uint8_t enum)
   bool restart_requested_{false};                     // restart(): brought up again once down
   bool enable_on_boot_{};                             // 1 byte
-  bool start_allowed_() const { return this->wifi_done_ && (!this->wait_usb_bt_ || this->usb_bt_ready_); }
+  bool start_allowed_() const {
+    return this->wifi_done_ && this->hosted_stock_ && this->packages_settled_ &&
+           (!this->wait_usb_bt_ || this->usb_bt_ready_);
+  }
   void start_if_allowed_() {
     if (this->start_pending_ && this->start_allowed_()) {
       this->start_pending_ = false;
@@ -339,7 +364,15 @@ class ESP32BLE final : public Component {
   bool wifi_done_{true};        // false in setup() until WiFi's start-up is done (USE_WIFI)
   bool wait_usb_bt_{false};     // usb_bluetooth in the config: wait for its dongle
   bool usb_bt_ready_{false};
+  bool hosted_stock_{true};
+  bool packages_settled_{true};
   bool start_pending_{false};   // an enable() came before the conditions were met
+  bool stop_requested_{false};
+  bool work_setup_{false};
+  std::atomic<uint8_t> work_{0};
+#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
+  package_manager::PackageManager *package_manager_{nullptr};
+#endif
   // Peers already warned about a failed conn param update, one per connection; all-zero is free
   esp_bd_addr_t conn_param_failed_bdas_[USE_ESP32_BLE_MAX_CONNECTIONS]{};
 #ifdef USE_ESP32_BLE_ADVERTISING

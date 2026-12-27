@@ -32,6 +32,7 @@
 #if IS_VALID_PLATFORM
 
 BluetoothA2DPCommon* actual_bluetooth_a2dp_common = nullptr;
+std::atomic<uint32_t> a2dp_calls_inside{0};
 
 extern "C" void ccall_bt_app_task_handler(void* arg) {
   if (actual_bluetooth_a2dp_common)
@@ -40,6 +41,7 @@ extern "C" void ccall_bt_app_task_handler(void* arg) {
 
 extern "C" void ccall_app_gap_callback(esp_bt_gap_cb_event_t event,
                                        esp_bt_gap_cb_param_t* param) {
+  A2DPCallGuard guard;
   ESP_LOGVV(BT_AV_TAG, "%s", __func__);
   if (actual_bluetooth_a2dp_common)
     actual_bluetooth_a2dp_common->app_gap_callback(event, param);
@@ -47,12 +49,14 @@ extern "C" void ccall_app_gap_callback(esp_bt_gap_cb_event_t event,
 
 extern "C" void ccall_app_rc_ct_callback(esp_avrc_ct_cb_event_t event,
                                          esp_avrc_ct_cb_param_t* param) {
+  A2DPCallGuard guard;
   if (actual_bluetooth_a2dp_common)
     actual_bluetooth_a2dp_common->app_rc_ct_callback(event, param);
 }
 
 extern "C" void ccall_app_a2d_callback(esp_a2d_cb_event_t event,
                                        esp_a2d_cb_param_t* param) {
+  A2DPCallGuard guard;
   if (actual_bluetooth_a2dp_common)
     actual_bluetooth_a2dp_common->app_a2d_callback(event, param);
 }
@@ -66,6 +70,7 @@ extern "C" void ccall_av_hdl_stack_evt(uint16_t event, void* p_param) {
 
 void ccall_app_rc_tg_callback(esp_avrc_tg_cb_event_t event,
                               esp_avrc_tg_cb_param_t* param) {
+  A2DPCallGuard guard;
   ESP_LOGVV(BT_AV_TAG, "%s", __func__);
   if (actual_bluetooth_a2dp_common)
     actual_bluetooth_a2dp_common->app_rc_tg_callback(event, param);
@@ -518,6 +523,17 @@ void BluetoothA2DPCommon::app_task_start_up() {
   }
 }
 
+bool BluetoothA2DPCommon::shut_down_app_task_when_idle() {
+  if (a2dp_calls_inside.load() != 0 || app_task_busy.load())
+    return false;
+  if (app_task_queue != nullptr && uxQueueMessagesWaiting(app_task_queue) != 0)
+    return false;
+  if (app_task_handle != nullptr && eTaskGetState(app_task_handle) != eBlocked)
+    return false;
+  app_task_shut_down();
+  return true;
+}
+
 void BluetoothA2DPCommon::app_task_shut_down(void) {
   ESP_LOGVV(BT_AV_TAG, "%s", __func__);
   if (app_task_handle != nullptr) {
@@ -545,6 +561,7 @@ void BluetoothA2DPCommon::app_task_handler(void* arg) {
     /* receive message from work queue and handle it */
     if (pdTRUE ==
         xQueueReceive(app_task_queue, &msg, (TickType_t)portMAX_DELAY)) {
+      app_task_busy.store(true);
       ESP_LOGVV(BT_APP_TAG, "%s, signal: 0x%x, event: 0x%x", __func__, msg.sig,
                msg.event);
 
@@ -560,6 +577,7 @@ void BluetoothA2DPCommon::app_task_handler(void* arg) {
       if (msg.param) {
         free(msg.param);
       }
+      app_task_busy.store(false);
     }
   }
 }

@@ -14,9 +14,7 @@
 #ifdef USE_A2DP_SOURCE_NUMBER
 #include "esphome/components/number/number.h"
 #endif
-#ifdef USE_BT_PAIRING
 #include "esphome/components/bt_host/bt_host.h"
-#endif
 #ifdef USE_A2DP_SOURCE_PAUSE_BLE_SCAN
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
 #endif
@@ -43,18 +41,44 @@ struct DiscoveredDevice {
   int rssi;
 };
 
-class A2DPSource : public Component
+class A2DPSource : public Component,
+                   public bt_host::AudioHost
 #ifdef USE_BT_PAIRING
     ,
                    public bt_host::PairingTarget
 #endif
 {
  public:
+  bool audio_running() const override { return this->started_.load(); }
+  bool audio_connected() const override { return this->connected_.load(); }
+  bool audio_streaming() const override { return this->streaming_.load(); }
+  bool audio_paging() const override { return this->paging_; }
+  bool audio_stored() const override { return this->has_stored_device(); }
+  std::string audio_name() override;
+  int32_t audio_delay_ms() const override { return this->output_delay_ms(); }
+  void audio_set_delay_ms(int32_t ms) override { this->set_output_delay_ms(ms); }
+  void audio_set_paging(bool paging) override { this->set_paging(paging); }
+  void audio_set_paging_interval(uint32_t seconds) override { this->set_paging_interval(seconds); }
+  void audio_set_reconnect_paused(bool paused) override { this->set_reconnect_paused(paused); }
+  size_t audio_write(const uint8_t *data, size_t length, uint32_t ticks_to_wait) override {
+    return this->write_audio(data, length, ticks_to_wait);
+  }
+  void audio_clear() override { this->clear_audio(); }
+  bool audio_has_data() const override { return this->has_audio(); }
+  void audio_set_speaker_active(bool active) override { this->set_speaker_active(active); }
+  void audio_set_speaker_finishing() override { this->set_speaker_finishing(); }
+  void audio_set_volume(uint8_t volume) override { this->set_output_volume(volume); }
+  uint32_t audio_take_played_frames() override { return this->take_played_frames(); }
+  template<typename F> void add_on_state_callback(F &&callback) {
+    this->state_callbacks_.add(std::forward<F>(callback));
+  }
+
   float get_setup_priority() const override { return esphome::setup_priority::AFTER_CONNECTION; }
 
   void setup() override;
   void loop() override;
   void dump_config() override;
+  bool teardown() override;
 
 #ifdef USE_MICROPHONE
   void set_microphone_source(microphone::MicrophoneSource *mic_source) { this->mic_source_ = mic_source; }
@@ -92,18 +116,20 @@ class A2DPSource : public Component
 
   /// @brief How long the connected device takes to play what it receives (ms), as set for it; 0
   ///        while none is connected. Kept per device.
-  uint32_t output_delay_ms() const {
+  int32_t output_delay_ms() const {
     if (!this->connected_.load())
       return 0;
-    const uint32_t set = this->delay_ms_.load(std::memory_order_relaxed);
+    const int32_t set = this->delay_ms_.load(std::memory_order_relaxed);
     if (set != 0)
       return set;
-    return std::min<uint32_t>(this->reported_delay_ms_.load(std::memory_order_relaxed),
-                              this->max_delay_ms_.load(std::memory_order_relaxed));
+    return static_cast<int32_t>(std::min<uint32_t>(this->reported_delay_ms_.load(std::memory_order_relaxed),
+                                                   this->max_delay_ms_.load(std::memory_order_relaxed)));
   }
   /// @brief Sets and keeps the delay of the connected device.
-  void set_output_delay_ms(uint32_t ms);
+  void set_output_delay_ms(int32_t ms);
   static constexpr uint32_t MAX_OUTPUT_DELAY_MS = 1600;
+  static constexpr int32_t MIN_OUTPUT_DELAY_MS = -800;
+  int32_t min_output_delay_ms() const { return MIN_OUTPUT_DELAY_MS; }
   /// @brief The most a delay may be set to (what its user has room for, e.g. a video player's sound
   ///        lead), at most MAX_OUTPUT_DELAY_MS. A larger kept delay stays kept; its user clamps it.
   void set_max_output_delay_ms(uint32_t ms);
@@ -176,14 +202,7 @@ class A2DPSource : public Component
   void clear_audio();
   bool has_audio() const;
   /// @brief A speaker that becomes active starts the stream only once the buffer is full.
-  void set_speaker_active(bool active) {
-    if (!active) {
-      this->speaker_active_.store(false);
-    } else if (!this->speaker_active_.exchange(true)) {
-      this->priming_.store(true);
-    }
-    this->speaker_finishing_.store(false);
-  }
+  void set_speaker_active(bool active);
   /// @brief The speaker's input ended: what is buffered plays out, however little.
   void set_speaker_finishing() { this->speaker_finishing_.store(true); }
   /// @brief 0..127; sent to the sink as absolute volume when connected.
@@ -235,7 +254,11 @@ class A2DPSource : public Component
   void check_pick_failed_(uint8_t conn_state);
 #endif
   uint8_t connected_addr_[ESP_BD_ADDR_LEN]{};  // main loop
-  RingbufHandle_t ring_{nullptr};
+  std::atomic<RingbufHandle_t> ring_{nullptr};
+  RingbufHandle_t retired_ring_{nullptr};
+  mutable std::atomic<uint8_t> ring_users_{0};
+  std::atomic<bool> ring_wanted_{false};
+  std::atomic<bool> ring_retire_{false};
   size_t ring_bytes_{0};
   std::atomic<bool> speaker_active_{false};
   std::atomic<bool> speaker_finishing_{false};
@@ -255,7 +278,7 @@ class A2DPSource : public Component
 
   std::atomic<bool> pairing_mode_{false};
   std::atomic<bool> connected_{false};
-  std::atomic<uint32_t> delay_ms_{0};
+  std::atomic<int32_t> delay_ms_{0};
   std::atomic<uint32_t> reported_delay_ms_{0};
   std::atomic<uint32_t> max_delay_ms_{MAX_OUTPUT_DELAY_MS};
   ESPPreferenceObject delay_pref_;
@@ -265,8 +288,13 @@ class A2DPSource : public Component
 #endif
   void load_output_delay_();
   void publish_output_delay_();
+  void changed_();
+  bool make_ring_();
+  bool ring_per_use_() const;
+  void update_ring_();
   std::atomic<bool> streaming_{false};
   std::atomic<bool> started_{false};
+  bool stopping_{false};
   std::atomic<bool> paired_pending_{false};
   std::atomic<bool> connect_pending_{false};
   std::atomic<bool> disconnect_pending_{false};
@@ -306,6 +334,7 @@ class A2DPSource : public Component
   std::vector<Trigger<> *> disconnected_triggers_;
   std::vector<Trigger<> *> streaming_start_triggers_;
   std::vector<Trigger<> *> streaming_stop_triggers_;
+  CallbackManager<void()> state_callbacks_;
 };
 
 template<typename... Ts> class StartPairingAction : public Action<Ts...>, public Parented<A2DPSource> {

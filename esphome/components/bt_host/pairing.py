@@ -17,12 +17,19 @@ from esphome.components.globals import GlobalsComponent
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_ADDRESS,
+    CONF_CODE,
+    CONF_DELAY,
     CONF_DURATION,
     CONF_FILE,
     CONF_ID,
+    CONF_INDEX,
     CONF_KEY,
     CONF_MAX_CONNECTIONS,
+    CONF_MESSAGE,
+    CONF_OFFSET,
     CONF_RESTORE_VALUE,
+    CONF_SECONDS,
+    CONF_STEP,
     CONF_TRIGGER_ID,
     CONF_TYPE,
 )
@@ -43,13 +50,24 @@ CONF_MAX_DEVICES = "max_devices"
 CONF_ON_STATUS = "on_status"
 CONF_ON_CONNECTED = "on_connected"
 CONF_ON_DISCONNECTED = "on_disconnected"
+CONF_ON_SCANNED = "on_scanned"
+CONF_ON_RECORDS = "on_records"
+CONF_ON_DEVICES = "on_devices"
+CONF_ON_READ = "on_read"
+CONF_ON_MISSING = "on_missing"
+CONF_KINDS = "kinds"
 CONF_MAX_HID_DEVICES = "max_hid_devices"
 CONF_MAX_BROADCAST_DEVICES = "max_broadcast_devices"
 CONF_SLOTS = "slots"
+CONF_ON_NONE = "on_none"
+CONF_PAGING = "paging"
+CONF_PAUSED = "paused"
 
 bt_host_ns = cg.esphome_ns.namespace("bt_host")
 # A HIDInput too (with max_hid_devices): hid_id for LVGL and the hid platforms.
-BTHost = bt_host_ns.class_("BTHost", cg.Component, hid.HIDInput)
+DevicePicker = bt_host_ns.class_("DevicePicker")
+Host = bt_host_ns.class_("Host")
+BTHost = bt_host_ns.class_("BTHost", cg.Component, hid.HIDInput, DevicePicker, Host)
 ForgetAllAction = bt_host_ns.class_(
     "ForgetAllAction", automation.Action, cg.Parented.template(BTHost)
 )
@@ -59,12 +77,27 @@ ForgetAction = bt_host_ns.class_(
 LogAction = bt_host_ns.class_(
     "LogAction", automation.Action, cg.Parented.template(BTHost)
 )
-ScanAction = bt_host_ns.class_(
-    "ScanAction", automation.Action, cg.Parented.template(BTHost)
-)
-CancelScanAction = bt_host_ns.class_(
-    "CancelScanAction", automation.Action, cg.Parented.template(BTHost)
-)
+ScanAction = bt_host_ns.class_("ScanAction", automation.Action)
+CancelScanAction = bt_host_ns.class_("CancelScanAction", automation.Action)
+IsConnectedCondition = bt_host_ns.class_("IsConnectedCondition", automation.Condition)
+IsActiveCondition = bt_host_ns.class_("IsActiveCondition", automation.Condition)
+IsScanningCondition = bt_host_ns.class_("IsScanningCondition", automation.Condition)
+HasDeviceKindCondition = bt_host_ns.class_("HasDeviceKindCondition", automation.Condition)
+HasConnectedCondition = bt_host_ns.class_("HasConnectedCondition", automation.Condition)
+ConnectedReadAction = bt_host_ns.class_("ConnectedReadAction", automation.Action)
+PairFoundAction = bt_host_ns.class_("PairFoundAction", automation.Action)
+PairReplyAction = bt_host_ns.class_("PairReplyAction", automation.Action)
+PairCancelAction = bt_host_ns.class_("PairCancelAction", automation.Action)
+PairPresetAction = bt_host_ns.class_("PairPresetAction", automation.Action)
+CodeIsPinCondition = bt_host_ns.class_("CodeIsPinCondition", automation.Condition)
+HasPresetPinCondition = bt_host_ns.class_("HasPresetPinCondition", automation.Condition)
+StatusIsPromptCondition = bt_host_ns.class_("StatusIsPromptCondition", automation.Condition)
+StateReadAction = bt_host_ns.class_("StateReadAction", automation.Action)
+FoundReadAction = bt_host_ns.class_("FoundReadAction", automation.Action)
+RecordReadAction = bt_host_ns.class_("RecordReadAction", automation.Action)
+ScannedTrigger = bt_host_ns.class_("ScannedTrigger", automation.Trigger.template())
+RecordsTrigger = bt_host_ns.class_("RecordsTrigger", automation.Trigger.template())
+DevicesTrigger = bt_host_ns.class_("DevicesTrigger", automation.Trigger.template())
 StatusTrigger = bt_host_ns.class_(
     "StatusTrigger", automation.Trigger.template(cg.std_string)
 )
@@ -88,17 +121,23 @@ DeviceControlTrigger = bt_host_ns.class_(
     "DeviceControlTrigger",
     automation.Trigger.template(cg.std_string, cg.std_string, cg.int_),
 )
-PairAction = bt_host_ns.class_(
-    "PairAction", automation.Action, cg.Parented.template(BTHost)
+PairAction = bt_host_ns.class_("PairAction", automation.Action)
+ConnectAction = bt_host_ns.class_("ConnectAction", automation.Action)
+DisconnectAction = bt_host_ns.class_("DisconnectAction", automation.Action)
+UnpairAction = bt_host_ns.class_("UnpairAction", automation.Action)
+AudioHost = bt_host_ns.class_("AudioHost")
+AudioReadAction = bt_host_ns.class_("AudioReadAction", automation.Action)
+AudioSetDelayAction = bt_host_ns.class_("AudioSetDelayAction", automation.Action)
+AudioSetPagingAction = bt_host_ns.class_("AudioSetPagingAction", automation.Action)
+AudioSetPagingIntervalAction = bt_host_ns.class_(
+    "AudioSetPagingIntervalAction", automation.Action
 )
-ConnectAction = bt_host_ns.class_(
-    "ConnectAction", automation.Action, cg.Parented.template(BTHost)
+AudioSetReconnectPausedAction = bt_host_ns.class_(
+    "AudioSetReconnectPausedAction", automation.Action
 )
-DisconnectAction = bt_host_ns.class_(
-    "DisconnectAction", automation.Action, cg.Parented.template(BTHost)
-)
-UnpairAction = bt_host_ns.class_(
-    "UnpairAction", automation.Action, cg.Parented.template(BTHost)
+AudioIsPagingCondition = bt_host_ns.class_("AudioIsPagingCondition", automation.Condition)
+AudioIsConnectedCondition = bt_host_ns.class_(
+    "AudioIsConnectedCondition", automation.Condition
 )
 
 
@@ -207,6 +246,9 @@ _BASE_SCHEMA = cv.Schema(
         # device
         cv.Optional(CONF_ON_CONNECTED): _automation(ConnectionTrigger),
         cv.Optional(CONF_ON_DISCONNECTED): _automation(ConnectionTrigger),
+        cv.Optional(CONF_ON_SCANNED): _automation(ScannedTrigger),
+        cv.Optional(CONF_ON_RECORDS): _automation(RecordsTrigger),
+        cv.Optional(CONF_ON_DEVICES): _automation(DevicesTrigger),
         # A file under a storage's mount_path; without it the database is kept in
         # preferences. Read once the storage is mounted, rewritten on every change.
         cv.Optional(CONF_FILE): _validate_file,
@@ -272,7 +314,14 @@ async def to_code(config):
             await automation.build_automation(
                 trigger, [(cg.std_string, "device")], conf
             )
+    for key in (CONF_ON_SCANNED, CONF_ON_RECORDS):
+        for conf in config.get(key, []):
+            trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+            await automation.build_automation(trigger, [], conf)
     if config[CONF_MAX_HID_DEVICES]:
+        for conf in config.get(CONF_ON_DEVICES, []):
+            trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+            await automation.build_automation(trigger, [], conf)
         cg.add_define("USE_BT_PAIRING_HID")
         cg.add(var.set_max_hid_devices(config[CONF_MAX_HID_DEVICES]))
         hid.setup_hid_layout(var, config[hid.CONF_LAYOUT], config[hid.CONF_NUM_LOCK])
@@ -344,31 +393,68 @@ async def pairing_simple_action_to_code(config, action_id, template_arg, args):
     return var
 
 
-@automation.register_action(
-    "bt_host.cancel_scan", CancelScanAction, PAIRING_ACTION_SCHEMA, synchronous=True
-)
-async def cancel_scan_action_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
+def _drop_empty_id(value):
+    if isinstance(value, dict) and CONF_ID in value and value[CONF_ID] is None:
+        return {key: item for key, item in value.items() if key != CONF_ID}
+    return value
+
+
+def _host_schema(extra=None):
+    return cv.All(
+        _drop_empty_id,
+        cv.Schema({cv.Optional(CONF_ID): cv.use_id(Host), **(extra or {})}),
+    )
+
+
+HOST_ID_SCHEMA = automation.maybe_simple_id(_host_schema())
+
+
+async def _host_object(config, object_id, template_arg):
+    var = cg.new_Pvariable(object_id, template_arg)
+    if CONF_ID in config:
+        cg.add(var.set_host(await cg.get_variable(config[CONF_ID])))
     return var
+
+
+@automation.register_action(
+    "bt_host.cancel_scan", CancelScanAction, HOST_ID_SCHEMA, synchronous=True
+)
+@automation.register_action(
+    "bt_host.pair_cancel", PairCancelAction, HOST_ID_SCHEMA, synchronous=True
+)
+@automation.register_action(
+    "bt_host.pair_preset", PairPresetAction, HOST_ID_SCHEMA, synchronous=True
+)
+async def host_simple_action_to_code(config, action_id, template_arg, args):
+    return await _host_object(config, action_id, template_arg)
+
+
+@automation.register_condition("bt_host.is_active", IsActiveCondition, HOST_ID_SCHEMA)
+@automation.register_condition("bt_host.is_scanning", IsScanningCondition, HOST_ID_SCHEMA)
+@automation.register_condition("bt_host.code_is_pin", CodeIsPinCondition, HOST_ID_SCHEMA)
+@automation.register_condition(
+    "bt_host.has_preset_pin", HasPresetPinCondition, HOST_ID_SCHEMA
+)
+async def host_simple_condition_to_code(config, condition_id, template_arg, args):
+    return await _host_object(config, condition_id, template_arg)
 
 
 @automation.register_action(
     "bt_host.scan",
     ScanAction,
     automation.maybe_simple_id(
-        {
-            cv.GenerateID(): cv.use_id(BTHost),
-            cv.Optional(CONF_DURATION, default="20s"): cv.templatable(
-                cv.positive_time_period_milliseconds
-            ),
-        }
+        _host_schema(
+            {
+                cv.Optional(CONF_DURATION, default="20s"): cv.templatable(
+                    cv.positive_time_period_milliseconds
+                ),
+            }
+        )
     ),
     synchronous=True,
 )
 async def scan_action_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
+    var = await _host_object(config, action_id, template_arg)
     duration = config[CONF_DURATION]
     if not cg.is_template(duration):
         duration = duration.total_milliseconds
@@ -382,11 +468,8 @@ def _validate_address(value):
     return str(cv.mac_address(value))
 
 
-ADDRESS_ACTION_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.use_id(BTHost),
-        cv.Required(CONF_ADDRESS): cv.templatable(_validate_address),
-    }
+ADDRESS_ACTION_SCHEMA = _host_schema(
+    {cv.Required(CONF_ADDRESS): cv.templatable(_validate_address)}
 )
 
 
@@ -403,11 +486,304 @@ ADDRESS_ACTION_SCHEMA = cv.Schema(
     "bt_host.unpair", UnpairAction, ADDRESS_ACTION_SCHEMA, synchronous=True
 )
 async def address_action_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
+    var = await _host_object(config, action_id, template_arg)
     cg.add(
         var.set_address(await cg.templatable(config[CONF_ADDRESS], args, cg.std_string))
     )
+    return var
+
+
+@automation.register_condition(
+    "bt_host.is_connected", IsConnectedCondition, ADDRESS_ACTION_SCHEMA
+)
+async def is_connected_to_code(config, condition_id, template_arg, args):
+    var = await _host_object(config, condition_id, template_arg)
+    cg.add(
+        var.set_address(await cg.templatable(config[CONF_ADDRESS], args, cg.std_string))
+    )
+    return var
+
+
+@automation.register_condition(
+    "bt_host.has_device_kind",
+    HasDeviceKindCondition,
+    _host_schema({cv.Required(CONF_KINDS): cv.templatable(cv.int_range(min=0, max=255))}),
+)
+async def has_device_kind_to_code(config, condition_id, template_arg, args):
+    var = await _host_object(config, condition_id, template_arg)
+    cg.add(var.set_kinds(await cg.templatable(config[CONF_KINDS], args, cg.int_)))
+    return var
+
+
+@automation.register_action(
+    "bt_host.pair_found",
+    PairFoundAction,
+    _host_schema({cv.Required(CONF_INDEX): cv.templatable(cv.int_range(min=0))}),
+    synchronous=True,
+)
+async def pair_found_to_code(config, action_id, template_arg, args):
+    var = await _host_object(config, action_id, template_arg)
+    cg.add(var.set_index(await cg.templatable(config[CONF_INDEX], args, cg.int_)))
+    return var
+
+
+@automation.register_action(
+    "bt_host.pair_reply",
+    PairReplyAction,
+    _host_schema({cv.Required(CONF_CODE): cv.templatable(cv.string)}),
+    synchronous=True,
+)
+async def pair_reply_to_code(config, action_id, template_arg, args):
+    var = await _host_object(config, action_id, template_arg)
+    cg.add(var.set_code(await cg.templatable(config[CONF_CODE], args, cg.std_string)))
+    return var
+
+
+@automation.register_condition(
+    "bt_host.status_is_prompt",
+    StatusIsPromptCondition,
+    cv.Schema({cv.Required(CONF_MESSAGE): cv.templatable(cv.string)}),
+)
+async def status_is_prompt_to_code(config, condition_id, template_arg, args):
+    var = cg.new_Pvariable(condition_id, template_arg)
+    cg.add(var.set_message(await cg.templatable(config[CONF_MESSAGE], args, cg.std_string)))
+    return var
+
+
+@automation.register_action(
+    "bt_host.state_read",
+    StateReadAction,
+    _host_schema(
+        {cv.Required(CONF_ON_READ): automation.validate_automation(single=True)}
+    ),
+    synchronous=True,
+)
+async def state_read_to_code(config, action_id, template_arg, args):
+    var = await _host_object(config, action_id, template_arg)
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [(cg.bool_, "scanning"), (cg.int_, "found"), (cg.int_, "paired")],
+        config[CONF_ON_READ],
+    )
+    return var
+
+
+LIST_READ_SCHEMA = _host_schema(
+    {
+        cv.Required(CONF_INDEX): cv.templatable(cv.int_range(min=0)),
+        cv.Optional(CONF_OFFSET): cv.templatable(cv.int_range(min=0)),
+        cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        cv.Optional(CONF_ON_MISSING): automation.validate_automation(single=True),
+    }
+)
+
+
+async def _list_read_to_code(config, action_id, template_arg, args, read_args):
+    var = await _host_object(config, action_id, template_arg)
+    cg.add(var.set_index(await cg.templatable(config[CONF_INDEX], args, cg.int_)))
+    if CONF_OFFSET in config:
+        cg.add(var.set_offset(await cg.templatable(config[CONF_OFFSET], args, cg.int_)))
+    await automation.build_automation(
+        var.get_read_trigger(), read_args, config[CONF_ON_READ]
+    )
+    if CONF_ON_MISSING in config:
+        await automation.build_automation(
+            var.get_missing_trigger(), [(cg.int_, "index")], config[CONF_ON_MISSING]
+        )
+    return var
+
+
+@automation.register_action(
+    "bt_host.found_read", FoundReadAction, LIST_READ_SCHEMA, synchronous=True
+)
+async def found_read_to_code(config, action_id, template_arg, args):
+    return await _list_read_to_code(
+        config,
+        action_id,
+        template_arg,
+        args,
+        [
+            (cg.int_, "index"),
+            (cg.std_string, "name"),
+            (cg.std_string, "address"),
+            (cg.int_, "kind"),
+            (cg.bool_, "le"),
+            (cg.bool_, "paired"),
+        ],
+    )
+
+
+@automation.register_action(
+    "bt_host.record_read", RecordReadAction, LIST_READ_SCHEMA, synchronous=True
+)
+async def record_read_to_code(config, action_id, template_arg, args):
+    return await _list_read_to_code(
+        config,
+        action_id,
+        template_arg,
+        args,
+        [
+            (cg.int_, "index"),
+            (cg.std_string, "name"),
+            (cg.std_string, "address"),
+            (cg.bool_, "le"),
+            (cg.bool_, "connected"),
+            (cg.int_, "kinds"),
+            (cg.bool_, "pairing_slot"),
+        ],
+    )
+
+
+@automation.register_condition(
+    "bt_host.has_connected",
+    HasConnectedCondition,
+    _host_schema({cv.Required(CONF_INDEX): cv.templatable(cv.int_range(min=0))}),
+)
+async def has_connected_to_code(config, condition_id, template_arg, args):
+    var = await _host_object(config, condition_id, template_arg)
+    cg.add(var.set_index(await cg.templatable(config[CONF_INDEX], args, cg.int_)))
+    return var
+
+
+@automation.register_action(
+    "bt_host.connected_read",
+    ConnectedReadAction,
+    _host_schema(
+        {
+            cv.Required(CONF_INDEX): cv.templatable(cv.int_range(min=0)),
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_MISSING): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def connected_read_to_code(config, action_id, template_arg, args):
+    var = await _host_object(config, action_id, template_arg)
+    cg.add(var.set_index(await cg.templatable(config[CONF_INDEX], args, cg.int_)))
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [
+            (cg.int_, "index"),
+            (cg.std_string, "name"),
+            (cg.std_string, "address"),
+            (cg.bool_, "le"),
+            (cg.int_, "kinds"),
+            (cg.bool_, "audio"),
+        ],
+        config[CONF_ON_READ],
+    )
+    if CONF_ON_MISSING in config:
+        await automation.build_automation(
+            var.get_missing_trigger(), [(cg.int_, "index")], config[CONF_ON_MISSING]
+        )
+    return var
+
+
+def _audio_schema(extra=None):
+    return cv.Schema(extra or {})
+
+
+AUDIO_ID_SCHEMA = _audio_schema()
+
+
+async def _audio_object(config, object_id, template_arg):
+    return cg.new_Pvariable(object_id, template_arg)
+
+
+@automation.register_condition(
+    "bt_host.audio_is_paging", AudioIsPagingCondition, AUDIO_ID_SCHEMA
+)
+@automation.register_condition(
+    "bt_host.audio_is_connected", AudioIsConnectedCondition, AUDIO_ID_SCHEMA
+)
+async def audio_condition_to_code(config, condition_id, template_arg, args):
+    return await _audio_object(config, condition_id, template_arg)
+
+
+@automation.register_action(
+    "bt_host.audio_read",
+    AudioReadAction,
+    _audio_schema(
+        {
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_NONE): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def audio_read_to_code(config, action_id, template_arg, args):
+    var = await _audio_object(config, action_id, template_arg)
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [
+            (cg.std_string, "name"),
+            (cg.bool_, "connected"),
+            (cg.bool_, "streaming"),
+            (cg.bool_, "paging"),
+            (cg.int_, "delay_ms"),
+        ],
+        config[CONF_ON_READ],
+    )
+    if CONF_ON_NONE in config:
+        await automation.build_automation(
+            var.get_none_trigger(), [], config[CONF_ON_NONE]
+        )
+    return var
+
+
+@automation.register_action(
+    "bt_host.audio_set_delay",
+    AudioSetDelayAction,
+    _audio_schema(
+        {
+            cv.Required(CONF_DELAY): cv.templatable(cv.int_range(min=-800, max=1600)),
+            cv.Optional(CONF_STEP, default=1): cv.int_range(min=1, max=1000),
+        }
+    ),
+    synchronous=True,
+)
+async def audio_set_delay_to_code(config, action_id, template_arg, args):
+    var = await _audio_object(config, action_id, template_arg)
+    cg.add(var.set_delay(await cg.templatable(config[CONF_DELAY], args, cg.int_)))
+    cg.add(var.set_step(config[CONF_STEP]))
+    return var
+
+
+@automation.register_action(
+    "bt_host.audio_set_paging",
+    AudioSetPagingAction,
+    _audio_schema({cv.Required(CONF_PAGING): cv.templatable(cv.boolean)}),
+    synchronous=True,
+)
+async def audio_set_paging_to_code(config, action_id, template_arg, args):
+    var = await _audio_object(config, action_id, template_arg)
+    cg.add(var.set_paging(await cg.templatable(config[CONF_PAGING], args, cg.bool_)))
+    return var
+
+
+@automation.register_action(
+    "bt_host.audio_set_paging_interval",
+    AudioSetPagingIntervalAction,
+    _audio_schema(
+        {cv.Required(CONF_SECONDS): cv.templatable(cv.int_range(min=1, max=65535))}
+    ),
+    synchronous=True,
+)
+async def audio_set_paging_interval_to_code(config, action_id, template_arg, args):
+    var = await _audio_object(config, action_id, template_arg)
+    cg.add(var.set_seconds(await cg.templatable(config[CONF_SECONDS], args, cg.int_)))
+    return var
+
+
+@automation.register_action(
+    "bt_host.audio_set_reconnect_paused",
+    AudioSetReconnectPausedAction,
+    _audio_schema({cv.Required(CONF_PAUSED): cv.templatable(cv.boolean)}),
+    synchronous=True,
+)
+async def audio_set_reconnect_paused_to_code(config, action_id, template_arg, args):
+    var = await _audio_object(config, action_id, template_arg)
+    cg.add(var.set_paused(await cg.templatable(config[CONF_PAUSED], args, cg.bool_)))
     return var
 
 

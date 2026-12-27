@@ -9,6 +9,13 @@ A2DP source with AVRCP: an ESPHome speaker (or a stereo microphone source) strea
   `fallback_time`), reconnect (`listen` / `paging`), the audio ring between the speaker and the A2DP data callback,
   `idle_timeout` suspend, volume, BLE scan pause while streaming (`esp32_ble_tracker` `pause_scan()`), triggers.
 - `speaker/`, `select/`, `number/`: the speaker input, the paired-device select, the volume.
+- `A2DPSource` is a `bt_host::AudioHost`. With an external host (usb_bluetooth `bluedroid: true`) it starts when
+  Classic comes up, registers itself as `bt_host::active_audio()` and takes it back when Classic goes; on an offload C6
+  it never starts. Its PSRAM ring is allocated per use and given back (RULES.md core rule 1): made on the main loop
+  when the speaker becomes active, retired when it stops (or Classic goes) and deleted once no reader / writer is
+  inside it (`ring_users_`, every access through `RingUse`); with a microphone source the ring lives from setup, the
+  microphone streams from there. `on_state` fires on start / stop, connect, disconnect, pairing,
+  streaming and forget.
 - The A2DP data callback runs on Bluedroid's task and only reads the ring buffer; it never blocks. The library's
   app task (`BtAppT`) is created by the library.
 

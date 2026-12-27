@@ -53,6 +53,7 @@ using namespace esp_i2s;
 #include <string.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <vector>
 
 #include "esp_idf_version.h"
@@ -186,6 +187,12 @@ extern "C" void ccall_app_rc_tg_callback(esp_avrc_tg_cb_event_t event,
 extern "C" void ccall_av_hdl_avrc_tg_evt(uint16_t event, void *p_param);
 #endif
 
+extern std::atomic<uint32_t> a2dp_calls_inside;
+struct A2DPCallGuard {
+  A2DPCallGuard() { a2dp_calls_inside.fetch_add(1); }
+  ~A2DPCallGuard() { a2dp_calls_inside.fetch_sub(1); }
+};
+
 /**
  * @brief Buetooth A2DP Reconnect Status
  * @ingroup a2dp
@@ -221,6 +228,8 @@ class BluetoothA2DPCommon {
   BluetoothA2DPCommon();
   /// Destructor
   virtual ~BluetoothA2DPCommon() = default;
+
+  bool shut_down_app_task_when_idle();
 
   /// activate / deactivate the automatic reconnection to the last address (per
   /// default this is on)
@@ -474,6 +483,7 @@ class BluetoothA2DPCommon {
 
   QueueHandle_t app_task_queue = nullptr;
   TaskHandle_t app_task_handle = nullptr;
+  std::atomic<bool> app_task_busy{false};
   std::map<int, void*> references;
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 1)

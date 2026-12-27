@@ -1,18 +1,22 @@
 #include "gap_classic.h"
 
 #ifdef USE_ESP32
+#include <sdkconfig.h>
+#endif
 
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 #include <esp_bt_main.h>
-#include <sdkconfig.h>
 #ifdef CONFIG_BT_BLE_ENABLED
 #include <esp_gap_ble_api.h>
 #endif
 
 #include <atomic>
 #ifdef USE_USB_BLUETOOTH_HCI_SPLIT
-#include "esphome/components/usb_bluetooth/hci_split.h"
+#include "esphome/components/bt_hci_split/hci_split.h"
 #endif
 
 #include <vector>
@@ -28,7 +32,6 @@ struct Handler {
   void *arg;
 };
 
-// Complete before Bluedroid comes up, read by the BTC task without a lock.
 std::vector<Handler> &handlers() {
   static std::vector<Handler> list;
   return list;
@@ -48,18 +51,52 @@ std::atomic<uint8_t> discovery_users{0};
 bool scan_connectable[SCAN_OWNERS]{};
 bool scan_discoverable[SCAN_OWNERS]{};
 
-void dispatch(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
-  if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT && param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED)
-    discovery_users.store(0);
+bool dispatch_handlers(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
+  const bool entered = callback_call_enter != nullptr && callback_call_enter();
   bool answered = false;
   for (const auto &h : handlers())
     answered = h.handler(event, param, h.arg) || answered;
-  if (answered || !is_pairing_request(event))
-    return;
-  for (const auto &h : fallbacks()) {
-    if (h.handler(event, param, h.arg))
-      return;
+  if (!answered && is_pairing_request(event)) {
+    for (const auto &h : fallbacks()) {
+      if (h.handler(event, param, h.arg)) {
+        answered = true;
+        break;
+      }
+    }
   }
+  if (entered)
+    callback_call_leave();
+  return answered;
+}
+
+void add_to(std::vector<Handler> &list, RegistrationUndo undo, GapHandler handler, void *arg) {
+  if (callback_change_begin != nullptr)
+    callback_change_begin(true);
+  list.push_back({handler, arg});
+  if (callback_change_end != nullptr)
+    callback_change_end();
+  note_registration(undo, &list, reinterpret_cast<void *>(handler), arg);
+}
+
+void remove_from(void *target, void *handler, void *arg) {
+  if (callback_change_begin != nullptr && !callback_change_begin(false))
+    return;
+  auto &list = *static_cast<std::vector<Handler> *>(target);
+  for (auto it = list.begin(); it != list.end(); ++it) {
+    if (reinterpret_cast<void *>(it->handler) == handler && it->arg == arg) {
+      list.erase(it);
+      break;
+    }
+  }
+  if (callback_change_end != nullptr)
+    callback_change_end();
+}
+
+void dispatch(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
+  if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT && param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED)
+    discovery_users.store(0);
+  if (dispatch_handlers(event, param) || !is_pairing_request(event))
+    return;
   switch (event) {
     case ESP_BT_GAP_PIN_REQ_EVT: {
       esp_bt_pin_code_t code{};
@@ -79,15 +116,15 @@ void dispatch(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
 
 }  // namespace
 
-void add_gap_handler(GapHandler handler, void *arg) { handlers().push_back({handler, arg}); }
+void add_gap_handler(GapHandler handler, void *arg) { add_to(handlers(), remove_from, handler, arg); }
 
-void add_gap_fallback(GapHandler handler, void *arg) { fallbacks().push_back({handler, arg}); }
+void add_gap_fallback(GapHandler handler, void *arg) { add_to(fallbacks(), remove_from, handler, arg); }
 
 bool is_active() {
   bool up = esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED;
 #ifdef USE_USB_BLUETOOTH_HCI_SPLIT
   // Bluedroid also runs on the co-processor alone (LE), until the dongle is there.
-  up = up && usb_bluetooth::hci_split::br_up();
+  up = up && bt_hci_split::br_up();
 #endif
   return up;
 }

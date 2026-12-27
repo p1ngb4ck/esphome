@@ -284,6 +284,7 @@ class BluetoothA2DPSource : public BluetoothA2DPCommon {
   /// ESPHome: Bluetooth Classic went away. The timer goes, and the profiles with deinit (only
   /// while Bluedroid still runs); start() brings everything back.
   void stack_down(bool deinit);
+  bool stack_down_done() const { return a2d_deinit_done.load(); }
   /// ESPHome: makes this paired device the stored one (kept in NVS) and connects to it.
   bool connect_to_device(esp_bd_addr_t addr) {
     set_last_connection(addr);
@@ -350,6 +351,7 @@ class BluetoothA2DPSource : public BluetoothA2DPCommon {
   uint32_t s_pkt_cnt;
   TimerHandle_t s_tmr = nullptr;
   std::atomic<uint32_t> stack_generation{0};  // stack_down() count: a stale STACK_UP stops
+  std::atomic<bool> a2d_deinit_done{true};
 
   // initialization
   bool reset_ble = false;

@@ -2,7 +2,9 @@
 // ESP-IDF 5.5.6, 6.0.3 and 6.1.1 end the whole discovery when a peer lists handles out of order (esphome#22518), which
 // earlier releases, Android and BlueZ accept.
 
+#if __has_include("esphome/core/defines.h")
 #include "esphome/core/defines.h"
+#endif
 
 #ifdef USE_ESP32_BLE_GATTC_HANDLE_ORDER
 

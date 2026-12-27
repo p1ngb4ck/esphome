@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "esphome/components/esp32_ble/bluedroid_gattc_order.h"
+#include "esphome/core/helpers.h"
 
 namespace esphome::esp32_ble::testing {
 

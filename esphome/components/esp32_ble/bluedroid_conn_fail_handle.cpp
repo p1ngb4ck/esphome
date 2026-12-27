@@ -2,7 +2,9 @@
 // failure, so a live link with that handle is dropped by the host but kept by the controller (esphome#23840).
 // Drop once an ESP-IDF release has the fix (esphome/backlog#205).
 
+#if __has_include("esphome/core/defines.h")
 #include "esphome/core/defines.h"
+#endif
 
 #ifdef USE_ESP32_BLE_BLUEDROID_CONN_FAIL_HANDLE
 

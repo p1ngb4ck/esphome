@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "esphome/core/helpers.h"
+#include "bluedroid_bytes.h"
 
 namespace esphome::esp32_ble {
 
@@ -18,9 +18,9 @@ inline void clear_failed_connection_handle(uint8_t *p, uint16_t evt_len, IsLinkH
   if (evt_len < 3 || p[0] == 0) {
     return;
   }
-  const uint16_t handle = encode_uint16(p[2], p[1]);
+  const uint16_t handle = bt_get_le16(p + 1);
   if (handle <= MAX_CONNECTION_HANDLE && is_link_handle(handle)) {
-    put_le16(p + 1, NO_LINK_HANDLE);
+    bt_put_le16(p + 1, NO_LINK_HANDLE);
   }
 }
 

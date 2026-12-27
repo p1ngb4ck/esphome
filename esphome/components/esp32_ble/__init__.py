@@ -45,6 +45,7 @@ from esphome.components.esp32.const import (
     VARIANT_ESP32H21,
     VARIANT_ESP32S3,
 )
+from esphome.components.esp32_ble import bt_override
 from esphome.components.esp32_hosted import DOMAIN as ESP32_HOSTED_DOMAIN
 from esphome.components.psram import DOMAIN as PSRAM_DOMAIN
 from esphome.config_helpers import filter_source_files_from_defines
@@ -66,6 +67,7 @@ AUTO_LOAD = ["ble_device_base", "watchdog"]
 DEPENDENCIES = ["esp32"]
 CODEOWNERS = ["@jesserockz", "@Rapsssito", "@bdraco"]
 DOMAIN = "esp32_ble"
+PACKAGE_CORE_DEFINES = ("USE_LOGGER_RUNTIME_TAG_LEVELS",)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -430,6 +432,10 @@ def bluedroid_headers_cmake(source: str) -> str:
 
 esp32_ble_ns = cg.esphome_ns.namespace("esp32_ble")
 ESP32BLE = esp32_ble_ns.class_("ESP32BLE", cg.Component)
+PackageManager = cg.esphome_ns.namespace("package_manager").class_(
+    "PackageManager", cg.Component
+)
+CONF_PACKAGE_MANAGER_ID = "package_manager_id"
 
 IoCapability = esp32_ble_ns.enum("IoCapability")
 IO_CAPABILITY = {
@@ -502,6 +508,9 @@ CONFIG_SCHEMA = cv.Schema(
         ),
         cv.Optional(CONF_USE_PSRAM): cv.All(
             cv.only_on_esp32, cv.requires_component(PSRAM_DOMAIN), cv.boolean
+        ),
+        cv.OnlyWith(CONF_PACKAGE_MANAGER_ID, "package_manager"): cv.use_id(
+            PackageManager
         ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
@@ -771,10 +780,10 @@ async def to_code(config: ConfigType) -> None:
     var = cg.new_Pvariable(config[CONF_ID])
     cg.add(var.set_enable_on_boot(config[CONF_ENABLE_ON_BOOT]))
     cg.add(var.set_io_capability(config[CONF_IO_CAPABILITY]))
-    # A USB Bluetooth dongle running Bluedroid in this config: Bluedroid starts once with it ready (on both
-    # controllers) instead of on the co-processor first and again for the dongle
-    if any(c.get("bluedroid") for c in (CORE.config.get("usb_bluetooth") or [])):
-        cg.add(var.set_wait_for_usb_bluetooth(True))
+    if CONF_PACKAGE_MANAGER_ID in config:
+        cg.add_define("USE_ESP32_BLE_PACKAGE_MANAGER")
+        package_manager = await cg.get_variable(config[CONF_PACKAGE_MANAGER_ID])
+        cg.add(var.set_package_manager(package_manager))
 
     if (
         CONF_AUTH_REQ_MODE in config
@@ -806,47 +815,18 @@ async def to_code(config: ConfigType) -> None:
     cg.word_only_reserve(queue_size * 4, count=2)
     CORE.add_job(_set_scan_duplicate_cache_size)
 
-    # Replace Bluedroid's only two sscanf callers so the C library's scanf engine is
-    # not linked; see bluedroid_hex_wraps.cpp. The ROM only provides sscanf for newlib,
-    # which IDF 6.0 replaced with picolibc.
-    if not CORE.using_arduino and (
-        idf_version() >= cv.Version(6, 0, 0)
-        or get_esp32_variant() not in ROM_SSCANF_VARIANTS
-    ):
-        cg.add_define("USE_ESP32_BLE_BLUEDROID_HEX_WRAPS")
-        _wrap_bluedroid_symbols("btc_config_get_bin", "string_to_bdaddr")
-        # The headers only feed bluedroid_hex_wraps.cpp's ESP-IDF drift checks
-        add_src_cmake(bluedroid_headers_cmake("bluedroid_hex_wraps.cpp"))
-
-    # ESP-IDF 5.5.6 and 6.1.1 drop bond keys on re-encryption (see bluedroid_bond_keys.c)
-    if idf_private_headers_supported() and _drops_bond_keys(idf_version()):
-        cg.add_define("USE_ESP32_BLE_BLUEDROID_BOND_KEYS")
-        _wrap_bluedroid_symbols("smp_check_auth_req", "btm_sec_clear_ble_keys")
-        add_src_cmake(bluedroid_headers_cmake("bluedroid_bond_keys.c"))
-
-    # Bluedroid runs a queued MTU or execute write request that fails at once again until the BTU task stack
-    # overflows (see bluedroid_gattc_queue.c); every ESP-IDF release so far. Private headers, as above.
-    if idf_private_headers_supported() and _has_gatt_client(CORE.config):
-        cg.add_define("USE_ESP32_BLE_BLUEDROID_GATTC_QUEUE")
-        _wrap_bluedroid_symbols(
-            "bta_gattc_cfg_mtu",
-            "bta_gattc_execute",
-            "GATTC_ConfigureMTU",
-            "GATTC_ExecuteWrite",
-        )
-        add_src_cmake(bluedroid_headers_cmake("bluedroid_gattc_queue.c"))
-
-    # ESP-IDF 5.5.6, 6.0.3 and 6.1.1 end GATT discovery on a response listing handles out of order
-    # (see bluedroid_gattc_order.cpp). It needs no Bluedroid headers, so any toolchain works.
-    if _has_gatt_client(CORE.config) and _has_strict_handle_order(idf_version()):
-        cg.add_define("USE_ESP32_BLE_GATTC_HANDLE_ORDER")
-        _wrap_bluedroid_symbols("gatt_client_handle_server_rsp")
-
-    # Bluedroid ends the link whose handle a failed LE connection reports, which can be a live link
-    # (see bluedroid_conn_fail_handle.cpp); every ESP-IDF release so far. It needs no Bluedroid headers.
-    if _has_gatt_client(CORE.config):
-        cg.add_define("USE_ESP32_BLE_BLUEDROID_CONN_FAIL_HANDLE")
-        _wrap_bluedroid_symbols("btm_ble_conn_complete")
+    fixes = bluedroid_fixes()
+    in_bt = bt_override.fixes_in_bt()
+    for name in fixes:
+        cg.add_define(_FIX_DEFINES[name])
+        if in_bt:
+            continue
+        _wrap_bluedroid_symbols(*bt_override.FIXES[name].symbols)
+        if name in _FIXES_WITH_HEADERS:
+            add_src_cmake(bluedroid_headers_cmake(bt_override.FIXES[name].source))
+    if in_bt and fixes:
+        cg.add_define("USE_ESP32_BLE_BLUEDROID_IN_BT")
+        bt_override.request()
 
     # When PSRAM and BT are used together, Bluedroid should prefer SPIRAM for
     # heap allocations and use dynamic (heap-based) environment memory tables
@@ -951,15 +931,61 @@ def _has_strict_handle_order(version: cv.Version) -> bool:
     )
 
 
+_FIX_DEFINES = {
+    "hex": "USE_ESP32_BLE_BLUEDROID_HEX_WRAPS",
+    "bond_keys": "USE_ESP32_BLE_BLUEDROID_BOND_KEYS",
+    "gattc_queue": "USE_ESP32_BLE_BLUEDROID_GATTC_QUEUE",
+    "gattc_order": "USE_ESP32_BLE_GATTC_HANDLE_ORDER",
+    "conn_fail": "USE_ESP32_BLE_BLUEDROID_CONN_FAIL_HANDLE",
+}
+_FIXES_WITH_HEADERS = ("hex", "bond_keys", "gattc_queue")
+
+
+def bluedroid_fixes() -> list[str]:
+    version = idf_version()
+    headers = bt_override.fixes_in_bt() or idf_private_headers_supported()
+    gatt_client = _has_gatt_client(CORE.config)
+    fixes = []
+    # Replace Bluedroid's only two sscanf callers so the C library's scanf engine is
+    # not linked; see bluedroid_hex_wraps.cpp. The ROM only provides sscanf for newlib,
+    # which IDF 6.0 replaced with picolibc.
+    if not CORE.using_arduino and (
+        version >= cv.Version(6, 0, 0) or get_esp32_variant() not in ROM_SSCANF_VARIANTS
+    ):
+        fixes.append("hex")
+    # ESP-IDF 5.5.6 and 6.1.1 drop bond keys on re-encryption (see bluedroid_bond_keys.c)
+    if headers and _drops_bond_keys(version):
+        fixes.append("bond_keys")
+    # Bluedroid runs a queued MTU or execute write request that fails at once again until the BTU task stack
+    # overflows (see bluedroid_gattc_queue.c); every ESP-IDF release so far. Private headers, as above.
+    if headers and gatt_client:
+        fixes.append("gattc_queue")
+    # ESP-IDF 5.5.6, 6.0.3 and 6.1.1 end GATT discovery on a response listing handles out of order
+    # (see bluedroid_gattc_order.cpp). It needs no Bluedroid headers, so any toolchain works.
+    if gatt_client and _has_strict_handle_order(version):
+        fixes.append("gattc_order")
+    # Bluedroid ends the link whose handle a failed LE connection reports, which can be a live link
+    # (see bluedroid_conn_fail_handle.cpp); every ESP-IDF release so far. It needs no Bluedroid headers.
+    if gatt_client:
+        fixes.append("conn_fail")
+    return fixes
+
+
 # ble_advertising.cpp is fully #ifdef'd on USE_ESP32_BLE_ADVERTISING, set
 # when advertising is enabled here or by esp32_ble_server / esp32_ble_beacon.
-FILTER_SOURCE_FILES = filter_source_files_from_defines(
+_FILTER_BY_DEFINES = filter_source_files_from_defines(
     {
         "ble_advertising.cpp": "USE_ESP32_BLE_ADVERTISING",
-        "bluedroid_hex_wraps.cpp": "USE_ESP32_BLE_BLUEDROID_HEX_WRAPS",
-        "bluedroid_bond_keys.c": "USE_ESP32_BLE_BLUEDROID_BOND_KEYS",
-        "bluedroid_gattc_queue.c": "USE_ESP32_BLE_BLUEDROID_GATTC_QUEUE",
-        "bluedroid_gattc_order.cpp": "USE_ESP32_BLE_GATTC_HANDLE_ORDER",
-        "bluedroid_conn_fail_handle.cpp": "USE_ESP32_BLE_BLUEDROID_CONN_FAIL_HANDLE",
+        **{bt_override.FIXES[name].source: define for name, define in _FIX_DEFINES.items()},
     }
 )
+
+
+def _filter_source_files() -> list[str]:
+    excluded = _FILTER_BY_DEFINES()
+    if any(define.name == "USE_ESP32_BLE_BLUEDROID_IN_BT" for define in CORE.defines):
+        excluded += [fix.source for fix in bt_override.FIXES.values() if fix.source not in excluded]
+    return excluded
+
+
+FILTER_SOURCE_FILES = _filter_source_files

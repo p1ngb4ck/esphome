@@ -130,16 +130,10 @@ void A2DPSource::setup() {
 
   this->devices_.reserve(MAX_DISCOVERED);
 
-  size_t ring_bytes = (size_t) SAMPLE_RATE * BYTES_PER_FRAME * this->buffer_duration_ms_ / 1000;
-  ring_bytes -= ring_bytes % BYTES_PER_FRAME;
-  // PSRAM only: no fall-back into internal RAM.
-  this->ring_ = xRingbufferCreateWithCaps(ring_bytes, RINGBUF_TYPE_BYTEBUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (this->ring_ == nullptr) {
-    ESP_LOGE(TAG, "Could not allocate the %u byte buffer in PSRAM", (unsigned) ring_bytes);
+  if (!this->ring_per_use_() && !this->make_ring_()) {
     this->mark_failed();
     return;
   }
-  this->ring_bytes_ = ring_bytes;
 
 #ifdef USE_MICROPHONE
   if (this->mic_source_ != nullptr) {
@@ -225,6 +219,120 @@ void A2DPSource::setup() {
   this->source_.start();
   this->started_.store(true);
 #endif
+}
+
+bool A2DPSource::teardown() {
+  if (!package_stopping)
+    return true;
+  if (!this->stopping_) {
+    this->stopping_ = true;
+#ifdef USE_MICROPHONE
+    if (this->mic_source_ != nullptr)
+      this->mic_source_->stop();
+#endif
+    if (this->started_.load()) {
+      this->source_.stack_down(esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED);
+      this->started_.store(false);
+    }
+  }
+  if (!this->source_.stack_down_done() && esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED)
+    return false;
+  if (!this->source_.shut_down_app_task_when_idle())
+    return false;
+  if (RingbufHandle_t ring = this->ring_.exchange(nullptr); ring != nullptr)
+    this->retired_ring_ = ring;
+  if (this->ring_users_.load() != 0)
+    return false;
+  if (this->retired_ring_ != nullptr) {
+    vRingbufferDeleteWithCaps(this->retired_ring_);
+    this->retired_ring_ = nullptr;
+  }
+  if (global_a2dp_source == this)
+    global_a2dp_source = nullptr;
+  return true;
+}
+
+bool A2DPSource::make_ring_() {
+  if (this->ring_.load() != nullptr)
+    return true;
+  if (this->retired_ring_ != nullptr) {
+    this->ring_.store(this->retired_ring_);
+    this->retired_ring_ = nullptr;
+    return true;
+  }
+  size_t ring_bytes = (size_t) SAMPLE_RATE * BYTES_PER_FRAME * this->buffer_duration_ms_ / 1000;
+  ring_bytes -= ring_bytes % BYTES_PER_FRAME;
+  RingbufHandle_t ring =
+      xRingbufferCreateWithCaps(ring_bytes, RINGBUF_TYPE_BYTEBUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (ring == nullptr) {
+    ESP_LOGE(TAG, "Could not allocate the %u byte buffer in PSRAM", (unsigned) ring_bytes);
+    return false;
+  }
+  this->ring_bytes_ = ring_bytes;
+  this->ring_.store(ring);
+  return true;
+}
+
+bool A2DPSource::ring_per_use_() const {
+#ifdef USE_MICROPHONE
+  return this->mic_source_ == nullptr;
+#else
+  return true;
+#endif
+}
+
+void A2DPSource::set_speaker_active(bool active) {
+  if (!active) {
+    this->speaker_active_.store(false);
+    if (this->ring_per_use_())
+      this->ring_retire_.store(true);
+  } else {
+    this->ring_retire_.store(false);
+    if (this->ring_.load() == nullptr)
+      this->ring_wanted_.store(true);
+    if (!this->speaker_active_.exchange(true))
+      this->priming_.store(true);
+  }
+  this->speaker_finishing_.store(false);
+}
+
+void A2DPSource::update_ring_() {
+  if (this->ring_wanted_.exchange(false) && !this->make_ring_())
+    ESP_LOGE(TAG, "No buffer: the speaker's audio is dropped");
+  if (this->ring_retire_.load() && !this->speaker_active_.load()) {
+    this->ring_retire_.store(false);
+    if (RingbufHandle_t ring = this->ring_.exchange(nullptr); ring != nullptr)
+      this->retired_ring_ = ring;
+  }
+  if (this->retired_ring_ != nullptr && this->ring_users_.load() == 0) {
+    vRingbufferDeleteWithCaps(this->retired_ring_);
+    this->retired_ring_ = nullptr;
+  }
+}
+
+void A2DPSource::changed_() {
+  if (this->started_.load()) {
+    bt_host::set_active_audio(this);
+  } else if (bt_host::active_audio() == this) {
+    bt_host::set_active_audio(nullptr);
+  }
+  this->state_callbacks_.call();
+  bt_host::audio_changed();
+}
+
+std::string A2DPSource::audio_name() {
+  const uint8_t *address = this->connected_.load() ? this->connected_addr_ : *this->source_.get_last_peer_address();
+#ifdef USE_BT_PAIRING
+  if (this->pairing_ != nullptr) {
+    if (const bt_host::PairingRecord *record = this->pairing_->find_address(address))
+      return std::string(record->name);
+  }
+#endif
+  if (!this->paired_name_.empty())
+    return this->paired_name_;
+  char mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+  format_mac_addr_upper(address, mac);
+  return std::string(mac);
 }
 
 bool A2DPSource::has_stored_device() const {
@@ -416,23 +524,25 @@ void A2DPSource::load_output_delay_() {
   uint32_t hash = fnv1_hash("a2dp_source_output_delay");
   for (int i = 0; i < ESP_BD_ADDR_LEN; i++)
     hash = fnv1_hash_extend(hash, address[i]);
-  this->delay_pref_ = global_preferences->make_preference<uint32_t>(hash, true);
+  this->delay_pref_ = global_preferences->make_preference<int32_t>(hash, true);
   this->delay_pref_valid_ = true;
-  uint32_t ms = 0;
+  int32_t ms = 0;
   if (!this->delay_pref_.load(&ms))
     ms = 0;
-  this->delay_ms_.store(std::min(ms, MAX_OUTPUT_DELAY_MS), std::memory_order_relaxed);
-  ESP_LOGV(TAG, "Output delay of this device: %" PRIu32 " ms", this->delay_ms_.load(std::memory_order_relaxed));
+  this->delay_ms_.store(std::clamp<int32_t>(ms, MIN_OUTPUT_DELAY_MS, static_cast<int32_t>(MAX_OUTPUT_DELAY_MS)),
+                        std::memory_order_relaxed);
+  ESP_LOGV(TAG, "Output delay of this device: %" PRId32 " ms", this->delay_ms_.load(std::memory_order_relaxed));
   this->publish_output_delay_();
 }
 
-void A2DPSource::set_output_delay_ms(uint32_t ms) {
+void A2DPSource::set_output_delay_ms(int32_t ms) {
   if (!this->connected_.load() || !this->delay_pref_valid_) {
     ESP_LOGW(TAG, "No device connected");
     this->publish_output_delay_();
     return;
   }
-  ms = std::min(ms, this->max_delay_ms_.load(std::memory_order_relaxed));
+  ms = std::clamp<int32_t>(ms, MIN_OUTPUT_DELAY_MS,
+                           static_cast<int32_t>(this->max_delay_ms_.load(std::memory_order_relaxed)));
   this->delay_ms_.store(ms, std::memory_order_relaxed);
   this->delay_pref_.save(&ms);
   this->publish_output_delay_();
@@ -457,6 +567,7 @@ void A2DPSource::publish_output_delay_() {
 void A2DPSource::forget_device() {
   ESP_LOGI(TAG, "Forgetting the stored device");
   this->source_.clean_last_connection();
+  this->changed_();
 }
 
 bool A2DPSource::accept_device_(const char *name, esp_bd_addr_t address, int rssi) {
@@ -554,20 +665,40 @@ bool A2DPSource::accept_device_(const char *name, esp_bd_addr_t address, int rss
   return false;
 }
 
+namespace {
+struct RingUse {
+  RingUse(std::atomic<uint8_t> &users, const std::atomic<RingbufHandle_t> &ring) : users(users) {
+    this->users.fetch_add(1);
+    this->ring = ring.load();
+  }
+  ~RingUse() { this->users.fetch_sub(1); }
+  RingUse(const RingUse &) = delete;
+  RingUse &operator=(const RingUse &) = delete;
+  std::atomic<uint8_t> &users;
+  RingbufHandle_t ring{nullptr};
+};
+}  // namespace
+
 int32_t A2DPSource::fill_frames_(Frame *frames, int32_t frame_count) {
   size_t wanted = (size_t) frame_count * BYTES_PER_FRAME;
   auto *out = reinterpret_cast<uint8_t *>(frames);
   size_t filled = 0;
+  RingUse use(this->ring_users_, this->ring_);
+  RingbufHandle_t ring = use.ring;
+  if (ring == nullptr) {
+    memset(out, 0, wanted);
+    return frame_count;
+  }
 
   const bool feeding = this->speaker_active_.load() && !this->speaker_finishing_.load();
   if (this->priming_.load()) {
-    const uint32_t delay = this->output_delay_ms();
+    const int32_t delay = this->output_delay_ms();
     size_t target = this->ring_bytes_;
-    if (delay != 0) {
+    if (delay > 0) {
       target = std::min<size_t>(target, (size_t) SAMPLE_RATE * BYTES_PER_FRAME * delay / 1000);
       target -= target % BYTES_PER_FRAME;
     }
-    const size_t used = this->ring_bytes_ - xRingbufferGetCurFreeSize(this->ring_);
+    const size_t used = this->ring_bytes_ - xRingbufferGetCurFreeSize(ring);
     if (feeding && used < target) {
       memset(out, 0, wanted);
       return frame_count;
@@ -577,12 +708,12 @@ int32_t A2DPSource::fill_frames_(Frame *frames, int32_t frame_count) {
 
   while (filled < wanted) {
     size_t got = 0;
-    void *item = xRingbufferReceiveUpTo(this->ring_, &got, pdMS_TO_TICKS(2), wanted - filled);
+    void *item = xRingbufferReceiveUpTo(ring, &got, pdMS_TO_TICKS(2), wanted - filled);
     if (item == nullptr) {
       break;
     }
     memcpy(out + filled, item, got);
-    vRingbufferReturnItem(this->ring_, item);
+    vRingbufferReturnItem(ring, item);
     filled += got;
   }
 
@@ -605,19 +736,21 @@ int32_t A2DPSource::fill_frames_(Frame *frames, int32_t frame_count) {
 }
 
 size_t A2DPSource::write_audio(const uint8_t *data, size_t length, TickType_t ticks_to_wait) {
-  if (this->ring_ == nullptr)
+  RingUse use(this->ring_users_, this->ring_);
+  RingbufHandle_t ring = use.ring;
+  if (ring == nullptr)
     return 0;
   // While the stream starts (or resumes after idling) the audio waits in the buffer
   if (!this->connected_.load())
     return length;
   size_t chunk = std::min(length, this->ring_bytes_ / 4);
-  const size_t free = xRingbufferGetCurFreeSize(this->ring_);
+  const size_t free = xRingbufferGetCurFreeSize(ring);
   if (free >= BYTES_PER_FRAME)
     chunk = std::min(chunk, free);
   chunk -= chunk % BYTES_PER_FRAME;
   if (chunk == 0)
     return 0;
-  if (xRingbufferSend(this->ring_, data, chunk, ticks_to_wait) != pdTRUE)
+  if (xRingbufferSend(ring, data, chunk, ticks_to_wait) != pdTRUE)
     return 0;
   this->fed_.store(true);
   this->produced_.store(true);
@@ -625,18 +758,22 @@ size_t A2DPSource::write_audio(const uint8_t *data, size_t length, TickType_t ti
 }
 
 void A2DPSource::clear_audio() {
-  if (this->ring_ == nullptr)
+  RingUse use(this->ring_users_, this->ring_);
+  RingbufHandle_t ring = use.ring;
+  if (ring == nullptr)
     return;
   size_t got = 0;
-  while (void *item = xRingbufferReceiveUpTo(this->ring_, &got, 0, this->ring_bytes_))
-    vRingbufferReturnItem(this->ring_, item);
+  while (void *item = xRingbufferReceiveUpTo(ring, &got, 0, this->ring_bytes_))
+    vRingbufferReturnItem(ring, item);
 }
 
 bool A2DPSource::has_audio() const {
-  if (this->ring_ == nullptr)
+  RingUse use(this->ring_users_, this->ring_);
+  RingbufHandle_t ring = use.ring;
+  if (ring == nullptr)
     return false;
   UBaseType_t waiting = 0;
-  vRingbufferGetInfo(this->ring_, nullptr, nullptr, nullptr, nullptr, &waiting);
+  vRingbufferGetInfo(ring, nullptr, nullptr, nullptr, nullptr, &waiting);
   return waiting != 0;
 }
 
@@ -654,6 +791,7 @@ void A2DPSource::update_media_() {
 }
 
 void A2DPSource::loop() {
+  this->update_ring_();
   const bool classic_up = bt_host::ensure_gap_callback();
 #ifdef USE_A2DP_SOURCE_EXTERNAL_HOST
   if (this->started_.load() && !classic_up) {
@@ -665,6 +803,8 @@ void A2DPSource::loop() {
     // Gone with the stack, no event says so: the connection (and stream) ends here.
     A2DPSource::audio_state_(ESP_A2D_AUDIO_STATE_SUSPEND, this);
     A2DPSource::connection_state_(ESP_A2D_CONNECTION_STATE_DISCONNECTED, this);
+    this->set_speaker_active(false);
+    this->changed_();
   }
   if (!this->started_.load()) {
     if (!classic_up)
@@ -672,6 +812,7 @@ void A2DPSource::loop() {
     ESP_LOGI(TAG, "Bluetooth is up, starting");
     this->source_.start();
     this->started_.store(true);
+    this->changed_();
   }
 #endif
   uint8_t conn_state = this->pending_connection_state_.exchange(0xFF);
@@ -706,6 +847,7 @@ void A2DPSource::loop() {
     for (auto *trigger : this->paired_triggers_) {
       trigger->trigger(this->paired_name_);
     }
+    this->changed_();
   }
   if (this->connect_pending_.exchange(false)) {
     memcpy(this->connected_addr_, *this->source_.get_peer_address(), ESP_BD_ADDR_LEN);
@@ -766,6 +908,7 @@ void A2DPSource::loop() {
     }
     }
 #endif
+    this->changed_();
   }
 #ifdef USE_BT_PAIRING
   if (this->pairing_ != nullptr && this->name_ready_.exchange(false)) {
@@ -814,6 +957,7 @@ void A2DPSource::loop() {
       this->source_.resume_discovery();
     }
 #endif
+    this->changed_();
   }
   if (this->streaming_start_pending_.exchange(false)) {
     ESP_LOGI(TAG, "Streaming");
@@ -823,6 +967,7 @@ void A2DPSource::loop() {
     for (auto *trigger : this->streaming_start_triggers_) {
       trigger->trigger();
     }
+    this->changed_();
   }
   if (this->streaming_stop_pending_.exchange(false)) {
     ESP_LOGI(TAG, "Streaming stopped");
@@ -832,6 +977,7 @@ void A2DPSource::loop() {
     for (auto *trigger : this->streaming_stop_triggers_) {
       trigger->trigger();
     }
+    this->changed_();
   }
 
   this->update_media_();

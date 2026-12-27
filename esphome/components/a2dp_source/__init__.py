@@ -1,7 +1,12 @@
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components import esp32, microphone
-from esphome.components.bt_host import CONF_BT_HOST_ID, BTHost, pairing_configured
+from esphome.components.bt_host import (
+    CONF_BT_HOST_ID,
+    AudioHost,
+    BTHost,
+    pairing_configured,
+)
 from esphome.components.esp32 import (
     CONF_SDKCONFIG_OPTIONS,
     add_idf_sdkconfig_option,
@@ -14,11 +19,13 @@ from esphome.const import (
     CONF_FRAMEWORK,
     CONF_ID,
     CONF_NAME,
+    CONF_ON_STATE,
     CONF_TRIGGER_ID,
     CONF_VOLUME,
     PLATFORM_ESP32,
 )
 from esphome.core import CORE
+from esphome.cpp_generator import LambdaExpression
 import esphome.final_validate as fv
 from esphome.helpers import fnv1_hash
 
@@ -44,7 +51,7 @@ CONF_SETTLE_TIME = "settle_time"
 CONF_TARGET_NAME = "target_name"
 
 a2dp_source_ns = cg.esphome_ns.namespace("a2dp_source")
-A2DPSource = a2dp_source_ns.class_("A2DPSource", cg.Component)
+A2DPSource = a2dp_source_ns.class_("A2DPSource", cg.Component, AudioHost)
 StartPairingAction = a2dp_source_ns.class_("StartPairingAction", automation.Action)
 ForgetDeviceAction = a2dp_source_ns.class_("ForgetDeviceAction", automation.Action)
 StopPairingAction = a2dp_source_ns.class_("StopPairingAction", automation.Action)
@@ -164,6 +171,13 @@ CONFIG_SCHEMA = cv.All(
                     )
                 }
             ),
+            cv.Optional(CONF_ON_STATE): automation.validate_automation(
+                {
+                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
+                        automation.Trigger.template()
+                    )
+                }
+            ),
         }
     ).extend(cv.COMPONENT_SCHEMA),
     cv.require_framework_version(esp_idf=cv.Version(5, 0, 0)),
@@ -257,6 +271,14 @@ async def to_code(config):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID])
         await automation.build_automation(trigger, [], conf)
         cg.add(var.add_on_streaming_stop_trigger(trigger))
+    for conf in config.get(CONF_ON_STATE, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID])
+        await automation.build_automation(trigger, [], conf)
+        cg.add(
+            var.add_on_state_callback(
+                LambdaExpression([cg.statement(trigger.trigger())], [], capture="")
+            )
+        )
 
     # Bluedroid traces "l2cab is_cong_cback_context" as an error each time a congested L2CAP
     # channel frees up and the stream sends from the callback, which streaming does many times a
@@ -291,7 +313,6 @@ async def to_code(config):
     # A2DP is Classic Bluetooth: Bluedroid host, controller in BR/EDR only mode.
     # BLE is switched off because the profile does not use it and dual mode costs
     # both RAM and radio time.
-    add_idf_sdkconfig_option("CONFIG_BT_ENABLED", True)
     add_idf_sdkconfig_option("CONFIG_BT_BLUEDROID_ENABLED", True)
     add_idf_sdkconfig_option("CONFIG_BT_CONTROLLER_ENABLED", True)
     add_idf_sdkconfig_option("CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY", True)

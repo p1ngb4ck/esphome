@@ -19,7 +19,7 @@
 #ifdef USE_BT_CLASSIC
 #include "esphome/components/bt_host/gap_classic.h"
 #endif
-#ifdef USE_BT_PAIRING_HID
+#if defined(USE_BT_PAIRING_HID) || defined(USE_BT_OFFLOAD)
 #include "esphome/components/hid/hid_input.h"
 #endif
 
@@ -92,12 +92,95 @@ class PairingTarget {
 
 class BTHostSelect;
 
+class DevicePicker {
+ public:
+  virtual void pair_with(size_t index) = 0;
+};
+
+struct HostRecord {
+  uint8_t address[6];
+  Transport transport;
+  uint8_t kinds;
+  bool audio;
+  bool audio_slot;
+  const char *name;
+};
+
+class Host {
+ public:
+  virtual bool host_active() const = 0;
+  virtual void host_scan(uint32_t duration_ms) = 0;
+  virtual void host_cancel_scan() = 0;
+  virtual bool host_scanning() const = 0;
+  virtual const std::vector<ScannedDevice> &host_found() const = 0;
+  virtual void host_pair_found(size_t index) = 0;
+  virtual bool host_pair(const std::string &address) = 0;
+  virtual bool host_connect(const std::string &address) = 0;
+  virtual bool host_disconnect(const std::string &address) = 0;
+  virtual bool host_forget(const std::string &address) = 0;
+  virtual bool host_is_connected(const std::string &address) const = 0;
+  virtual size_t host_record_count() const = 0;
+  virtual bool host_record(size_t index, HostRecord &out) const = 0;
+  virtual bool host_paired(const uint8_t *address) const = 0;
+  virtual uint8_t host_device_kinds() const = 0;
+  virtual void host_pair_cancel() = 0;
+  virtual bool host_pair_reply(const std::string &code) { return false; }
+  virtual bool host_pair_preset() { return false; }
+  virtual bool host_code_is_pin() const { return false; }
+  virtual bool host_has_preset_pin() const { return false; }
+
+ protected:
+  ~Host() = default;
+};
+
+class AudioHost {
+ public:
+  virtual bool audio_running() const = 0;
+  virtual bool audio_connected() const = 0;
+  virtual bool audio_streaming() const = 0;
+  virtual bool audio_paging() const = 0;
+  virtual bool audio_stored() const = 0;
+  virtual std::string audio_name() = 0;
+  virtual int32_t audio_delay_ms() const = 0;
+  virtual void audio_set_delay_ms(int32_t ms) = 0;
+  virtual void audio_set_paging(bool paging) = 0;
+  virtual void audio_set_paging_interval(uint32_t seconds) = 0;
+  virtual void audio_set_reconnect_paused(bool paused) = 0;
+  virtual size_t audio_write(const uint8_t *data, size_t length, uint32_t ticks_to_wait) { return length; }
+  virtual void audio_clear() {}
+  virtual bool audio_has_data() const { return false; }
+  virtual void audio_set_speaker_active(bool active) {}
+  virtual void audio_set_speaker_finishing() {}
+  virtual void audio_set_volume(uint8_t volume) {}
+  virtual uint32_t audio_take_played_frames() { return 0; }
+
+ protected:
+  ~AudioHost() = default;
+};
+
+Host *active_host();
+void set_active_host(Host *host);
+AudioHost *active_audio();
+void set_active_audio(AudioHost *audio);
+void audio_changed();
+CallbackManager<void()> &audio_callbacks();
+void set_audio_paging(bool paging);
+void set_audio_paging_interval(uint32_t seconds);
+void set_audio_reconnect_paused(bool paused);
+inline bool is_prompt_status(const std::string &message) { return message.rfind("Type ", 0) == 0; }
+
+#if defined(USE_BT_PAIRING_HID) || defined(USE_BT_OFFLOAD)
+uint8_t device_class_kinds(uint8_t transport, uint32_t device_class);
+#endif
+
 // The devices paired through bt_hid and ble_client_hid slots, kept across reboots in
 // preferences or in a file on a storage. Bond keys stay in Bluedroid's own NVS store;
 // forgetting a device also deletes its bond there.
 // With max_hid_devices, it is also the HID input of every HID device paired through it: keys,
 // typed text (in its layout), pointer and controls, each from the device event_device() names.
-class BTHost : public Component
+class BTHost : public Component,
+               public DevicePicker,
+               public Host
 #ifdef USE_BT_PAIRING_LE
     ,
                   public esp32_ble_tracker::ESPBTDeviceListener
@@ -111,6 +194,7 @@ class BTHost : public Component
   void setup() override;
   void loop() override;
   void dump_config() override;
+  bool teardown() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
   void set_max_devices(uint8_t max_devices) { this->max_devices_ = max_devices; }
@@ -139,7 +223,7 @@ class BTHost : public Component
     this->forget_callbacks_.add(std::forward<F>(callback));
   }
 
-  void add_target(PairingTarget *target) { this->targets_.push_back(target); }
+  void add_target(PairingTarget *target);
   /// HID slots in use at most (Bluetooth Classic: connected devices, BLE: paired ones); 0: no limit.
   void set_max_hid_devices(uint8_t max) { this->max_hid_devices_ = max; }
 #ifdef USE_BT_PAIRING_HID
@@ -147,6 +231,7 @@ class BTHost : public Component
   void add_hid_slot(hid::HIDInput *input, PairingTarget *target);
   /// Main loop: what the connected slots' devices are.
   uint8_t get_device_kinds() const override;
+  uint32_t get_button_mask() const override;
   /// The device the HID event being handled came from: its name, else its address.
   const std::string &event_device() const { return this->event_device_; }
   /// The paired devices of its HID slots ("bt:AA:BB:CC:DD:EE:FF"); each types with its own layout.
@@ -202,7 +287,7 @@ class BTHost : public Component
   bool is_scanning() const { return this->scanning_.load(); }
   const std::vector<ScannedDevice> &scanned_devices() const { return this->scanned_; }
   /// Pairs a listed device through the slot or source that takes its kind.
-  void pair_with(size_t index);
+  void pair_with(size_t index) override;
   /// What the scan and a pick do, for the log, a screen or Home Assistant.
   /// Main loop: the scan's list changed (a device found or named), while the scan still runs too.
   template<typename F> void add_on_scanned_callback(F &&callback) {
@@ -211,11 +296,34 @@ class BTHost : public Component
   template<typename F> void add_on_status_callback(F &&callback) {
     this->status_callbacks_.add(std::forward<F>(callback));
   }
+  template<typename F> void add_on_records_callback(F &&callback) {
+    this->records_callbacks_.add(std::forward<F>(callback));
+  }
 #ifdef USE_BT_PAIRING_LE
   bool parse_device(const ble_device_base::ESPBTDevice &device) override;
 #endif
 
+  bool host_active() const override;
+  void host_scan(uint32_t duration_ms) override { this->scan(duration_ms); }
+  void host_cancel_scan() override { this->cancel_scan(); }
+  bool host_scanning() const override { return this->is_scanning(); }
+  const std::vector<ScannedDevice> &host_found() const override { return this->scanned_; }
+  void host_pair_found(size_t index) override { this->pair_with(index); }
+  bool host_pair(const std::string &address) override { return this->pair_address(address); }
+  bool host_connect(const std::string &address) override { return this->connect(address); }
+  bool host_disconnect(const std::string &address) override { return this->disconnect(address); }
+  bool host_forget(const std::string &address) override { return this->unpair(address); }
+  bool host_is_connected(const std::string &address) const override { return this->is_connected(address); }
+  size_t host_record_count() const override { return this->records_.size(); }
+  bool host_record(size_t index, HostRecord &out) const override;
+  bool host_paired(const uint8_t *address) const override { return this->find_address(address) != nullptr; }
+  uint8_t host_device_kinds() const override;
+  void host_pair_cancel() override { this->cancel_scan(); }
+
  protected:
+  bool is_audio_slot_(uint32_t slot) const;
+  void records_changed_() { this->records_callbacks_.call(); }
+  CallbackManager<void()> records_callbacks_;
   void status_(const std::string &message);
   void add_scanned_(const ScannedDevice &device);
   void publish_scanned_();
@@ -228,6 +336,7 @@ class BTHost : public Component
 #ifdef USE_BT_CLASSIC
   static bool gap_handler_(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param, void *arg);
 #endif
+  static void remove_target_(void *self, void *, void *target);
 
   enum class LoadResult : uint8_t { OK, EMPTY, RETRY };
   LoadResult load_();
@@ -296,6 +405,7 @@ class BTHost : public Component
   std::string io_tmp_;
   storage::StreamHandle io_handle_{};
   bool io_busy_{false};
+  bool stop_saved_{false};
   uint32_t change_gen_{0};  // counts the changes; the one a write took
   uint32_t save_gen_{0};
 #endif
@@ -315,15 +425,30 @@ template<typename... Ts> class ForgetAction : public Action<Ts...>, public Paren
   void play(const Ts &...x) override;
 };
 
-template<typename... Ts> class ScanAction : public Action<Ts...>, public Parented<BTHost> {
+class HostRef {
  public:
-  TEMPLATABLE_VALUE(uint32_t, duration)
-  void play(const Ts &...x) override { this->parent_->scan(this->duration_.value(x...)); }
+  void set_host(Host *host) { this->fixed_ = host; }
+
+ protected:
+  Host *host_() const { return this->fixed_ != nullptr ? this->fixed_ : active_host(); }
+  Host *fixed_{nullptr};
 };
 
-template<typename... Ts> class CancelScanAction : public Action<Ts...>, public Parented<BTHost> {
+template<typename... Ts> class ScanAction : public Action<Ts...>, public HostRef {
  public:
-  void play(const Ts &...x) override { this->parent_->cancel_scan(); }
+  TEMPLATABLE_VALUE(uint32_t, duration)
+  void play(const Ts &...x) override {
+    if (Host *host = this->host_(); host != nullptr)
+      host->host_scan(this->duration_.value(x...));
+  }
+};
+
+template<typename... Ts> class CancelScanAction : public Action<Ts...>, public HostRef {
+ public:
+  void play(const Ts &...x) override {
+    if (Host *host = this->host_(); host != nullptr)
+      host->host_cancel_scan();
+  }
 };
 
 class StatusTrigger : public Trigger<std::string> {
@@ -332,6 +457,29 @@ class StatusTrigger : public Trigger<std::string> {
     parent->add_on_status_callback([this](const std::string &message) { this->trigger(message); });
   }
 };
+
+class ScannedTrigger : public Trigger<> {
+ public:
+  explicit ScannedTrigger(BTHost *parent) {
+    parent->add_on_scanned_callback([this]() { this->trigger(); });
+  }
+};
+
+class RecordsTrigger : public Trigger<> {
+ public:
+  explicit RecordsTrigger(BTHost *parent) {
+    parent->add_on_records_callback([this]() { this->trigger(); });
+  }
+};
+
+#ifdef USE_BT_PAIRING_HID
+class DevicesTrigger : public Trigger<> {
+ public:
+  explicit DevicesTrigger(BTHost *parent) {
+    parent->add_on_devices_callback([this]() { this->trigger(); });
+  }
+};
+#endif
 
 class ConnectionTrigger : public Trigger<std::string> {
  public:
@@ -343,28 +491,323 @@ class ConnectionTrigger : public Trigger<std::string> {
   }
 };
 
-template<typename... Ts> class PairAction : public Action<Ts...>, public Parented<BTHost> {
+enum class HostAddressCommand : uint8_t { PAIR, CONNECT, DISCONNECT, UNPAIR };
+
+template<HostAddressCommand C, typename... Ts> class HostAddressAction : public Action<Ts...>, public HostRef {
  public:
   TEMPLATABLE_VALUE(std::string, address)
-  void play(const Ts &...x) override { this->parent_->pair_address(this->address_.value(x...)); }
+  void play(const Ts &...x) override {
+    Host *host = this->host_();
+    if (host == nullptr)
+      return;
+    const std::string address = this->address_.value(x...);
+    if (address.empty())
+      return;
+    if (C == HostAddressCommand::PAIR)
+      host->host_pair(address);
+    else if (C == HostAddressCommand::CONNECT)
+      host->host_connect(address);
+    else if (C == HostAddressCommand::DISCONNECT)
+      host->host_disconnect(address);
+    else
+      host->host_forget(address);
+  }
+};
+template<typename... Ts> using PairAction = HostAddressAction<HostAddressCommand::PAIR, Ts...>;
+template<typename... Ts> using ConnectAction = HostAddressAction<HostAddressCommand::CONNECT, Ts...>;
+template<typename... Ts> using DisconnectAction = HostAddressAction<HostAddressCommand::DISCONNECT, Ts...>;
+template<typename... Ts> using UnpairAction = HostAddressAction<HostAddressCommand::UNPAIR, Ts...>;
+
+template<typename... Ts> class IsConnectedCondition : public Condition<Ts...>, public HostRef {
+ public:
+  TEMPLATABLE_VALUE(std::string, address)
+  bool check(const Ts &...x) override {
+    Host *host = this->host_();
+    if (host == nullptr)
+      return false;
+    const std::string address = this->address_.value(x...);
+    return !address.empty() && host->host_is_connected(address);
+  }
 };
 
-template<typename... Ts> class ConnectAction : public Action<Ts...>, public Parented<BTHost> {
+template<typename... Ts> class IsActiveCondition : public Condition<Ts...>, public HostRef {
  public:
-  TEMPLATABLE_VALUE(std::string, address)
-  void play(const Ts &...x) override { this->parent_->connect(this->address_.value(x...)); }
+  bool check(const Ts &...x) override {
+    Host *host = this->host_();
+    return host != nullptr && host->host_active();
+  }
 };
 
-template<typename... Ts> class DisconnectAction : public Action<Ts...>, public Parented<BTHost> {
+template<typename... Ts> class IsScanningCondition : public Condition<Ts...>, public HostRef {
  public:
-  TEMPLATABLE_VALUE(std::string, address)
-  void play(const Ts &...x) override { this->parent_->disconnect(this->address_.value(x...)); }
+  bool check(const Ts &...x) override {
+    Host *host = this->host_();
+    return host != nullptr && host->host_scanning();
+  }
 };
 
-template<typename... Ts> class UnpairAction : public Action<Ts...>, public Parented<BTHost> {
+template<typename... Ts> class HasDeviceKindCondition : public Condition<Ts...>, public HostRef {
  public:
-  TEMPLATABLE_VALUE(std::string, address)
-  void play(const Ts &...x) override { this->parent_->unpair(this->address_.value(x...)); }
+  TEMPLATABLE_VALUE(int, kinds)
+  bool check(const Ts &...x) override {
+    Host *host = this->host_();
+    return host != nullptr && (host->host_device_kinds() & this->kinds_.value(x...)) != 0;
+  }
+};
+
+template<typename... Ts> class PairFoundAction : public Action<Ts...>, public HostRef {
+ public:
+  TEMPLATABLE_VALUE(int, index)
+  void play(const Ts &...x) override {
+    Host *host = this->host_();
+    if (host == nullptr)
+      return;
+    const int index = this->index_.value(x...);
+    if (index >= 0 && static_cast<size_t>(index) < host->host_found().size())
+      host->host_pair_found(static_cast<size_t>(index));
+  }
+};
+
+template<typename... Ts> class PairReplyAction : public Action<Ts...>, public HostRef {
+ public:
+  TEMPLATABLE_VALUE(std::string, code)
+  void play(const Ts &...x) override {
+    if (Host *host = this->host_(); host != nullptr)
+      host->host_pair_reply(this->code_.value(x...));
+  }
+};
+
+template<typename... Ts> class PairCancelAction : public Action<Ts...>, public HostRef {
+ public:
+  void play(const Ts &...x) override {
+    if (Host *host = this->host_(); host != nullptr)
+      host->host_pair_cancel();
+  }
+};
+
+template<typename... Ts> class PairPresetAction : public Action<Ts...>, public HostRef {
+ public:
+  void play(const Ts &...x) override {
+    if (Host *host = this->host_(); host != nullptr)
+      host->host_pair_preset();
+  }
+};
+
+template<typename... Ts> class CodeIsPinCondition : public Condition<Ts...>, public HostRef {
+ public:
+  bool check(const Ts &...x) override {
+    Host *host = this->host_();
+    return host != nullptr && host->host_code_is_pin();
+  }
+};
+
+template<typename... Ts> class HasPresetPinCondition : public Condition<Ts...>, public HostRef {
+ public:
+  bool check(const Ts &...x) override {
+    Host *host = this->host_();
+    return host != nullptr && host->host_has_preset_pin();
+  }
+};
+
+template<typename... Ts> class StatusIsPromptCondition : public Condition<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(std::string, message)
+  bool check(const Ts &...x) override { return is_prompt_status(this->message_.value(x...)); }
+};
+
+template<typename... Ts> class StateReadAction : public Action<Ts...>, public HostRef {
+ public:
+  Trigger<bool, int, int> *get_read_trigger() { return &this->read_trigger_; }
+  void play(const Ts &...x) override {
+    Host *host = this->host_();
+    if (host == nullptr) {
+      this->read_trigger_.trigger(false, 0, 0);
+      return;
+    }
+    this->read_trigger_.trigger(host->host_scanning(), static_cast<int>(host->host_found().size()),
+                                static_cast<int>(host->host_record_count()));
+  }
+
+ protected:
+  Trigger<bool, int, int> read_trigger_;
+};
+
+template<typename... Ts> class FoundReadAction : public Action<Ts...>, public HostRef {
+ public:
+  TEMPLATABLE_VALUE(int, index)
+  TEMPLATABLE_VALUE(int, offset)
+  Trigger<int, std::string, std::string, int, bool, bool> *get_read_trigger() { return &this->read_trigger_; }
+  Trigger<int> *get_missing_trigger() { return &this->missing_trigger_; }
+  void play(const Ts &...x) override {
+    const int index = this->index_.value(x...) + (this->offset_.has_value() ? this->offset_.value(x...) : 0);
+    Host *host = this->host_();
+    if (host == nullptr || index < 0 || static_cast<size_t>(index) >= host->host_found().size()) {
+      this->missing_trigger_.trigger(index);
+      return;
+    }
+    const ScannedDevice &device = host->host_found()[static_cast<size_t>(index)];
+    char mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+    format_mac_addr_upper(device.address, mac);
+    this->read_trigger_.trigger(index, device.name, std::string(mac), static_cast<int>(device.kind),
+                                device.transport == Transport::LE, host->host_paired(device.address));
+  }
+
+ protected:
+  Trigger<int, std::string, std::string, int, bool, bool> read_trigger_;
+  Trigger<int> missing_trigger_;
+};
+
+template<typename... Ts> class RecordReadAction : public Action<Ts...>, public HostRef {
+ public:
+  TEMPLATABLE_VALUE(int, index)
+  TEMPLATABLE_VALUE(int, offset)
+  Trigger<int, std::string, std::string, bool, bool, int, bool> *get_read_trigger() { return &this->read_trigger_; }
+  Trigger<int> *get_missing_trigger() { return &this->missing_trigger_; }
+  void play(const Ts &...x) override {
+    const int index = this->index_.value(x...) + (this->offset_.has_value() ? this->offset_.value(x...) : 0);
+    Host *host = this->host_();
+    HostRecord record{};
+    if (host == nullptr || index < 0 || !host->host_record(static_cast<size_t>(index), record)) {
+      this->missing_trigger_.trigger(index);
+      return;
+    }
+    char mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+    format_mac_addr_upper(record.address, mac);
+    const std::string address(mac);
+    this->read_trigger_.trigger(index, std::string(record.name != nullptr ? record.name : ""), address,
+                                record.transport == Transport::LE, host->host_is_connected(address),
+                                static_cast<int>(record.kinds), record.audio_slot);
+  }
+
+ protected:
+  Trigger<int, std::string, std::string, bool, bool, int, bool> read_trigger_;
+  Trigger<int> missing_trigger_;
+};
+
+inline bool find_connected(Host *host, int wanted, HostRecord &record, std::string &address) {
+  if (host == nullptr || wanted < 0)
+    return false;
+  int found = 0;
+  const size_t count = host->host_record_count();
+  for (size_t i = 0; i < count; i++) {
+    if (!host->host_record(i, record))
+      continue;
+    char mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+    format_mac_addr_upper(record.address, mac);
+    address = mac;
+    if (host->host_is_connected(address) && found++ == wanted)
+      return true;
+  }
+  return false;
+}
+
+template<typename... Ts> class HasConnectedCondition : public Condition<Ts...>, public HostRef {
+ public:
+  TEMPLATABLE_VALUE(int, index)
+  bool check(const Ts &...x) override {
+    HostRecord record{};
+    std::string address;
+    return find_connected(this->host_(), this->index_.value(x...), record, address);
+  }
+};
+
+template<typename... Ts> class ConnectedReadAction : public Action<Ts...>, public HostRef {
+ public:
+  TEMPLATABLE_VALUE(int, index)
+  Trigger<int, std::string, std::string, bool, int, bool> *get_read_trigger() { return &this->read_trigger_; }
+  Trigger<int> *get_missing_trigger() { return &this->missing_trigger_; }
+  void play(const Ts &...x) override {
+    const int index = this->index_.value(x...);
+    HostRecord record{};
+    std::string address;
+    if (!find_connected(this->host_(), index, record, address)) {
+      this->missing_trigger_.trigger(index);
+      return;
+    }
+    this->read_trigger_.trigger(index, std::string(record.name != nullptr ? record.name : ""), address,
+                                record.transport == Transport::LE, static_cast<int>(record.kinds), record.audio);
+  }
+
+ protected:
+  Trigger<int, std::string, std::string, bool, int, bool> read_trigger_;
+  Trigger<int> missing_trigger_;
+};
+
+template<typename... Ts> class AudioReadAction : public Action<Ts...> {
+ public:
+  Trigger<std::string, bool, bool, bool, int> *get_read_trigger() { return &this->read_trigger_; }
+  Trigger<> *get_none_trigger() { return &this->none_trigger_; }
+  void play(const Ts &...x) override {
+    AudioHost *audio = active_audio();
+    if (audio == nullptr || !audio->audio_stored()) {
+      this->none_trigger_.trigger();
+      return;
+    }
+    this->read_trigger_.trigger(audio->audio_name(), audio->audio_connected(), audio->audio_streaming(),
+                                audio->audio_paging(), static_cast<int>(audio->audio_delay_ms()));
+  }
+
+ protected:
+  Trigger<std::string, bool, bool, bool, int> read_trigger_;
+  Trigger<> none_trigger_;
+};
+
+template<typename... Ts> class AudioSetDelayAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(int, delay)
+  void set_step(int step) { this->step_ = step; }
+  void play(const Ts &...x) override {
+    AudioHost *audio = active_audio();
+    if (audio == nullptr || !audio->audio_connected())
+      return;
+    int value = this->delay_.value(x...);
+    if (this->step_ > 1) {
+      const int half = this->step_ / 2;
+      value = value >= 0 ? (value + half) / this->step_ * this->step_ : -((-value + half) / this->step_ * this->step_);
+    }
+    audio->audio_set_delay_ms(static_cast<int32_t>(value));
+  }
+
+ protected:
+  int step_{1};
+};
+
+template<typename... Ts> class AudioSetPagingAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(bool, paging)
+  void play(const Ts &...x) override { set_audio_paging(this->paging_.value(x...)); }
+};
+
+template<typename... Ts> class AudioSetPagingIntervalAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(int, seconds)
+  void play(const Ts &...x) override {
+    const int seconds = this->seconds_.value(x...);
+    if (seconds > 0 && seconds <= 0xFFFF)
+      set_audio_paging_interval(static_cast<uint32_t>(seconds));
+  }
+};
+
+template<typename... Ts> class AudioSetReconnectPausedAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(bool, paused)
+  void play(const Ts &...x) override { set_audio_reconnect_paused(this->paused_.value(x...)); }
+};
+
+template<typename... Ts> class AudioIsPagingCondition : public Condition<Ts...> {
+ public:
+  bool check(const Ts &...x) override {
+    AudioHost *audio = active_audio();
+    return audio != nullptr && audio->audio_paging();
+  }
+};
+
+template<typename... Ts> class AudioIsConnectedCondition : public Condition<Ts...> {
+ public:
+  bool check(const Ts &...x) override {
+    AudioHost *audio = active_audio();
+    return audio != nullptr && audio->audio_connected();
+  }
 };
 
 #ifdef USE_BT_PAIRING_HID

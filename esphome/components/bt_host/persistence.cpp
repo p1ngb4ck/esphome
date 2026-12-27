@@ -353,6 +353,24 @@ void BtPersistence::on_shutdown() {
     this->saved_gen_ = this->write_gen_;
 }
 
+bool BtPersistence::teardown() {
+  if (!package_stopping)
+    return true;
+  this->path_pending_ = false;
+  if (this->writing_ || this->state_.load(std::memory_order_acquire) == State::LOADING)
+    return false;
+  heap_caps_free(this->in_buf_);
+  this->in_buf_ = nullptr;
+  this->in_cap_ = 0;
+  heap_caps_free(this->out_buf_);
+  this->out_buf_ = nullptr;
+  this->out_cap_ = 0;
+  this->waiting_.clear();
+  if (global_bt_persistence == this)
+    global_bt_persistence = nullptr;
+  return true;
+}
+
 // -- Path ----------------------------------------------------------------------------------
 
 void BtPersistence::change_path(const std::string &path) {

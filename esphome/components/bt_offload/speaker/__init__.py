@@ -2,7 +2,10 @@ import esphome.codegen as cg
 from esphome.components import audio, speaker
 import esphome.config_validation as cv
 from esphome.const import CONF_BITS_PER_SAMPLE, CONF_ID, CONF_NUM_CHANNELS, CONF_SAMPLE_RATE
+from esphome.cpp_generator import LambdaExpression, MockObj
 import esphome.final_validate as fv
+
+from esphome.components.bt_host import bt_host_ns
 
 from .. import BTOffload, bt_offload_ns
 
@@ -65,3 +68,15 @@ async def to_code(config):
     await speaker.register_speaker(var, config)
     await cg.register_parented(var, config[CONF_BT_OFFLOAD_ID])
     cg.add_define("USE_BT_OFFLOAD_SPEAKER")
+
+
+async def audio_port_to_code(port, config):
+    var = await cg.get_variable(config[CONF_ID])
+    parent = await cg.get_variable(config[CONF_BT_OFFLOAD_ID])
+    cg.add(port.set_listed(var.stored()))
+    cg.add(port.set_available(var.link_up()))
+    listed = LambdaExpression([cg.statement(port.set_listed(var.stored()))], [], capture="")
+    cg.add(parent.add_on_records_callback(listed))
+    cg.add(bt_host_ns.audio_callbacks().add(listed))
+    available = LambdaExpression([cg.statement(port.set_available(MockObj("up")))], [(cg.bool_, "up")], capture="")
+    cg.add(var.add_on_link_callback(available))

@@ -30,6 +30,7 @@ class BtPersistence : public Component {
   void loop() override;
   void dump_config() override;
   void on_shutdown() override;
+  bool teardown() override;
   float get_setup_priority() const override { return setup_priority::DATA - 1.0f; }
 
   // Any task.

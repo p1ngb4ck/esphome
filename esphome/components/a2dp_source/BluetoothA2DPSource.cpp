@@ -49,6 +49,7 @@ enum {
 BluetoothA2DPSource *actual_bluetooth_a2dp_source;
 
 extern "C" void ccall_a2d_app_heart_beat(TIMER_ARG_TYPE arg) {
+  A2DPCallGuard guard;
   if (actual_bluetooth_a2dp_source)
     actual_bluetooth_a2dp_source->a2d_app_heart_beat(arg);
 }
@@ -64,6 +65,7 @@ extern "C" void ccall_bt_av_hdl_avrc_ct_evt(uint16_t event, void *param) {
 }
 
 extern "C" int32_t ccall_bt_app_a2d_data_cb(uint8_t *data, int32_t len) {
+  A2DPCallGuard guard;
   // ESP_LOGD(BT_APP_TAG, "x%x - len: %d", __func__, len);
   if (actual_bluetooth_a2dp_source) 
     return actual_bluetooth_a2dp_source->get_audio_data_volume(data, len);
@@ -184,12 +186,16 @@ void BluetoothA2DPSource::stack_down(bool deinit) {
     s_tmr = nullptr;
   }
   if (deinit) {
+    a2d_deinit_done.store(false);
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 0, 0)
     if (is_passthru_active)
       esp_avrc_tg_deinit();
 #endif
     esp_avrc_ct_deinit();
-    esp_a2d_source_deinit();
+    if (esp_a2d_source_deinit() != ESP_OK)
+      a2d_deinit_done.store(true);
+  } else {
+    a2d_deinit_done.store(true);
   }
   discovery_active = false;
   s_a2d_state = APP_AV_STATE_IDLE;
@@ -702,6 +708,8 @@ void BluetoothA2DPSource::av_hdl_stack_evt(uint16_t event, void *p_param) {
 
 void BluetoothA2DPSource::app_a2d_callback(esp_a2d_cb_event_t event,
                                         esp_a2d_cb_param_t *param) {
+  if (event == ESP_A2D_PROF_STATE_EVT && param->a2d_prof_stat.init_state == ESP_A2D_DEINIT_SUCCESS)
+    a2d_deinit_done.store(true);
   bt_app_work_dispatch(ccall_bt_app_av_sm_hdlr, event, param,
                        sizeof(esp_a2d_cb_param_t), nullptr);
 }

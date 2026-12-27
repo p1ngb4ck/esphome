@@ -36,6 +36,15 @@ extern "C" {
 #ifdef USE_BT_PERSISTENCE
 #include "esphome/components/bt_host/persistence.h"
 #endif
+#ifdef CONFIG_BT_CONTROLLER_DISABLED
+#include "esphome/components/esp32_hosted/esp32_hosted.h"
+#endif
+#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
+#include "esphome/components/package_manager/package_manager.h"
+#endif
+#ifdef USE_USB_BLUETOOTH_HCI_SPLIT
+#include "esphome/components/bt_hci_split/hci_split.h"
+#endif
 #include <cstring>
 
 #ifdef USE_ARDUINO
@@ -60,6 +69,13 @@ uint8_t *r_lld_con_cntl_pkt_info_get();
 #endif
 
 namespace esphome::esp32_ble {
+
+static constexpr uint8_t WORK_NONE = 0;
+static constexpr uint8_t WORK_RUNNING = 1;
+static constexpr uint8_t WORK_OK = 2;
+static constexpr uint8_t WORK_FAILED = 3;
+static constexpr uint32_t WORK_TASK_STACK = 6144;
+static constexpr UBaseType_t WORK_TASK_PRIORITY = 1;
 
 ESPHOME_LOG_TAG(TAG, "esp32_ble");
 
@@ -187,6 +203,33 @@ void ESP32BLE::setup() {
     });
   }
 #endif
+#ifdef CONFIG_BT_CONTROLLER_DISABLED
+  if (esp32_hosted::global_esp32_hosted != nullptr) {
+    auto *hosted = esp32_hosted::global_esp32_hosted;
+    this->hosted_stock_ = false;
+    hosted->when_ready([this, hosted]() {
+      if (hosted->get_firmware() == esp32_hosted::CoprocessorFirmware::OFFLOAD) {
+        ESP_LOGI(TAG, "The coprocessor runs Bluetooth offload firmware %s: Bluedroid not started here",
+                 hosted->get_firmware_version());
+        return;
+      }
+      this->hosted_stock_ = true;
+      this->start_if_allowed_();
+    });
+  }
+#endif
+#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
+  if (this->package_manager_ != nullptr && !this->package_manager_->boot_settled()) {
+    auto *package_manager = this->package_manager_;
+    this->packages_settled_ = false;
+    package_manager->add_on_change_callback([this, package_manager]() {
+      if (this->packages_settled_ || !package_manager->boot_settled())
+        return;
+      this->packages_settled_ = true;
+      this->start_if_allowed_();
+    });
+  }
+#endif
 #ifdef USE_ESP32_BLE_SWITCH
   if (this->enabled_switch_ != nullptr) {
     // The switch's restore mode decides the boot state; enable_on_boot only applies to restore_mode: DISABLED
@@ -208,12 +251,20 @@ void ESP32BLE::request_state_(bool enable) {
       this->state_ = BLE_COMPONENT_STATE_ENABLE;
     } else if (this->state_ == BLE_COMPONENT_STATE_DISABLE) {
       this->state_ = BLE_COMPONENT_STATE_ACTIVE;
+    } else if (this->state_ == BLE_COMPONENT_STATE_STARTING) {
+      this->stop_requested_ = false;
+    } else if (this->state_ == BLE_COMPONENT_STATE_STOPPING) {
+      this->restart_requested_ = true;
     }
   } else {
     if (this->state_ == BLE_COMPONENT_STATE_ACTIVE) {
       this->state_ = BLE_COMPONENT_STATE_DISABLE;
     } else if (this->state_ == BLE_COMPONENT_STATE_ENABLE) {
       this->state_ = BLE_COMPONENT_STATE_DISABLED;
+    } else if (this->state_ == BLE_COMPONENT_STATE_STARTING) {
+      this->stop_requested_ = true;
+    } else if (this->state_ == BLE_COMPONENT_STATE_STOPPING) {
+      this->restart_requested_ = false;
     }
   }
 #ifdef USE_ESP32_BLE_SWITCH
@@ -410,6 +461,12 @@ bool ESP32BLE::ble_setup_() {
     ESP_LOGE(TAG, "BT host stack setup failed; BLE disabled");
     return false;
   }
+#ifdef USE_USB_BLUETOOTH_HCI_SPLIT
+  if (bt_hci_split::attach() != ESP_OK) {
+    ESP_LOGE(TAG, "Bluedroid could not be attached to the controller split; BLE disabled");
+    return false;
+  }
+#endif
 #endif
 
   err = esp_bluedroid_init();
@@ -690,29 +747,104 @@ void ESP32BLE::loop() {
   this->advertising_loop_();
 }
 
+bool ESP32BLE::teardown() {
+  if (!package_stopping)
+    return true;
+  this->start_pending_ = false;
+  this->restart_requested_ = false;
+  if (this->state_ == BLE_COMPONENT_STATE_ENABLE)
+    this->state_ = BLE_COMPONENT_STATE_DISABLED;
+  if (this->state_ == BLE_COMPONENT_STATE_STARTING)
+    this->stop_requested_ = true;
+  if (this->state_ == BLE_COMPONENT_STATE_ACTIVE)
+    this->state_ = BLE_COMPONENT_STATE_DISABLE;
+  if (this->state_ != BLE_COMPONENT_STATE_DISABLED && this->state_ != BLE_COMPONENT_STATE_OFF && !this->is_failed())
+    this->loop_handle_state_transition_not_active_();
+  if (this->work_.load(std::memory_order_acquire) == WORK_RUNNING)
+    return false;
+  if (this->state_ != BLE_COMPONENT_STATE_DISABLED && this->state_ != BLE_COMPONENT_STATE_OFF && !this->is_failed())
+    return false;
+#ifdef USE_USB_BLUETOOTH_HCI_SPLIT
+  if (!bt_hci_split::le_idle())
+    return false;
+#endif
+  if (global_ble == this)
+    global_ble = nullptr;
+  return true;
+}
+
+bool ESP32BLE::start_work_(bool setup) {
+  this->work_setup_ = setup;
+  this->work_.store(WORK_RUNNING, std::memory_order_release);
+  if (xTaskCreate(work_task_, "ble_work", WORK_TASK_STACK, this, WORK_TASK_PRIORITY, nullptr) == pdPASS)
+    return true;
+  this->work_.store(WORK_NONE, std::memory_order_relaxed);
+  return false;
+}
+
+void ESP32BLE::work_task_(void *arg) {
+  auto *self = static_cast<ESP32BLE *>(arg);
+  const bool ok = self->work_setup_ ? self->ble_setup_() : self->ble_dismantle_();
+  self->work_.store(ok ? WORK_OK : WORK_FAILED, std::memory_order_release);
+  App.wake_loop_threadsafe();
+  vTaskDelete(nullptr);
+}
+
+void ESP32BLE::finish_work_() {
+  const uint8_t work = this->work_.load(std::memory_order_acquire);
+  if (work == WORK_RUNNING)
+    return;
+  this->work_.store(WORK_NONE, std::memory_order_relaxed);
+  const bool starting = this->state_ == BLE_COMPONENT_STATE_STARTING;
+  if (work != WORK_OK) {
+    ESP_LOGE(TAG, starting ? "Could not be set up" : "Could not be dismantled");
+    this->state_ = BLE_COMPONENT_STATE_OFF;
+    this->stop_requested_ = false;
+    this->restart_requested_ = false;
+    this->mark_failed();
+    return;
+  }
+  if (starting) {
+    this->state_ = BLE_COMPONENT_STATE_ACTIVE;
+#ifdef USE_ESP32_BLE_ADVERTISING
+    // Requests made before the stack was up (or before it was re-enabled) take effect now
+    this->advertising_refresh();
+#endif
+    if (this->stop_requested_) {
+      this->stop_requested_ = false;
+      this->state_ = BLE_COMPONENT_STATE_DISABLE;
+    }
+    return;
+  }
+  this->drain_ble_events_();
+#ifdef USE_ESP32_BLE_ADVERTISING
+  this->advertising_cancel_start_();
+#endif
+  // A status callback may have asked for BLE back, or restart() did; the stack is down now, so
+  // that request becomes a bring-up.
+  this->state_ = this->restart_requested_ ? BLE_COMPONENT_STATE_ENABLE : BLE_COMPONENT_STATE_DISABLED;
+  this->restart_requested_ = false;
+}
+
 void ESP32BLE::loop_handle_state_transition_not_active_() {
   // Caller ensures state_ != ACTIVE
-  if (this->state_ == BLE_COMPONENT_STATE_DISABLE) {
+  if (this->state_ == BLE_COMPONENT_STATE_STARTING || this->state_ == BLE_COMPONENT_STATE_STOPPING) {
+    this->finish_work_();
+  } else if (this->state_ == BLE_COMPONENT_STATE_DISABLE) {
     ESP_LOGD(TAG, "Disabling");
 
 #ifdef ESPHOME_ESP32_BLE_BLE_STATUS_EVENT_HANDLER_COUNT
     this->ble_status_event_callbacks_.call();
 #endif
 
-    if (!ble_dismantle_()) {
-      ESP_LOGE(TAG, "Could not be dismantled");
+    if (this->state_ == BLE_COMPONENT_STATE_ACTIVE)
+      this->restart_requested_ = true;
+    this->state_ = BLE_COMPONENT_STATE_STOPPING;
+    if (!this->start_work_(false)) {
+      ESP_LOGE(TAG, "Could not be dismantled: no task");
+      this->state_ = BLE_COMPONENT_STATE_OFF;
       this->mark_failed();
-      return;
     }
-    this->drain_ble_events_();
-#ifdef USE_ESP32_BLE_ADVERTISING
-    this->advertising_cancel_start_();
-#endif
-    // A status callback may have asked for BLE back, or restart() did; the stack is down now, so
-    // that request becomes a bring-up.
-    this->state_ = this->state_ == BLE_COMPONENT_STATE_ACTIVE || this->restart_requested_ ? BLE_COMPONENT_STATE_ENABLE
-                                                                                          : BLE_COMPONENT_STATE_DISABLED;
-    this->restart_requested_ = false;
   } else if (this->state_ == BLE_COMPONENT_STATE_ENABLE) {
 #ifdef USE_BT_PERSISTENCE
     // Bluedroid reads its pairing data once, when it starts.
@@ -720,19 +852,13 @@ void ESP32BLE::loop_handle_state_transition_not_active_() {
       return;
 #endif
     ESP_LOGD(TAG, "Enabling");
-    this->state_ = BLE_COMPONENT_STATE_OFF;
-
-    if (!ble_setup_()) {
-      ESP_LOGE(TAG, "Could not be set up");
+    this->stop_requested_ = false;
+    this->state_ = BLE_COMPONENT_STATE_STARTING;
+    if (!this->start_work_(true)) {
+      ESP_LOGE(TAG, "Could not be set up: no task");
+      this->state_ = BLE_COMPONENT_STATE_OFF;
       this->mark_failed();
-      return;
     }
-
-    this->state_ = BLE_COMPONENT_STATE_ACTIVE;
-#ifdef USE_ESP32_BLE_ADVERTISING
-    // Requests made before the stack was up (or before it was re-enabled) take effect now
-    this->advertising_refresh();
-#endif
   }
 }
 

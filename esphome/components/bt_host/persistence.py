@@ -1,20 +1,12 @@
 """Bluedroid pairing data (and GATT cache) kept in PSRAM and saved to a file, or left in NVS."""
 
-import hashlib
-from pathlib import Path
-
 from esphome import automation
 import esphome.codegen as cg
-from esphome.components.esp32 import (
-    add_idf_component,
-    add_idf_sdkconfig_option,
-    get_esp32_variant,
-    idf_version,
-)
+from esphome.components.esp32 import add_idf_sdkconfig_option
+from esphome.components.esp32_ble import bt_override
 from esphome.components.storage import request_storage_worker
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_PATH, CONF_TRIGGER_ID
-from esphome.core import CORE
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
@@ -97,94 +89,13 @@ def _final_validate(config: ConfigType) -> ConfigType:
 FINAL_VALIDATE_SCHEMA = _final_validate
 
 
-_MARKER = ".esphome_bt_persistence"
-_IDF_DIR = Path(__file__).parent / "idf"
-_STORE_SOURCE = "esphome_nvs_store.c"
-_STORE_HEADERS = ("esphome_nvs_store.h", "esphome_nvs_redirect.h")
-_REDIRECT_INCLUDE = '#include "osi/esphome_nvs_redirect.h"\n'
-_NVS_INCLUDES = ('#include "nvs.h"\n', '#include "nvs_flash.h"\n')
-_PATCHED_SOURCES = (
-    "common/osi/config.c",
-    "host/bluedroid/bta/gatt/bta_gattc_co.c",
-)
-_CMAKE_LIST = "common/CMakeLists.txt"
-_CMAKE_ANCHOR = '"${CMAKE_CURRENT_LIST_DIR}/osi/config.c"'
-
-
-def _sync_bt_override() -> str:
-    """Copy the IDF bt component, point its NVS calls at the ESPHome store, return the copy.
-
-    Same scheme as the exFAT FatFs override: the copy sits in <build>/components-src/bt, outside
-    every component search path, and replaces the built-in bt only through the override_path the
-    caller writes into the manifest. Stamped with the IDF version and the store sources.
-    """
-    import shutil
-
-    from esphome.espidf.framework import _get_framework_path, check_esp_idf_install
-
-    idf_ver = str(idf_version())
-    digest = hashlib.sha256()
-    for name in (_STORE_SOURCE, *_STORE_HEADERS):
-        digest.update((_IDF_DIR / name).read_bytes())
-    stamp = f"v1:{idf_ver}:{digest.hexdigest()}"
-    dest = Path(CORE.build_path) / "components-src" / "bt"
-    marker = dest / _MARKER
-    if marker.is_file() and marker.read_text() == stamp:
-        return str(dest)
-
-    src = _get_framework_path(idf_ver) / "components" / "bt"
-    if not src.is_dir():
-        check_esp_idf_install(idf_ver, targets=[get_esp32_variant()])
-    if not src.is_dir():
-        raise cv.Invalid(
-            f"bt_host persistence: cannot locate the ESP-IDF bt component (looked in {src})"
-        )
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(src, dest, ignore=shutil.ignore_patterns("test_apps", ".git"))
-
-    for rel in _PATCHED_SOURCES:
-        target = dest / rel
-        text = target.read_text() if target.is_file() else ""
-        positions = [text.find(line) for line in _NVS_INCLUDES]
-        if any(text.count(line) != 1 for line in _NVS_INCLUDES):
-            raise cv.Invalid(
-                f"bt_host persistence: unexpected NVS includes in {rel} of IDF {idf_ver}"
-            )
-        last = max(positions)
-        line = _NVS_INCLUDES[positions.index(last)]
-        cut = last + len(line)
-        target.write_text(text[:cut] + _REDIRECT_INCLUDE + text[cut:])
-
-    cmake = dest / _CMAKE_LIST
-    text = cmake.read_text()
-    if text.count(_CMAKE_ANCHOR) != 1:
-        raise cv.Invalid(
-            f"bt_host persistence: unexpected source list in {_CMAKE_LIST} of IDF {idf_ver}"
-        )
-    text = text.replace(
-        _CMAKE_ANCHOR,
-        f'{_CMAKE_ANCHOR}\n    "${{CMAKE_CURRENT_LIST_DIR}}/osi/{_STORE_SOURCE}"',
-        1,
-    )
-    cmake.write_text(text)
-
-    shutil.copyfile(_IDF_DIR / _STORE_SOURCE, dest / "common" / "osi" / _STORE_SOURCE)
-    for name in _STORE_HEADERS:
-        shutil.copyfile(
-            _IDF_DIR / name, dest / "common" / "osi" / "include" / "osi" / name
-        )
-    marker.write_text(stamp)
-    return str(dest)
-
-
 async def to_code(config: ConfigType) -> None:
     if (gatt_cache := config.get(CONF_GATT_CACHE)) is not None:
         add_idf_sdkconfig_option("CONFIG_BT_GATTC_CACHE_NVS_FLASH", gatt_cache)
     if config[CONF_BACKEND] != BACKEND_STORAGE:
         return
 
-    add_idf_component(name="bt", override_path=_sync_bt_override())
+    bt_override.request()
     request_storage_worker()
     cg.add_define("USE_BT_PERSISTENCE")
 

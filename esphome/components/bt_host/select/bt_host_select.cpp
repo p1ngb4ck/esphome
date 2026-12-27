@@ -84,7 +84,10 @@ void BTHostSelect::control(const std::string &value) {
     ESP_LOGI(TAG, "Picked %s", value.c_str());
     // Back to the placeholder, so the same device can be picked again.
     this->publish_state(size_t{0});
-    this->parent_->pair_with(i - 1);
+    if (Host *host = active_host())
+      host->host_pair_found(i - 1);
+    else
+      this->parent_->pair_with(i - 1);
     return;
   }
 }

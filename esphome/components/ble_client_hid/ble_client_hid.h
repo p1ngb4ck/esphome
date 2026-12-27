@@ -230,6 +230,7 @@ class BLEClientHID : public Component,
 #endif
   bool is_pairing() const { return this->pairing_active_; }
   uint8_t get_device_kinds() const override;
+  uint32_t get_button_mask() const override;
 
 #ifdef USE_TEXT_SENSOR
   void register_last_event_usage_text_sensor(text_sensor::TextSensor *sensor) {
