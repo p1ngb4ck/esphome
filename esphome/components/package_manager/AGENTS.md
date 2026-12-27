@@ -1,5 +1,12 @@
 # package_manager: guide for AI agents
 
+## Prebuilt libraries in packages
+
+`tools/build_libs.py` links the members of a prebuilt archive that only packages use into a library package. The archive
+is the one the build itself links (`linked_archives()` reads build.ninja): components keep variants for chip revisions and
+ESP-IDF versions beside each other (`esp32p4`, `esp32p4_less_v3`, `v6.0+`), and only the component's own CMake file knows
+the right one. Never pick one by its folder name.
+
 ## Start order of packages and the end of the boot
 
 Packages load in dependency order, correct without being slow; the boot screen ends only after the last one, and the

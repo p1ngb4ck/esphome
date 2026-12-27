@@ -923,10 +923,8 @@ def prepare_lib(item, source_dir: Path, binary_dir: Path, cc):
     if item.get("may_be_empty") and not item_entries(item, source_dir, cc):
         return "empty"
     root = lib_dir(item, source_dir)
-    arch = idf_target(binary_dir)
     roots = item_roots(item, source_dir)
-    archives = [path for base in roots for path in sorted(base.rglob("*.a")) if arch in path.parts]
-    if archives:
+    if prebuilt_archives(roots, binary_dir):
         return {"refused": []}
     built = binary_dir / "esp-idf" / root.name / f"lib{root.name}.a"
     entries = item_entries(item, source_dir, cc)
@@ -1413,13 +1411,24 @@ def object_path(entry):
     return path.resolve()
 
 
-def prebuilt_archives(source_dir: Path, binary_dir: Path):
-    arch = idf_target(binary_dir)
-    found = []
-    for root in source_roots(source_dir):
-        if root.is_dir():
-            found += [path for path in sorted(root.rglob("*.a")) if arch in path.parts]
-    return found
+NINJA_SPLIT = re.compile(r"(?<!\$)[\s|]+")
+
+
+@functools.cache
+def linked_archives(binary_dir: Path) -> frozenset:
+    listed = set()
+    with (binary_dir / "build.ninja").open(encoding="utf-8") as ninja:
+        for line in ninja:
+            if ".a" in line:
+                listed.update(token for token in NINJA_SPLIT.split(line) if token.endswith(".a"))
+    paths = (Path(re.sub(r"\$(.)", r"\1", token)) for token in listed)
+    return frozenset(path.resolve() for path in paths if path.is_absolute())
+
+
+def prebuilt_archives(roots, binary_dir: Path) -> list[Path]:
+    # Only the build knows a component's variant for this chip revision and IDF
+    roots = [root.resolve() for root in roots]
+    return sorted(path for path in linked_archives(binary_dir) if any(path.is_relative_to(root) for root in roots))
 
 
 def archive_index(nm: str, binary_dir: Path, cc, source_dir: Path):
@@ -1431,7 +1440,7 @@ def archive_index(nm: str, binary_dir: Path, cc, source_dir: Path):
     defs, undefined = {}, {}
     line_re = re.compile(r"^(.*)\[(.*)\]: (\S+) (\S)")
     built = sorted((binary_dir / "esp-idf").rglob("*.a"))
-    prebuilt = set(prebuilt_archives(source_dir, binary_dir))
+    prebuilt = set(prebuilt_archives(source_roots(source_dir), binary_dir))
     for archive in [*built, *sorted(prebuilt)]:
         root = archive.parent.resolve()
         result = subprocess.run([nm, "-A", "-P", str(archive)], capture_output=True, text=True)
