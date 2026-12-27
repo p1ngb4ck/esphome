@@ -12,12 +12,19 @@
 #include "api_pb2.h"
 #include "api_pb2_service.h"
 #include "api_outgoing_connection.h"
+#ifdef USE_API_USER_DEFINED_ACTIONS
+#include "user_service_registry.h"
+#endif
 #include "esphome/components/socket/socket.h"
 #include "esphome/core/automation.h"
+#ifdef USE_API_NOISE_GENERATE
+#include "esphome/core/commands.h"
+#endif
 #ifdef USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
 #include "esphome/components/json/json_util.h"
 #endif
 #include "esphome/core/component.h"
+#include "esphome/core/controller_registry.h"
 #include "esphome/core/entity_base.h"
 #include "esphome/core/entity_includes.h"
 #include "esphome/core/log.h"
@@ -51,23 +58,27 @@ struct SavedNoisePsk {
   noise::psk_t psk;
 } PACKED;  // NOLINT
 #endif
-#if defined(USE_API_NOISE) && defined(USE_OTA_ENCRYPTION_PROVISIONED)
-/// One-shot read of the provisioned key for a boot without an api server (safe mode); false when
-/// there is no key
-bool load_saved_noise_psk(noise::psk_t &out);
-#endif
 
 class APIServer final : public Component
+#ifdef USE_CONTROLLER_REGISTRY
+    ,
+                        public RuntimeController
+#endif
 #ifdef USE_CAMERA
     ,
                         public camera::CameraListener
 #endif
+#ifdef USE_API_NOISE_GENERATE
+    ,
+                        public CommandProvider
+#endif
 {
  public:
   APIServer();
+  ~APIServer();
   void setup() override;
   uint16_t get_port() const { return this->port_; }
-  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+  float get_setup_priority() const override { return setup_priority::LATE - 1.0f; }
   void loop() override;
   void dump_config() override;
   void on_shutdown() override;
@@ -80,14 +91,23 @@ class APIServer final : public Component
   void on_camera_image(const std::shared_ptr<camera::CameraImage> &image) override;
   // Scheduler id for the stream stop timer; action call timers use ids from 1
   static constexpr uint32_t CAMERA_STOP_STREAM_ID = 0;
+  camera::Camera *source_camera() const { return camera::Camera::pick(this->camera_source_ != 0); }
+  void listen_camera();
+  void start_camera_stream();
+  void stop_camera_stream();
 #endif
+  void set_camera_source(uint8_t source) { this->camera_source_ = source; }
   void set_port(uint16_t port) { this->port_ = port; }
   using HiddenFn = bool (*)(const EntityBase *entity);
   void set_hidden_fn(HiddenFn hidden) { this->hidden_fn_ = hidden; }
-  bool is_hidden(const EntityBase *entity) const { return this->hidden_fn_ != nullptr && this->hidden_fn_(entity); }
+  bool is_hidden(const EntityBase *entity) const {
+    return (entity->get_publish_off() & ENTITY_API_OFF) != 0 ||
+           (this->hidden_fn_ != nullptr && this->hidden_fn_(entity));
+  }
   void relist_clients();
   void set_reboot_timeout(uint32_t reboot_timeout) { this->reboot_timeout_ = reboot_timeout; }
   void set_batch_delay(uint16_t batch_delay) { this->batch_delay_ = batch_delay; }
+  void set_publish_all_entities(bool publish_all_entities) { this->publish_all_entities_ = publish_all_entities; }
   uint16_t get_batch_delay() const { return batch_delay_; }
   void set_listen_backlog(uint8_t listen_backlog) { this->listen_backlog_ = listen_backlog; }
 
@@ -100,6 +120,13 @@ class APIServer final : public Component
   // with a yaml key they compile out
   bool save_noise_psk(noise::psk_t psk, bool make_active = true);
   bool clear_noise_psk(bool make_active = true);
+  void set_encryption_key(const char *base64);
+#endif
+#ifdef USE_API_NOISE_GENERATE
+  uint16_t command_count() const override { return 1; }
+  size_t command_name(uint16_t index, char *buffer, size_t size) const override;
+  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
+                   const char **problem) override;
 #endif
   /// psk points at 32 bytes that live in flash for the life of the program
   void set_noise_psk(const uint8_t *psk) { this->noise_ctx_.set_psk(psk); }
@@ -142,11 +169,11 @@ class APIServer final : public Component
 #endif  // USE_API_HOMEASSISTANT_SERVICES
 #ifdef USE_API_USER_DEFINED_ACTIONS
   void initialize_user_services(std::initializer_list<UserServiceDescriptor *> services) {
-    this->user_services_.assign(services);
+    global_user_services.assign(services);
   }
 #ifdef USE_API_CUSTOM_SERVICES
   // Only compile push_back method when custom_services: true (external components)
-  void register_user_service(UserServiceDescriptor *descriptor) { this->user_services_.push_back(descriptor); }
+  void register_user_service(UserServiceDescriptor *descriptor) { global_user_services.add(descriptor); }
 #endif
 #ifdef USE_API_USER_DEFINED_ACTION_RESPONSES
   // Action call context management - supports concurrent calls from multiple clients
@@ -158,17 +185,6 @@ class APIServer final : public Component
 #ifdef USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
   void send_action_response(uint32_t action_call_id, bool success, StringRef error_message,
                             const uint8_t *response_data = nullptr, size_t response_data_len = 0);
-  /// Send a response whose data `build` writes into a JSON root; with `with_data` false (an optional response the
-  /// client did not ask for), only the status. api.respond passes its data: lambda; the template only forwards it
-  /// to one shared out-of-line body.
-  template<typename F>
-  void send_action_response_json(uint32_t action_call_id, bool success, StringRef error_message, F &&build,
-                                 bool with_data = true) {
-    this->send_action_response_json_(
-        action_call_id, success, error_message,
-        [](void *ctx, JsonObject root) { (*static_cast<std::remove_reference_t<F> *>(ctx))(root); },
-        const_cast<void *>(static_cast<const void *>(std::addressof(build))), with_data);
-  }
 #else
   void send_action_response(uint32_t action_call_id, bool success, StringRef error_message);
 #endif  // USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
@@ -297,7 +313,7 @@ class APIServer final : public Component
 #endif
 #endif
 #ifdef USE_API_USER_DEFINED_ACTIONS
-  const std::vector<UserServiceDescriptor *> &get_user_services() const { return this->user_services_; }
+  const std::vector<UserServiceDescriptor *> &get_user_services() const { return global_user_services.services(); }
 #endif
 
 #if defined(USE_API_CLIENT_CONNECTED_TRIGGER) || defined(USE_API_CLIENT_DISCONNECTED_TRIGGER) || \
@@ -332,10 +348,6 @@ class APIServer final : public Component
   template<typename R, typename T> void on_state_(T *obj) {
     this->on_entity_state_(*obj, R::MESSAGE_TYPE, R::ESTIMATED_SIZE);
   }
-#ifdef USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
-  void send_action_response_json_(uint32_t action_call_id, bool success, StringRef error_message,
-                                  void (*build)(void *ctx, JsonObject root), void *ctx, bool with_data);
-#endif
   // Accept incoming socket connections. Only called when socket has pending connections.
   void __attribute__((noinline)) accept_new_connections_();
   /// Takes the socket into a new connection and starts it; callers must have
@@ -370,6 +382,8 @@ class APIServer final : public Component
                          bool make_active);
   // Load saved PSK from preferences and apply it. Returns true on success.
   bool load_and_apply_noise_psk_();
+  void setup_noise_psk_();
+  void store_and_apply_noise_psk_();
 #endif  // USE_API_NOISE_PSK_FROM_YAML
 #endif  // USE_API_NOISE
 #ifdef USE_API_HOMEASSISTANT_STATES
@@ -429,7 +443,6 @@ class APIServer final : public Component
   uint16_t extra_state_sub_count_{0};
 #endif
 #ifdef USE_API_USER_DEFINED_ACTIONS
-  std::vector<UserServiceDescriptor *> user_services_;
 #ifdef USE_API_USER_DEFINED_ACTION_RESPONSES
   // Active action calls - supports concurrent calls from multiple clients
   // Uses server-generated action_call_id to avoid collisions when multiple clients use same call_id
@@ -455,11 +468,20 @@ class APIServer final : public Component
   uint32_t action_response_call_id_{0};
 #endif
 
+#ifdef USE_CAMERA
+  camera::Camera *stream_camera_{nullptr};
+#endif
+
   // Group smaller types together
   uint16_t port_{6053};        // Keep in sync with DEFAULT_PORT in __init__.py
   uint16_t batch_delay_{100};  // Keep in sync with DEFAULT_BATCH_DELAY in __init__.py
   uint8_t listen_backlog_{4};  // Keep in sync with DEFAULT_LISTEN_BACKLOG in __init__.py
   bool shutting_down_ = false;
+  bool publish_all_entities_{true};
+  uint8_t camera_source_{0};
+#if defined(USE_API_NOISE) && !defined(USE_API_NOISE_PSK_FROM_YAML)
+  bool predefined_psk_{false};
+#endif
 #ifdef USE_API_HOMEASSISTANT_ACTION_RESPONSES
   bool action_response_unsent_{false};  // a pending call waits for its "Not sent"
 #endif

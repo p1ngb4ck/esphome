@@ -80,18 +80,29 @@ void CaptivePortal::setup() {
   // Disable loop by default - will be enabled when captive portal starts
   this->disable_loop();
 }
+#ifdef USE_ESP32
+bool CaptivePortal::teardown() {
+  if (callback_change_begin == nullptr)
+    return true;
+  this->base_->remove_handler(this);
+  if (this->base_->handler_busy(this))
+    return false;
+  if (this->active_)
+    this->end();
+  return true;
+}
+#endif
 void CaptivePortal::start() {
+  if (!this->base_->has_handler(this)) {
+    this->base_->add_handler_without_auth(this);
+  }
   // Each start takes a web server reference that end() returns once
   if (this->active_)
     return;
   this->base_->init();
-  if (!this->initialized_) {
-    this->base_->add_handler_without_auth(this);
-  }
 
   this->dns_.start(wifi::global_wifi_component->wifi_soft_ap_ip());
 
-  this->initialized_ = true;
   this->active_ = true;
 
   // Enable loop() now that captive portal is active

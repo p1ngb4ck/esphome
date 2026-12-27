@@ -69,6 +69,7 @@ DOMAIN = "ethernet"
 
 # Key for tracking configured ethernet type
 ETHERNET_TYPE_KEY = "ethernet_type"
+ALL_PHYS_KEY = "ethernet_all_phys"
 
 _request_ip_state_slot = cg.slot_counter("ESPHOME_ETHERNET_IP_STATE_LISTENERS")
 _request_connect_state_slot = cg.slot_counter(
@@ -776,13 +777,22 @@ async def to_code(config: ConfigType) -> None:
             cg.add_define(define)
             cg.add(setter(await automation.build_trigger_callback([], conf, params=[])))
 
+    CORE.add_job(final_step)
+
+
+def _option_pass() -> bool:
+    from esphome.components.package_manager import build as package_build
+
+    return package_build.package_pass()
+
 
 def _add_mdio_setters(var: cg.MockObj, config: ConfigType) -> None:
-    if (phy_addr := config[CONF_PHY_ADDR]) != DEFAULT_PHY_ADDR:
+    every = _option_pass()
+    if (phy_addr := config[CONF_PHY_ADDR]) != DEFAULT_PHY_ADDR or every:
         cg.add(var.set_phy_addr(phy_addr))
-    if (mdc_pin := config[CONF_MDC_PIN]) != DEFAULT_MDC_PIN:
+    if (mdc_pin := config[CONF_MDC_PIN]) != DEFAULT_MDC_PIN or every:
         cg.add(var.set_mdc_pin(mdc_pin))
-    if (mdio_pin := config[CONF_MDIO_PIN]) != DEFAULT_MDIO_PIN:
+    if (mdio_pin := config[CONF_MDIO_PIN]) != DEFAULT_MDIO_PIN or every:
         cg.add(var.set_mdio_pin(mdio_pin))
 
 
@@ -869,9 +879,9 @@ async def _to_code_esp32(var: cg.MockObj, config: ConfigType) -> None:
         _add_phy_registers(var, config)
     else:
         _add_mdio_setters(var, config)
-        if (clk_mode := config[CONF_CLK][CONF_MODE]) != DEFAULT_CLK_MODE:
+        if (clk_mode := config[CONF_CLK][CONF_MODE]) != DEFAULT_CLK_MODE or _option_pass():
             cg.add(var.set_clk_mode(clk_mode))
-        if (clk_pin := config[CONF_CLK][CONF_PIN]) != DEFAULT_CLK_PIN:
+        if (clk_pin := config[CONF_CLK][CONF_PIN]) != DEFAULT_CLK_PIN or _option_pass():
             cg.add(var.set_clk_pin(clk_pin))
         cg.add_optional(var.set_power_pin, config.get(CONF_POWER_PIN))
         _add_phy_registers(var, config)
@@ -883,14 +893,41 @@ async def _to_code_esp32(var: cg.MockObj, config: ConfigType) -> None:
 
     # Re-enable ESP-IDF's Ethernet driver (excluded by default to save compile time)
     include_builtin_idf_component("esp_eth")
+    add_idf_sdkconfig_option("CONFIG_ETH_IRAM_OPTIMIZATION", True)
 
-    if config[CONF_TYPE] in _ALWAYS_EXTERNAL_IDF_COMPONENTS:
-        _add_registry_component(_IDF6_ETHERNET_COMPONENTS[config[CONF_TYPE]])
-    elif idf_version() >= cv.Version(6, 0, 0) and (
-        # IDF 6.0 moved per-chip PHY/MAC drivers to the Espressif Component Registry
-        component := _IDF6_ETHERNET_COMPONENTS.get(config[CONF_TYPE])
-    ):
-        _add_registry_component(component)
+    from esphome.components.package_manager import build as package_build
+
+    phys = _internal_mac_types()
+    if package_build.package_pass() and config[CONF_TYPE] in phys:
+        CORE.data.setdefault(DOMAIN, {})[ALL_PHYS_KEY] = True
+        for phy in phys:
+            cg.add_define(_PHY_TYPE_TO_DEFINE[phy])
+    else:
+        phys = [config[CONF_TYPE]]
+    for phy in phys:
+        if phy in _ALWAYS_EXTERNAL_IDF_COMPONENTS:
+            _add_registry_component(_IDF6_ETHERNET_COMPONENTS[phy])
+        elif idf_version() >= cv.Version(6, 0, 0) and (
+            # IDF 6.0 moved per-chip PHY/MAC drivers to the Espressif Component Registry
+            component := _IDF6_ETHERNET_COMPONENTS.get(phy)
+        ):
+            _add_registry_component(component)
+
+
+def _internal_mac_types() -> list[str]:
+    from esphome.components.esp32 import (
+        VARIANT_ESP32,
+        VARIANT_ESP32P4,
+        VARIANT_ESP32S31,
+        get_esp32_variant,
+    )
+
+    variant = get_esp32_variant()
+    if variant in (VARIANT_ESP32, VARIANT_ESP32P4):
+        return ["LAN8720", "RTL8201", "DP83848", "IP101", "JL1101", "KSZ8081", "KSZ8081RNA", "LAN8670"]
+    if variant == VARIANT_ESP32S31:
+        return ["GENERIC", "YT8531"]
+    return []
 
 
 async def _to_code_rp2040(var: cg.MockObj, config: ConfigType) -> None:
@@ -972,6 +1009,14 @@ def _final_validate(config: ConfigType) -> None:
 FINAL_VALIDATE_SCHEMA = _final_validate
 
 
+@coroutine_with_priority(CoroPriority.FINAL)
+async def final_step() -> None:
+    # Slots requested by packages arrive as counts only
+    for name in ("IP_STATE", "CONNECT_STATE"):
+        if cg.get_slot_count(f"ESPHOME_ETHERNET_{name}_LISTENERS"):
+            cg.add_define(f"USE_ETHERNET_{name}_LISTENERS")
+
+
 _platform_filter = filter_source_files_from_platform(
     {
         "ethernet_component_esp32.cpp": {
@@ -1004,7 +1049,7 @@ def _filter_source_files() -> list[str]:
     eth_type = eth_data.get(ETHERNET_TYPE_KEY)
     # Only compile the custom JL1101 driver when JL1101 is configured
     # and pioarduino doesn't have it builtin (it does before IDF 6.0)
-    if eth_type != "JL1101":
+    if eth_type != "JL1101" and not eth_data.get(ALL_PHYS_KEY):
         excluded.append("esp_eth_phy_jl1101.c")
     elif CORE.is_esp32 and not CORE.using_toolchain_esp_idf:
         from esphome.components.esp32 import idf_version

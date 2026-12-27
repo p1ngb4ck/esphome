@@ -49,14 +49,16 @@ bool MQTTBackendESP32::initialize_() {
     mqtt_cfg_.credentials.client_id = this->client_id_.c_str();
   }
 #ifdef USE_MQTT_TLS
-  mqtt_cfg_.broker.verification.skip_cert_common_name_check = this->skip_cert_cn_check_;
-  mqtt_cfg_.broker.verification.certificate = this->ca_certificate_;
+  if (this->tls_) {
+    mqtt_cfg_.broker.verification.skip_cert_common_name_check = this->skip_cert_cn_check_;
+    mqtt_cfg_.broker.verification.certificate = this->ca_certificate_;
 #ifdef USE_MQTT_CERT_BUNDLE
-  mqtt_cfg_.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+    if (this->ca_certificate_ == nullptr)
+      mqtt_cfg_.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
 #endif
-  // Validation only accepts the client certificate together with its key
-  mqtt_cfg_.credentials.authentication.certificate = this->cl_certificate_;
-  mqtt_cfg_.credentials.authentication.key = this->cl_key_;
+    mqtt_cfg_.credentials.authentication.certificate = this->cl_certificate_;
+    mqtt_cfg_.credentials.authentication.key = this->cl_key_;
+  }
 #endif
   // Validation keeps TLS off plain ws, so only the TCP transport has two forms
   switch (this->transport_) {
@@ -69,7 +71,7 @@ bool MQTTBackendESP32::initialize_() {
     case MQTTTransport::MQTT_TRANSPORT_TCP:
     default:
 #ifdef USE_MQTT_TLS
-      mqtt_cfg_.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
+      mqtt_cfg_.broker.address.transport = this->tls_ ? MQTT_TRANSPORT_OVER_SSL : MQTT_TRANSPORT_OVER_TCP;
 #else
       mqtt_cfg_.broker.address.transport = MQTT_TRANSPORT_OVER_TCP;
 #endif
@@ -87,7 +89,7 @@ bool MQTTBackendESP32::initialize_() {
     // Create the task only after MQTT client is initialized successfully
     // Use larger stack size when TLS is enabled
 #ifdef USE_MQTT_TLS
-    constexpr size_t stack_size = TASK_STACK_SIZE_TLS;
+    const size_t stack_size = this->tls_ ? TASK_STACK_SIZE_TLS : TASK_STACK_SIZE;
 #else
     constexpr size_t stack_size = TASK_STACK_SIZE;
 #endif
@@ -312,7 +314,11 @@ void MQTTBackendESP32::mqtt_event_handler(void *handler_args, esp_event_base_t b
 
 bool MQTTBackendESP32::publish_tracked(const MQTTMessage &message) {
   this->tracked_acked_.store(0, std::memory_order_relaxed);
-  // Sent directly even with idf_send_async, so the message id is known here
+#if defined(USE_MQTT_IDF_ENQUEUE)
+  this->tracked_msg_id_.store(0);
+  return this->enqueue_(MQTT_QUEUE_TYPE_PUBLISH, message.topic.c_str(), std::max<uint8_t>(message.qos, 1),
+                        message.retain, message.payload.c_str(), message.payload.length(), true);
+#else
   int msg_id = esp_mqtt_client_publish(this->handler_.get(), message.topic.c_str(), message.payload.c_str(),
                                        message.payload.length(), std::max<uint8_t>(message.qos, 1), message.retain);
   if (msg_id <= 0)
@@ -321,6 +327,25 @@ bool MQTTBackendESP32::publish_tracked(const MQTTMessage &message) {
   // The confirmation may have arrived before the store above
   if (this->acked_msg_id_.load() == msg_id)
     this->tracked_acked_.store(1);
+  return true;
+#endif
+}
+
+bool MQTTBackendESP32::stop() {
+  if (!this->is_initialized_)
+    return true;
+#if defined(USE_MQTT_IDF_ENQUEUE)
+  if (!this->task_stopped_.load()) {
+    this->task_stop_.store(true);
+    xTaskNotifyGive(this->task_handle_);
+    return false;
+  }
+  vTaskDelete(this->task_handle_);
+  this->task_handle_ = nullptr;
+#else
+  this->handler_.reset();
+#endif
+  this->is_initialized_ = false;
   return true;
 }
 
@@ -331,11 +356,16 @@ void MQTTBackendESP32::esphome_mqtt_task(void *params) {
   while (true) {
     // Wait for notification indefinitely
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (this_mqtt->task_stop_.load()) {
+      this_mqtt->handler_.reset();
+      this_mqtt->task_stopped_.store(true);
+      vTaskSuspend(nullptr);
+    }
 
     // Process all queued items
     struct QueueElement *elem;
     while ((elem = this_mqtt->mqtt_queue_.pop()) != nullptr) {
-      if (this_mqtt->connected()) {
+      if (this_mqtt->connected() && this_mqtt->task_link_state_.load() == LinkState::LINK_STATE_CONNECTED) {
         switch (elem->type) {
           case MQTT_QUEUE_TYPE_SUBSCRIBE:
             if (esp_mqtt_client_subscribe(this_mqtt->handler_.get(), elem->topic, elem->qos) == -1)
@@ -346,10 +376,20 @@ void MQTTBackendESP32::esphome_mqtt_task(void *params) {
             esp_mqtt_client_unsubscribe(this_mqtt->handler_.get(), elem->topic);
             break;
 
-          case MQTT_QUEUE_TYPE_PUBLISH:
-            esp_mqtt_client_publish(this_mqtt->handler_.get(), elem->topic, elem->payload, elem->payload_len, elem->qos,
-                                    elem->retain);
+          case MQTT_QUEUE_TYPE_PUBLISH: {
+            const int msg_id = esp_mqtt_client_publish(this_mqtt->handler_.get(), elem->topic, elem->payload,
+                                                       elem->payload_len, elem->qos, elem->retain);
+            if (elem->tracked) {
+              if (msg_id > 0) {
+                this_mqtt->tracked_msg_id_.store(static_cast<uint16_t>(msg_id));
+                if (this_mqtt->acked_msg_id_.load() == msg_id)
+                  this_mqtt->tracked_acked_.store(1);
+              } else {
+                this_mqtt->tracked_acked_.store(1);
+              }
+            }
             break;
+          }
 
           default:
             ESP_LOGE(TAG, "Invalid operation type from MQTT queue");
@@ -364,7 +404,9 @@ void MQTTBackendESP32::esphome_mqtt_task(void *params) {
 }
 
 bool MQTTBackendESP32::enqueue_(MqttQueueTypeT type, const char *topic, int qos, bool retain, const char *payload,
-                                size_t len) {
+                                size_t len, bool tracked) {
+  if (!this->is_initialized_ || this->task_stop_.load())
+    return false;
   auto *elem = this->mqtt_outbound_pool_.allocate();
 
   if (!elem) {
@@ -381,6 +423,7 @@ bool MQTTBackendESP32::enqueue_(MqttQueueTypeT type, const char *topic, int qos,
   elem->type = type;
   elem->qos = qos;
   elem->retain = retain;
+  elem->tracked = tracked;
 
   // Use the helper to allocate and copy data
   if (!elem->set_data(topic, payload, len)) {

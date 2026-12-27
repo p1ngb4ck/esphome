@@ -17,7 +17,7 @@ namespace {
 
 struct EntityTypeEntry {
   EntityBase *(*get)(uint16_t index);
-  uint16_t count;
+  uint16_t (*count)();
   uint8_t info_type;
   uint8_t info_size;
   uint8_t state_type;  // 0 when the type has no state message
@@ -28,10 +28,8 @@ template<typename T> struct AppListOf;
 // NOLINTBEGIN(bugprone-macro-parentheses)
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
   template<> struct AppListOf<type> { \
-    static constexpr uint16_t COUNT = count; \
-    static EntityBase *get(uint16_t index) { \
-      return &static_cast<EntityBase &>(*app_lists::APP_##upper##_LIST[index]); \
-    } \
+    static uint16_t size() { return App.get_##plural().size(); } \
+    static EntityBase *get(uint16_t index) { return &static_cast<EntityBase &>(*App.get_##plural()[index]); } \
   };
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
@@ -43,7 +41,7 @@ template<typename T> struct AppListOf;
 #ifdef USE_CAMERA
 // The camera is a singleton that may not be constructed; a null entry is skipped
 template<> struct AppListOf<camera::Camera> {
-  static constexpr uint16_t COUNT = 1;
+  static uint16_t size() { return 1; }
   static EntityBase *get(uint16_t /*index*/) { return camera::Camera::instance(); }
 };
 #endif
@@ -60,9 +58,9 @@ constexpr uint8_t NUM_ENTITY_TYPES = 0
 // std::array, as a config with no entities leaves the table empty
 constexpr std::array<EntityTypeEntry, NUM_ENTITY_TYPES> ENTITY_TYPES PROGMEM = {{
 #define API_ENTITY_TYPE_(type, name, info) \
-  {&AppListOf<type>::get, AppListOf<type>::COUNT, info::MESSAGE_TYPE, info::ESTIMATED_SIZE, 0, 0},
+  {&AppListOf<type>::get, &AppListOf<type>::size, info::MESSAGE_TYPE, info::ESTIMATED_SIZE, 0, 0},
 #define API_STATE_ENTITY_TYPE_(type, name, info, state, callback) \
-  {&AppListOf<type>::get, AppListOf<type>::COUNT, info::MESSAGE_TYPE, \
+  {&AppListOf<type>::get, &AppListOf<type>::size, info::MESSAGE_TYPE, \
    info::ESTIMATED_SIZE,  state::MESSAGE_TYPE,    state::ESTIMATED_SIZE},
 #include "api_entity_types.h"
 #undef API_ENTITY_TYPE_
@@ -88,12 +86,12 @@ EntityIterator::StepResult EntityIterator::advance_step_() {
     if (this->state_ < NUM_ENTITY_TYPES) {
       const auto &entry = progmem_load(&ENTITY_TYPES[this->state_]);
       const uint8_t message_type = this->list_entities_ ? entry.info_type : entry.state_type;
-      if (message_type == 0 || this->at_ >= entry.count) {
+      if (message_type == 0 || this->at_ >= entry.count()) {
         this->next_state_();
         return StepResult::STEP_RESULT_NEXT;
       }
       EntityBase *entity = entry.get(this->at_);
-      if (entity != nullptr && !entity->is_internal()) {
+      if (entity != nullptr && !entity->is_internal() && !this->client_->parent_->is_hidden(entity)) {
         if (this->list_entities_) {
           this->client_->schedule_message_(entity, message_type, entry.info_size);
         } else if (!this->client_->send_message_smart_(entity, message_type, entry.state_size)) {

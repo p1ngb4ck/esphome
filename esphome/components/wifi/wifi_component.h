@@ -8,6 +8,7 @@
 #endif
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
+#include "esphome/core/entity_list.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/progmem.h"
 #ifdef USE_ESP32
@@ -72,6 +73,9 @@ extern "C" void __wrap_cyw43_cb_process_async_event(void *cb_data, const cyw43_a
 #if defined(USE_ESP32) && defined(USE_WIFI_RUNTIME_POWER_SAVE)
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#endif
+#ifdef USE_ESP32
+#include "esphome/core/static_task.h"
 #endif
 
 #ifdef USE_ESP32
@@ -504,6 +508,9 @@ class WiFiComponent final : public Component {
   // Returns a copy of the currently selected AP configuration
   WiFiAP get_sta() const;
   // add_sta kept out of line: inlining it into the generated setup() grows flash
+#ifdef USE_WIFI_SAVED_NETWORKS
+  void init_sta(size_t count);
+#endif
   void add_sta(const WiFiAP &ap);
 #ifdef USE_WIFI_MANUAL_IP
   bool manual_ip_index_in_use(uint8_t index) const;
@@ -689,10 +696,10 @@ class WiFiComponent final : public Component {
   void force_roam_check();
 
 #ifdef USE_WIFI_CONNECT_TRIGGER
-  void set_on_connect(void (*callback)()) { this->on_connect_ = callback; }
+  void set_on_connect(void (*callback)()) { set_slot_(this->on_connect_, callback); }
 #endif
 #ifdef USE_WIFI_DISCONNECT_TRIGGER
-  void set_on_disconnect(void (*callback)()) { this->on_disconnect_ = callback; }
+  void set_on_disconnect(void (*callback)()) { set_slot_(this->on_disconnect_, callback); }
 #endif
 #ifdef USE_WIFI_AP_START_TRIGGER
   void set_on_ap_start(void (*callback)()) { this->on_ap_start_ = callback; }
@@ -952,7 +959,20 @@ class WiFiComponent final : public Component {
     return this->state_ == WIFI_COMPONENT_STATE_STA_CONNECTED &&
            this->wifi_sta_connect_status_() == WiFiSTAConnectStatus::CONNECTED && !this->error_from_callback_;
   }
-  void update_connected_state_() { this->connected_ = this->is_connected_(); }
+  void update_connected_state_();
+#ifdef USE_ESP32
+  void register_addon_();
+  void stop_radio_(bool in_task);
+  static void stop_task_fn_(void *arg);
+  void finish_stop_();
+  StaticTask stop_task_;
+  std::atomic<bool> stop_done_{false};
+  bool stopping_{false};
+  bool enable_after_stop_{false};
+  bool stop_in_place_{false};
+  void hold_(bool held);
+  bool held_{false};
+#endif
   bool wifi_scan_start_(bool passive);
 
 #ifdef USE_WIFI_AP
@@ -1088,6 +1108,17 @@ class WiFiComponent final : public Component {
   std::vector<WiFiSTAPriority> sta_priorities_;
   // Guarded by ScanResultsLock (see below this class)
   wifi_scan_vector_t<WiFiScanResult> scan_result_;
+  // A package's automation leaves the slot when the package stops
+  static void set_slot_(void (*&slot)(), void (*callback)()) {
+    slot = callback;
+    note_registration(
+        [](void *target, void *fn, void *) {
+          auto *slot = static_cast<void (**)()>(target);
+          if (reinterpret_cast<void *>(*slot) == fn)
+            *slot = nullptr;
+        },
+        &slot, reinterpret_cast<void *>(callback), nullptr);
+  }
 #ifdef WIFI_SCAN_RESULTS_LOCK_ENABLED
   Mutex scan_result_lock_;
 #endif
@@ -1351,7 +1382,11 @@ class WiFiComponent final : public Component {
 #endif
 #endif
   // Last, so the inline network slots do not push the other members past short load offsets
+#ifdef USE_WIFI_SAVED_NETWORKS
+  FixedVector<WiFiAP> sta_;
+#else
   StaticVector<WiFiAP, WIFI_NETWORK_COUNT> sta_;
+#endif
 
  private:
   // Stores a pointer to a string literal (static storage duration).

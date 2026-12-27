@@ -21,9 +21,7 @@ NONE = "api::enums::SUPPORTS_RESPONSE_NONE"
 OPTIONAL = "api::enums::SUPPORTS_RESPONSE_OPTIONAL"
 ONLY = "api::enums::SUPPORTS_RESPONSE_ONLY"
 STATUS = "api::enums::SUPPORTS_RESPONSE_STATUS"
-UNREGISTER = (
-    "if (call_id != 0)\n    ::api_apiserver_id->unregister_active_action_call(call_id);"
-)
+UNREGISTER = "api::APIUnregisterServiceCallAction"
 
 
 class Service(NamedTuple):
@@ -56,25 +54,33 @@ def _service(main_cpp: str, name: str) -> Service:
     return Service(match.group(1), match.group(2))
 
 
-def _service_function(main_cpp: str, name: str, mode: str, types: str = "") -> str:
-    """Check action ``name`` is a UserServiceCallback and return the function it calls."""
+def _service_automation(main_cpp: str, name: str, mode: str, types: str = "") -> str:
+    """Check action ``name`` is a UserServiceTrigger and return the Automation it triggers."""
     service = _service(main_cpp, name)
     tail = f", {types}" if types else ""
-    match = re.fullmatch(
-        rf"api::UserServiceCallback<(\w+), {re.escape(mode + tail)}>", service.type
+    assert service.type == f"api::UserServiceTrigger<{mode}{tail}>", service.type
+    match = re.search(
+        rf"\bnew\((\w+)\) Automation<[^\n]*>\({service.id}\);\n", main_cpp
     )
-    assert match is not None, service.type
+    assert match is not None, name
     return match.group(1)
 
 
-def _triggered_automation(main_cpp: str, function: str, args: str) -> str:
-    """Check ``function`` only triggers an Automation with ``args``; return its id."""
-    match = re.fullmatch(
-        rf"\n  ::(\w+)->trigger\({re.escape(args)}\);",
-        function_body(main_cpp, function),
-    )
-    assert match is not None, function
-    return match.group(1)
+def _service_actions(
+    main_cpp: str, name: str, mode: str, types: str = ""
+) -> list[str]:
+    """The actions of service ``name``'s Automation, in order."""
+    return _actions_of(main_cpp, _service_automation(main_cpp, name, mode, types))
+
+
+def _response_actions(
+    main_cpp: str, name: str, mode: str, types: str = ""
+) -> list[str]:
+    """The actions of a response service, checked to end with its unregister action."""
+    *actions, last = _service_actions(main_cpp, name, mode, types)
+    assert last == f"{_service(main_cpp, name).id}__unregister"
+    assert _action_class(main_cpp, last) == UNREGISTER
+    return actions
 
 
 def _action_code(main_cpp: str, action: str) -> str:
@@ -90,16 +96,12 @@ def _action_class(main_cpp: str, action: str) -> str:
 
 
 def test_no_args_service(generate_main) -> None:
-    """Inline actions run in one function the service calls, with no Automation."""
+    """Inline actions run in one function, the single action of the service's Automation."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "no_args", NONE)
-    body = function_body(main_cpp, function)
+    (action,) = _service_actions(main_cpp, "no_args", NONE)
+    body = _action_code(main_cpp, action)
     assert "NO_ARGS called" in body
     assert "::doubled->value() = 1;" in body
-    assert "esphome__running" not in body
-    assert "Automation<>" not in main_cpp
-    # The service calls the function directly, with no action object around it
-    assert f"Action<{function}" not in main_cpp
 
 
 def test_mixed_args_types(generate_main) -> None:
@@ -109,38 +111,36 @@ def test_mixed_args_types(generate_main) -> None:
         "bool, int32_t, float, StringRef, const FixedVector<int32_t> &, "
         "const FixedVector<std::string> &"
     )
-    function = _service_function(main_cpp, "mixed_args", NONE, types)
+    (action,) = _service_actions(main_cpp, "mixed_args", NONE, types)
     assert _strings(main_cpp, "mixed_args")[1] == (
         '"mixed_args", "bool_", "int_", "float_", "string_", "int_arr", "string_arr"'
     )
-    # Arrays stay non-owning references in the generated function
-    assert re.search(
-        rf"static void {function}\([^)]*"
-        r"const FixedVector<int32_t> & int_arr, "
-        r"const FixedVector<std::string> & string_arr\) \{",
-        main_cpp,
-    )
-    body = function_body(main_cpp, function)
-    assert "string_.c_str(), int_arr.size(), string_arr.size()" in body
+    code = _action_code(main_cpp, action)
+    # Arrays stay non-owning references in the action
+    assert (
+        "const FixedVector<int32_t> & int_arr, "
+        "const FixedVector<std::string> & string_arr) -> void {"
+    ) in code
+    assert "string_.c_str(), int_arr.size(), string_arr.size()" in code
 
 
 def test_lambda_action_gets_args_by_value(generate_main) -> None:
     """A lambda action takes the arguments by value, so ``x *= 2`` compiles in both forms."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "by_value", NONE, "int32_t")
-    body = function_body(main_cpp, function)
+    (action,) = _service_actions(main_cpp, "by_value", NONE, "int32_t")
+    body = _action_code(main_cpp, action)
     assert body.count("[](int32_t x) -> void {") == 2
     assert "x *= 2;" in body
     assert '"BY_VALUE again %d", x *= 2' in body
 
 
 def test_delay_uses_owning_args(generate_main) -> None:
-    """A delay keeps an Automation of separate actions, which the function triggers."""
+    """A delay keeps separate actions in the service's Automation, with owning args."""
     main_cpp = generate_main(CONFIG)
     types = "std::string, std::vector<int32_t>"
-    function = _service_function(main_cpp, "with_delay", NONE, types)
-    automation = _triggered_automation(main_cpp, function, "name, int_arr")
-    assert constructed(main_cpp, automation) == f"Automation<{types}>()"
+    automation = _service_automation(main_cpp, "with_delay", NONE, types)
+    service = _service(main_cpp, "with_delay")
+    assert constructed(main_cpp, automation) == f"Automation<{types}>({service.id})"
     before, delay, after = _actions_of(main_cpp, automation)
     assert _action_class(main_cpp, delay) == "DelayAction"
     assert "WITH_DELAY before" in _action_code(main_cpp, before)
@@ -149,14 +149,16 @@ def test_delay_uses_owning_args(generate_main) -> None:
     assert "[](std::string name, std::vector<int32_t> int_arr) -> void" in after_code
 
 
+SEND = "::esphome::api::global_user_services.respond("
 SEND_JSON = (
-    "::api_apiserver_id->send_action_response_json(call_id, true, "
+    "::esphome::api::global_user_services.respond_json(call_id, true, "
     '::esphome::StringRef::from_lit(""), '
 )
 
 
 def _data_send_end(text: str, call: str) -> str:
-    """Text from ``call`` through the end of the send statement."""
+    """Text from ``call`` through the end of the send statement, which may end ``text``."""
+    text += "\n"
     start = text.index(call)
     return text[start : text.index(");\n", start + len(call)) + 2]
 
@@ -164,25 +166,21 @@ def _data_send_end(text: str, call: str) -> str:
 def test_respond_optional(generate_main) -> None:
     """An optional response passes return_response, so the data goes only to a client that asked."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "respond_optional", OPTIONAL, "int32_t")
-    body = function_body(main_cpp, function)
-    assert "->trigger(" not in body
+    (respond,) = _response_actions(main_cpp, "respond_optional", OPTIONAL, "int32_t")
+    body = _action_code(main_cpp, respond)
     assert body.index(SEND_JSON) < body.index('root["value"] = value;')
     assert _data_send_end(body, "}(call_id, return_response, value, root);").endswith(
         "}, return_response);"
     )
-    assert body.endswith(f"\n  {{\n  {UNREGISTER}\n  }}")
 
 
 def test_respond_only(generate_main) -> None:
     """A response-only service always sends its data, after the actions before it, then unregisters."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "respond_only", ONLY, "StringRef")
-    body = function_body(main_cpp, function)
-    assert "->trigger(" not in body
+    (action,) = _response_actions(main_cpp, "respond_only", ONLY, "StringRef")
+    body = _action_code(main_cpp, action)
     assert body.index("RESPOND_ONLY %s") < body.index(SEND_JSON)
     assert _data_send_end(body, "}(call_id, name, root);").endswith("\n  });")
-    assert body.index('root["name"] = name;') < body.index(UNREGISTER)
 
 
 @pytest.mark.parametrize(
@@ -205,7 +203,8 @@ def test_respond_only_variable_named_return_response(
 ) -> None:
     """A response-only variable named return_response does not make the data optional."""
     main_cpp = generate_main(CONFIG)
-    body = function_body(main_cpp, _service_function(main_cpp, name, ONLY, types))
+    (respond,) = _response_actions(main_cpp, name, ONLY, types)
+    body = _action_code(main_cpp, respond)
     assert _data_send_end(body, call).endswith("\n  });")
 
 
@@ -220,10 +219,10 @@ def test_respond_optional_inside_repeat(generate_main) -> None:
 def test_respond_data_copies_named_args(generate_main) -> None:
     """The data lambda gets its own copy of an arg it names, and none of one it ignores."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(
+    (respond,) = _response_actions(
         main_cpp, "respond_data_copies_named_args", ONLY, "StringRef, int32_t"
     )
-    body = function_body(main_cpp, function)
+    body = _action_code(main_cpp, respond)
     assert "const std::remove_cvref_t<StringRef> & big, int32_t count, " in body
     assert "int32_t & count" not in body
 
@@ -231,20 +230,19 @@ def test_respond_data_copies_named_args(generate_main) -> None:
 def test_respond_data_bare_return(generate_main) -> None:
     """A data lambda whose only statement is `return;` is called, not reduced to a cast."""
     main_cpp = generate_main(CONFIG)
-    body = function_body(
-        main_cpp, _service_function(main_cpp, "respond_data_bare_return", ONLY)
-    )
-    assert "send_action_response_json(" in body
+    (respond,) = _response_actions(main_cpp, "respond_data_bare_return", ONLY)
+    body = _action_code(main_cpp, respond)
+    assert "global_user_services.respond_json(" in body
     assert "static_cast<void>()" not in body
 
 
 def test_respond_status_lambdas(generate_main) -> None:
     """Lambdas for the status and the error text are bound before the response is sent."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "respond_error_lambda", STATUS)
-    body = function_body(main_cpp, function)
+    (respond,) = _response_actions(main_cpp, "respond_error_lambda", STATUS)
+    body = _action_code(main_cpp, respond)
     send = (
-        "::api_apiserver_id->send_action_response(call_id, esphome__success, "
+        f"{SEND}call_id, esphome__success, "
         "::esphome::StringRef(esphome__error_message));"
     )
     assert body.index("const bool esphome__success = ") < body.index(send)
@@ -254,40 +252,31 @@ def test_respond_status_lambdas(generate_main) -> None:
 def test_respond_constant_error(generate_main) -> None:
     """A constant error text is a literal, with no string copy."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "respond_error_constant", STATUS)
-    body = function_body(main_cpp, function)
+    (respond,) = _response_actions(main_cpp, "respond_error_constant", STATUS)
+    body = _action_code(main_cpp, respond)
     assert (
-        '::api_apiserver_id->send_action_response(call_id, false, ::esphome::StringRef::from_lit("not ready"));'
-        in body
+        f'{SEND}call_id, false, ::esphome::StringRef::from_lit("not ready"));' in body
     )
 
 
-def test_unregister_merges_with_trailing_inline_actions(generate_main) -> None:
-    """After a non-inline action, the unregister joins the inline actions that follow it."""
+def test_unregister_after_all_actions(generate_main) -> None:
+    """After a non-inline action, the unregister still comes after every action."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "respond_then_log", STATUS)
-    automation = _triggered_automation(main_cpp, function, "call_id")
-    respond, delay, log = _actions_of(main_cpp, automation)
+    respond, delay, log = _response_actions(main_cpp, "respond_then_log", STATUS)
     assert (
-        'send_action_response(call_id, true, ::esphome::StringRef::from_lit(""));'
+        f'{SEND}call_id, true, ::esphome::StringRef::from_lit(""));'
         in _action_code(main_cpp, respond)
     )
     assert _action_class(main_cpp, delay) == "DelayAction"
-    body = _action_code(main_cpp, log)
-    assert body.index("RESPONDED") < body.index("if (!esphome__running)")
-    assert body.endswith(f"{UNREGISTER}\n  }}")
+    assert "RESPONDED" in _action_code(main_cpp, log)
 
 
 def test_unregister_in_fully_inline_response_service(generate_main) -> None:
-    """With only inline actions, the unregister ends the function the service calls."""
+    """With only inline actions, the unregister follows the one function they run in."""
     main_cpp = generate_main(CONFIG)
-    function = _service_function(main_cpp, "status_inline", STATUS)
-    body = function_body(main_cpp, function)
-    assert "->trigger(" not in body
-    assert "esphome__running" not in body
-    assert f"Action<{function}" not in main_cpp
+    (action,) = _response_actions(main_cpp, "status_inline", STATUS)
+    body = _action_code(main_cpp, action)
     assert body.index("STATUS_INLINE first") < body.index("send_action_response")
-    assert body.endswith(f"\n  {{\n  {UNREGISTER}\n  }}")
 
 
 def test_manual_trigger_id(generate_main) -> None:
@@ -295,8 +284,8 @@ def test_manual_trigger_id(generate_main) -> None:
     main_cpp = generate_main(CONFIG)
     service = _service(main_cpp, "manual_trigger_id")
     assert service.id == "manual_service_trigger"
-    function = _service_function(main_cpp, "manual_trigger_id", NONE)
-    assert "MANUAL called" in function_body(main_cpp, function)
+    (action,) = _service_actions(main_cpp, "manual_trigger_id", NONE)
+    assert "MANUAL called" in _action_code(main_cpp, action)
 
 
 def test_lambda_uses_own_service_id(generate_main) -> None:
@@ -304,9 +293,8 @@ def test_lambda_uses_own_service_id(generate_main) -> None:
     main_cpp = generate_main(CONFIG)
     service = _service(main_cpp, "self_reference")
     assert service.id == "self_reference_service"
-    function = _service_function(main_cpp, "self_reference", NONE)
-    body = function_body(main_cpp, function)
-    assert "(const void *) self_reference_service" in body
+    (action,) = _service_actions(main_cpp, "self_reference", NONE)
+    assert "(const void *) self_reference_service" in _action_code(main_cpp, action)
 
 
 @pytest.mark.parametrize(
@@ -368,15 +356,17 @@ def test_legacy_services_key(generate_main) -> None:
     """The legacy ``services:`` key with ``service:`` names builds the same service."""
     main_cpp = generate_main(LEGACY_CONFIG)
     assert _strings(main_cpp, "legacy_service")[1] == '"legacy_service", "devices"'
-    function = _service_function(main_cpp, "legacy_service", NONE, "StringRef")
-    assert "Automation<StringRef>" not in main_cpp
-    assert '"LEGACY %s", devices.c_str()' in function_body(main_cpp, function)
+    (action,) = _service_actions(main_cpp, "legacy_service", NONE, "StringRef")
+    assert '"LEGACY %s", devices.c_str()' in _action_code(main_cpp, action)
 
 
 def test_cleanup_action_id_avoids_config_ids(generate_main) -> None:
     """The response cleanup action does not take an id the config already uses."""
     main_cpp = generate_main(CONFIG)
+    assert _service_automation(main_cpp, "respond_named", ONLY) == "worker"
+    respond, delay = _response_actions(main_cpp, "respond_named", ONLY)
     last = _actions_of(main_cpp, "worker")[-1]
-    assert last.startswith("worker__after")
     assert last != "worker__after"
-    assert _action_code(main_cpp, last) == f"\n  {UNREGISTER}"
+    assert "new(worker__after) globals::GlobalsComponent<int>(0);" in main_cpp
+    assert _action_class(main_cpp, delay) == "DelayAction"
+    assert SEND_JSON in _action_code(main_cpp, respond)

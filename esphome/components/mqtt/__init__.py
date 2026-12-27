@@ -8,17 +8,13 @@ import esphome.codegen as cg
 from esphome.components import logger, network, socket
 from esphome.components.const import CONF_VERIFY_SSL
 from esphome.components.esp32 import (
-    TASK_WDT_MAX_MS,
     add_idf_component,
     allow_insecure_tls,
-    effective_task_wdt_timeout_ms,
     idf_version,
     include_builtin_idf_component,
-    raise_task_wdt_timeout_ms,
     require_mbedtls_sha512,
     request_tls,
     require_certificate_bundle,
-    task_wdt_loop_limits_ms,
 )
 from esphome.config import iter_ids
 from esphome.config_helpers import (
@@ -92,7 +88,6 @@ from esphome.const import (
     PlatformFramework,
 )
 from esphome.core import CORE, ID, CoroPriority, HexInt, Lambda, coroutine_with_priority
-from esphome.core.config import get_loop_interval
 from esphome.cpp_generator import MockObj, MockObjClass
 import esphome.final_validate as fv
 from esphome.helpers import sanitize, snake_case
@@ -113,8 +108,8 @@ _SHA1_FINGERPRINT_RE = re.compile(
 
 def AUTO_LOAD():
     if CORE.is_esp8266 or CORE.is_libretiny:
-        return ["async_tcp", "json"]
-    return ["json"]
+        return ["async_tcp", "json", "api_core"]
+    return ["json", "api_core"]
 
 
 CONF_TLS = "tls"
@@ -126,13 +121,6 @@ CONF_PERSIST_SUBSCRIPTIONS = "persist_subscriptions"
 CONF_TRANSPORT = "transport"
 CONF_WS_PATH = "ws_path"
 CONF_MAX_PAYLOAD_SIZE = "max_payload_size"
-
-# esp-mqtt's default network timeout (MQTT_NETWORK_TIMEOUT_MS)
-SYNC_NETWORK_TIMEOUT_MS = 10000
-# A main loop call can wait for the MQTT task's own timed-out write (it holds the
-# client lock), then make two writes (WebSocket sends header and payload apart),
-# plus a margin
-SYNC_CALL_BLOCK_MS = 3 * SYNC_NETWORK_TIMEOUT_MS + 2000
 
 MQTT_TRANSPORT_TCP = "tcp"
 MQTT_TRANSPORT_WS = "ws"
@@ -389,6 +377,8 @@ def _derive_tls(config: ConfigType) -> ConfigType:
         )
     tls = config.get(CONF_TLS) or CONF_SSL_FINGERPRINTS in config
     config.setdefault(CONF_PORT, 8883 if tls else 1883)
+    if CORE.is_esp32:
+        config.setdefault(CONF_TLS, False)
     return config
 
 
@@ -427,15 +417,8 @@ JSON_MESSAGE_AUTOMATION_SCHEMA = automation.validate_synchronous_automation(
     },
 )
 
-CONF_PUBLISH_DEFAULT = "publish_default"
-PUBLISH_WAYS = ("api", "mqtt", "both")
+CONF_PUBLISH_ALL_ENTITIES = "publish_all_entities"
 _KEY_PUBLISH = "_publish"
-PublishWay = mqtt_ns.enum("PublishWay")
-PUBLISH_WAY_ENUM = {
-    "both": PublishWay.PUBLISH_BOTH,
-    "api": PublishWay.PUBLISH_API,
-    "mqtt": PublishWay.PUBLISH_MQTT,
-}
 
 
 def _entity_configs(value):
@@ -450,28 +433,15 @@ def _entity_configs(value):
 
 def _collect_publish(config):
     fconf = fv.full_config.get()
-    chosen = {}
-    for way in PUBLISH_WAYS:
-        for entity_id in config.get(f"publish_{way}", []):
-            if str(entity_id) in chosen:
-                raise cv.Invalid(f"{entity_id} is in more than one publish_ list", [f"publish_{way}"])
-            chosen[str(entity_id)] = way
-    if (chosen or config[CONF_PUBLISH_DEFAULT] != "both") and "api" not in fconf:
-        raise cv.Invalid("publishing per way needs the api: component next to mqtt:", [CONF_PUBLISH_DEFAULT])
     publish = []
-    found = set()
     for domain, conf in fconf.items():
         if domain == "mqtt":
             continue
         for entity in _entity_configs(conf):
             if CONF_MQTT_ID not in entity or CONF_ID not in entity:
                 continue
-            key = str(entity[CONF_ID])
-            found.add(key)
-            publish.append((entity[CONF_ID], entity[CONF_MQTT_ID], chosen.get(key, config[CONF_PUBLISH_DEFAULT])))
-    if missing := [key for key in chosen if key not in found]:
-        raise cv.Invalid(f"not an entity with MQTT support: {', '.join(missing)}")
-    config[_KEY_PUBLISH] = publish if "api" in fconf else []
+            publish.append((entity[CONF_ID], entity[CONF_MQTT_ID]))
+    config[_KEY_PUBLISH] = publish
     return config
 
 
@@ -479,11 +449,8 @@ CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(MQTTClientComponent),
-            cv.Required(CONF_BROKER): cv.string_strict,
-            cv.Optional(CONF_PUBLISH_DEFAULT, default="both"): cv.one_of(*PUBLISH_WAYS, lower=True),
-            cv.Optional("publish_api"): cv.ensure_list(cv.use_id(cg.EntityBase)),
-            cv.Optional("publish_mqtt"): cv.ensure_list(cv.use_id(cg.EntityBase)),
-            cv.Optional("publish_both"): cv.ensure_list(cv.use_id(cg.EntityBase)),
+            cv.Optional(CONF_BROKER, default=""): cv.string_strict,
+            cv.Optional(CONF_PUBLISH_ALL_ENTITIES, default=True): cv.boolean,
             cv.Optional(CONF_ENABLE_ON_BOOT, default=True): cv.boolean,
             cv.Optional(CONF_PORT): cv.port,
             cv.Optional(CONF_USERNAME, default=""): cv.string,
@@ -516,6 +483,15 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Inclusive(CONF_CLIENT_CERTIFICATE_KEY, "cert-key-pair"): cv.sensitive(
                 cv.All(cv.string, cv.only_on_esp32)
+            ),
+            cv.OnlyWith("cert_store_id", "cert_store"): cv.use_id(
+                cg.esphome_ns.namespace("cert_store").class_("CertStore", cg.Component)
+            ),
+            cv.SplitDefault("tls_ca", esp32=""): cv.All(
+                cv.string_strict, cv.Length(max=31), cv.only_on_esp32
+            ),
+            cv.SplitDefault("tls_client_certificate", esp32=""): cv.All(
+                cv.string_strict, cv.Length(max=31), cv.only_on_esp32
             ),
             cv.SplitDefault(CONF_SKIP_CERT_CN_CHECK, esp32=False): cv.All(
                 cv.boolean, cv.only_on_esp32
@@ -882,62 +858,8 @@ def _final_validate(config: ConfigType) -> ConfigType:
     return config
 
 
-def _sync_call_budget_ms(wdt_ms: int, loop_ms: int) -> int:
-    """Return how long a main loop call can block under a task watchdog of ``wdt_ms``."""
-    feed_ms, max_sleep_ms = task_wdt_loop_limits_ms(wdt_ms)
-    return wdt_ms - feed_ms - min(loop_ms, max_sleep_ms)
-
-
-def _sync_call_task_wdt_ms() -> int | None:
-    """Return the shortest task watchdog in ms, a whole number of seconds, that outlasts one stalled call.
-
-    Returns None when even the 60 s maximum is too short.
-
-    The loop feeds at most every feed interval, then sleeps up to its loop interval (capped at
-    the maximum sleep) and runs scheduler callbacks before the next feed, so a call can start
-    that long after the last feed.
-    """
-    loop_ms = get_loop_interval().total_milliseconds
-    for wdt_ms in range(1000, TASK_WDT_MAX_MS + 1, 1000):
-        if _sync_call_budget_ms(wdt_ms, loop_ms) >= SYNC_CALL_BLOCK_MS:
-            return wdt_ms
-    return None
-
-
-def _raise_task_wdt_for_sync_publish(config: ConfigType) -> ConfigType:
-    """Let the task watchdog outlast a synchronous ESP32 publish on a stalled link."""
-    if not CORE.is_esp32 or config.get(CONF_IDF_SEND_ASYNC):
-        return config
-    needed_ms = _sync_call_task_wdt_ms()
-    raise_task_wdt_timeout_ms(needed_ms or TASK_WDT_MAX_MS)
-    wdt_ms = effective_task_wdt_timeout_ms()
-    if wdt_ms and (needed_ms is None or wdt_ms < needed_ms):
-        # The loop sleep that still leaves a stalled call its budget at the maximum
-        max_loop_s = (
-            _sync_call_budget_ms(TASK_WDT_MAX_MS, 0) - SYNC_CALL_BLOCK_MS
-        ) // 1000
-        fix = (
-            f"set loop_interval to {max_loop_s}s or less"
-            if needed_ms is None
-            else f"raise it to {needed_ms // 1000}s"
-        )
-        _LOGGER.warning(
-            "MQTT publishes on the main loop can block for %ss on a stalled link, but "
-            "CONFIG_ESP_TASK_WDT_TIMEOUT_S is %ss, so the task watchdog can reset the "
-            "device; %s or set '%s: true'",
-            SYNC_CALL_BLOCK_MS // 1000,
-            wdt_ms // 1000,
-            fix,
-            CONF_IDF_SEND_ASYNC,
-        )
-    return config
-
-
 FINAL_VALIDATE_SCHEMA = cv.All(
-    _collect_publish,
-    _validate_topic_lengths,
-    _final_validate,
-    _raise_task_wdt_for_sync_publish,
+    _collect_publish, _validate_topic_lengths, _final_validate
 )
 
 
@@ -994,12 +916,18 @@ async def to_code(config):
         preferences.reserve_preferences(1, 4, in_flash=False)
     cg.add_optional(var.set_client_id, config.get(CONF_CLIENT_ID))
 
-    if publish := config.get(_KEY_PUBLISH):
+    from esphome.components.package_manager.build import package_pass
+
+    if package_pass():
+        cg.add_define("USE_MQTT_RUNTIME_COMPANIONS")
+    elif publish := config.get(_KEY_PUBLISH):
         cg.add(var.set_publish_count(len(publish)))
-        for entity_id, mqtt_id, way in publish:
+        for entity_id, mqtt_id in publish:
             entity = await cg.get_variable(entity_id)
             component = await cg.get_variable(mqtt_id)
-            cg.add(var.add_publish_entry(entity, component, PUBLISH_WAY_ENUM[way]))
+            cg.add(var.add_publish_entry(entity, component))
+    if package_pass() or not config[CONF_PUBLISH_ALL_ENTITIES]:
+        cg.add(var.set_publish_all_entities(config[CONF_PUBLISH_ALL_ENTITIES]))
 
     discovery = config[CONF_DISCOVERY]
     discovery_retain = config[CONF_DISCOVERY_RETAIN]
@@ -1034,6 +962,9 @@ async def to_code(config):
                 discover_ip,
             )
         )
+    if discovery is not False:
+        cg.add(var.set_discovery(True))
+    cg.add(var.set_discover_ip(discover_ip))
 
     topic_prefix = config[CONF_TOPIC_PREFIX]
     # The MAC suffix is only known at runtime, so the prefix and the topics defaulted from it
@@ -1075,11 +1006,16 @@ async def to_code(config):
 
     # esp-idf only
     transport = config.get(CONF_TRANSPORT)
-    if config.get(CONF_TLS):
+    if CORE.is_esp32:
         cg.add_define("USE_MQTT_TLS")
         # The broker's chain may be signed with SHA-384, and the suites both ends settle on
         # (ECDHE-RSA-AES256-GCM-SHA384, TLS_AES_256_GCM_SHA384) derive their keys from it.
         require_mbedtls_sha512()
+        cg.add(var.set_tls(config[CONF_TLS]))
+        cg.add(var.set_tls_names(config["tls_ca"], config["tls_client_certificate"]))
+        if (store := config.get("cert_store_id")) is not None:
+            cg.add_define("USE_MQTT_CERT_STORE")
+            cg.add(var.set_cert_store(await cg.get_variable(store)))
         if (client_certificate := config.get(CONF_CLIENT_CERTIFICATE)) is not None:
             cg.add(var.set_cl_certificate(client_certificate))
             cg.add(var.set_cl_key(config[CONF_CLIENT_CERTIFICATE_KEY]))
@@ -1089,9 +1025,9 @@ async def to_code(config):
         if config.get(CONF_VERIFY_SSL) is False:
             cg.add_define("USE_MQTT_TLS_INSECURE")
             allow_insecure_tls()
-        elif (ca := config.get(CONF_CERTIFICATE_AUTHORITY)) is not None:
-            cg.add(var.set_ca_certificate(ca))
         else:
+            if (ca := config.get(CONF_CERTIFICATE_AUTHORITY)) is not None:
+                cg.add(var.set_ca_certificate(ca))
             cg.add_define("USE_MQTT_CERT_BUNDLE")
             require_certificate_bundle()
 
@@ -1101,7 +1037,7 @@ async def to_code(config):
         if transport in (MQTT_TRANSPORT_WS, MQTT_TRANSPORT_WSS):
             cg.add(var.set_ws_path(config.get(CONF_WS_PATH, DEFAULT_WS_PATH)))
 
-    if CONF_IDF_SEND_ASYNC in config and config[CONF_IDF_SEND_ASYNC]:
+    if config.get(CONF_IDF_SEND_ASYNC) or CORE.is_esp32:
         cg.add_define("USE_MQTT_IDF_ENQUEUE")
     # end esp-idf
 

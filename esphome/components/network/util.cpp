@@ -17,6 +17,15 @@
 
 namespace esphome::network {
 
+#ifdef USE_ESP32
+const AddOnInterface *addon_ethernet = nullptr;
+const AddOnInterface *addon_wifi = nullptr;
+const WifiAddOn *wifi_addon = nullptr;
+const AddOnInterface *addon_usb_ethernet = nullptr;
+const AddOnInterface *addon_usb_wifi = nullptr;
+const AddOnInterface *addon_spi_ethernet = nullptr;
+#endif
+
 #if defined(USE_ESP32) && USE_NETWORK_IPV6
 ESPHOME_LOG_TAG(TAG, "network");
 
@@ -70,17 +79,31 @@ bool is_disabled() {
   }
 #endif
 
-#ifdef USE_WIFI
+#if defined(USE_WIFI) && !defined(USE_ESP32)
   if (wifi::global_wifi_component != nullptr) {
     if (!wifi::global_wifi_component->is_disabled())
       return false;
     disabled = true;
   }
 #endif
+#ifdef USE_ESP32
+  if (addon_wifi != nullptr && addon_wifi->disabled != nullptr) {
+    if (!addon_wifi->disabled())
+      return false;
+    disabled = true;
+  }
+#endif
 
-#ifdef USE_ETHERNET
+#if defined(USE_ETHERNET) && !defined(USE_ESP32)
   if (ethernet::global_eth_component != nullptr) {
     if (!ethernet::global_eth_component->is_disabled())
+      return false;
+    disabled = true;
+  }
+#endif
+#ifdef USE_ESP32
+  if (addon_ethernet != nullptr && addon_ethernet->disabled != nullptr) {
+    if (!addon_ethernet->disabled())
       return false;
     disabled = true;
   }
@@ -88,23 +111,40 @@ bool is_disabled() {
   return disabled;
 }
 
+static const char *configured_use_address() {
+#ifdef USE_ESP32
+#ifdef USE_NETWORK_PRIMARY_INTERFACE_WIFI
+  if (addon_wifi != nullptr && addon_wifi->use_address != nullptr)
+    return addon_wifi->use_address();
+#endif
+  if (addon_ethernet != nullptr && addon_ethernet->use_address != nullptr)
+    return addon_ethernet->use_address();
+  if (addon_wifi != nullptr && addon_wifi->use_address != nullptr)
+    return addon_wifi->use_address();
+#endif
+#if defined(USE_NETWORK_PRIMARY_INTERFACE_WIFI) && defined(USE_WIFI) && !defined(USE_ESP32)
+  return wifi::global_wifi_component->get_use_address();
+#else
+#if defined(USE_ETHERNET) && !defined(USE_ESP32)
+  return ethernet::global_eth_component->get_use_address();
+#elif defined(USE_MODEM)
+  return modem::global_modem_component->get_use_address();
+#elif defined(USE_WIFI) && !defined(USE_ESP32)
+  return wifi::global_wifi_component->get_use_address();
+#elif defined(USE_OPENTHREAD)
+  return openthread::global_openthread_component->get_use_address();
+#else
+  return nullptr;
+#endif
+#endif
+}
+
 const char *get_use_address_to(std::span<char, USE_ADDRESS_BUFFER_SIZE> buf) {
   // Global component pointers are guaranteed to be set by component constructors when USE_* is defined.
   // A wifi-first network: priority: list sets USE_NETWORK_PRIMARY_INTERFACE_WIFI to lift
   // wifi ahead of the fixed ethernet-first order below; an ethernet-first list already
   // matches that order, so no define exists for it.
-  const char *addr = nullptr;
-#if defined(USE_NETWORK_PRIMARY_INTERFACE_WIFI) && defined(USE_WIFI)
-  addr = wifi::global_wifi_component->get_use_address();
-#elif defined(USE_ETHERNET)
-  addr = ethernet::global_eth_component->get_use_address();
-#elif defined(USE_MODEM)
-  addr = modem::global_modem_component->get_use_address();
-#elif defined(USE_WIFI)
-  addr = wifi::global_wifi_component->get_use_address();
-#elif defined(USE_OPENTHREAD)
-  addr = openthread::global_openthread_component->get_use_address();
-#endif
+  const char *addr = configured_use_address();
   if (addr != nullptr && addr[0] != '\0')
     return addr;
   // No explicit use_address configured: the address is the runtime device name
@@ -119,18 +159,26 @@ network::IPAddresses get_ip_addresses() {
   // The interface holding the default route, as the runtime priority order chose it
   if (global_network_component != nullptr) {
     switch (global_network_component->get_active_interface()) {
-#ifdef USE_ETHERNET
       case NetworkInterface::NETWORK_INTERFACE_ETHERNET:
-        return ethernet::global_eth_component->get_ip_addresses();
-#endif
-#ifdef USE_WIFI
+        if (addon_ethernet != nullptr)
+          return addon_ethernet->addresses();
+        break;
       case NetworkInterface::NETWORK_INTERFACE_WIFI:
-        return wifi::global_wifi_component->get_ip_addresses();
-#endif
-#ifdef USE_USB_ETHERNET
+        if (addon_wifi != nullptr)
+          return addon_wifi->addresses();
+        break;
       case NetworkInterface::NETWORK_INTERFACE_USB_ETHERNET:
-        return usb_ethernet::global_usb_ethernet->get_ip_addresses();
-#endif
+        if (addon_usb_ethernet != nullptr)
+          return addon_usb_ethernet->addresses();
+        break;
+      case NetworkInterface::NETWORK_INTERFACE_USB_WIFI:
+        if (addon_usb_wifi != nullptr)
+          return addon_usb_wifi->addresses();
+        break;
+      case NetworkInterface::NETWORK_INTERFACE_SPI_ETHERNET:
+        if (addon_spi_ethernet != nullptr)
+          return addon_spi_ethernet->addresses();
+        break;
       default:
         break;
     }
@@ -138,7 +186,15 @@ network::IPAddresses get_ip_addresses() {
 #endif
   // With a wifi-first network: priority: list, prefer wifi while it has a valid IP;
   // otherwise fall through to the fixed ethernet-first order below.
-#if defined(USE_NETWORK_PRIMARY_INTERFACE_WIFI) && defined(USE_WIFI)
+#if defined(USE_NETWORK_PRIMARY_INTERFACE_WIFI) && defined(USE_ESP32)
+  if (addon_wifi != nullptr) {
+    auto ips = addon_wifi->addresses();
+    for (const auto &ip : ips) {
+      if (ip.is_set())
+        return ips;
+    }
+  }
+#elif defined(USE_NETWORK_PRIMARY_INTERFACE_WIFI) && defined(USE_WIFI)
   if (wifi::global_wifi_component != nullptr) {
     auto ips = wifi::global_wifi_component->get_ip_addresses();
     for (const auto &ip : ips) {
@@ -148,7 +204,10 @@ network::IPAddresses get_ip_addresses() {
   }
 #endif
 
-#ifdef USE_ETHERNET
+#ifdef USE_ESP32
+  if (addon_ethernet != nullptr)
+    return addon_ethernet->addresses();
+#elif defined(USE_ETHERNET)
   if (ethernet::global_eth_component != nullptr)
     return ethernet::global_eth_component->get_ip_addresses();
 #endif
@@ -158,7 +217,10 @@ network::IPAddresses get_ip_addresses() {
     return modem::global_modem_component->get_ip_addresses();
 #endif
 
-#ifdef USE_WIFI
+#ifdef USE_ESP32
+  if (addon_wifi != nullptr)
+    return addon_wifi->addresses();
+#elif defined(USE_WIFI)
   if (wifi::global_wifi_component != nullptr)
     return wifi::global_wifi_component->get_ip_addresses();
 #endif
@@ -206,6 +268,22 @@ const NvsNames &nvs_names() {
   static const NvsNames NAMES;
   return NAMES;
 }
+}
+
+bool identity_string(const char *key, char *out, size_t len) {
+  if (len == 0)
+    return false;
+  out[0] = '\0';
+  if (nvs_flash_init() != ESP_OK)
+    return false;
+  nvs_handle_t handle;
+  if (nvs_open(NETWORK_NAME_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK)
+    return false;
+  const bool found = nvs_get_str(handle, key, out, &len) == ESP_OK && len > 1;
+  nvs_close(handle);
+  if (!found)
+    out[0] = '\0';
+  return found;
 }
 #endif
 

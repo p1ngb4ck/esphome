@@ -770,9 +770,9 @@ def blob_in(main_cpp: str) -> bytes:
 
 
 def entity_hash(main_cpp: str, variable: str) -> int:
-    """The key the generated code passes to configure_entity_, which ListEntities then sends."""
+    """The key the generated code passes to App.register_switch, which ListEntities then sends."""
     match = re.search(
-        rf'esphome::Application::configure_switch\({variable}, ESPHOME_PSTR\("[^"]*"\), (\d+)(?:UL)?, \d+\)',
+        rf'\bApp\.register_switch\({variable}, ESPHOME_PSTR\("[^"]*"\), (\d+)(?:UL)?, \d+\)',
         main_cpp,
     )
     assert match is not None, variable

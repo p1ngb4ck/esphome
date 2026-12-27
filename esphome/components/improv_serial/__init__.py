@@ -20,8 +20,8 @@ ImprovSerialComponent = improv_serial_ns.class_("ImprovSerialComponent", cg.Comp
 
 CONF_IDENTITY = "identity"
 CONF_NAMESPACE = "namespace"
-# One host frame at a time; the largest (Wi-Fi settings) is 110 bytes and the ring keeps one slot free
-CONSOLE_RX_BUFFER_SIZE = 128
+
+CONSOLE_RX_BUFFER_SIZE = 512
 
 CONFIG_SCHEMA = (
     cv.Schema(

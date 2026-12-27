@@ -60,6 +60,12 @@ struct DeferredBatch {
     this->items.front() = {entity, message_type, estimated_size, AUX_DATA_UNUSED};
   }
 
+  void remove_entity(const EntityBase *entity) {
+    this->items.erase(std::remove_if(this->items.begin(), this->items.end(),
+                                     [entity](const BatchItem &item) { return item.entity == entity; }),
+                      this->items.end());
+  }
+
   void clear() { items.clear(); }
 
   // Remove processed items from the front — noinline to keep memmove out of warm callers

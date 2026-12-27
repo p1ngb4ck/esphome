@@ -24,7 +24,7 @@
 #ifdef USE_DASHBOARD_IMPORT
 #include "esphome/components/dashboard_import/dashboard_import.h"
 #endif
-#ifdef USE_MDNS_DYNAMIC_NETWORK_TXT
+#if defined(USE_MDNS_DYNAMIC_NETWORK_TXT) && !defined(USE_ESP32)
 #include "esphome/components/ethernet/ethernet_component.h"
 #include "esphome/components/wifi/wifi_component.h"
 #endif
@@ -53,8 +53,13 @@ MDNS_STATIC_CONST_CHAR(NETWORK_ETHERNET, "ethernet");
 
 // Same order as the default route in NetworkComponent::loop()
 const char *MDNSComponent::connected_network_() const {
+#ifdef USE_ESP32
+  const bool ethernet = network::addon_ethernet != nullptr && network::addon_ethernet->connected();
+  const bool wifi = network::addon_wifi != nullptr && network::addon_wifi->connected();
+#else
   const bool ethernet = ethernet::global_eth_component->is_connected();
   const bool wifi = wifi::global_wifi_component->is_connected();
+#endif
 #ifdef USE_NETWORK_PRIMARY_INTERFACE_WIFI
   if (wifi)
     return NETWORK_WIFI;
@@ -87,6 +92,7 @@ void MDNSComponent::on_active_interface_(network::NetworkInterface interface) {
   switch (interface) {
     case network::NetworkInterface::NETWORK_INTERFACE_ETHERNET:
     case network::NetworkInterface::NETWORK_INTERFACE_USB_ETHERNET:
+    case network::NetworkInterface::NETWORK_INTERFACE_SPI_ETHERNET:
       this->update_network_txt_(NETWORK_ETHERNET);
       break;
     case network::NetworkInterface::NETWORK_INTERFACE_WIFI:

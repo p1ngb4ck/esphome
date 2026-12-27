@@ -7,13 +7,21 @@ from typing import Any
 
 import voluptuous as vol
 
-from esphome import external_files
+from esphome import automation, external_files
 import esphome.codegen as cg
-from esphome.components import esp32, network, update
+from esphome.components import esp32, network, uart, update
 from esphome.components.const import CONF_SHA256
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_PATH, CONF_SOURCE, CONF_TYPE, CONF_URL
+from esphome.const import (
+    CONF_BAUD_RATE,
+    CONF_ID,
+    CONF_PATH,
+    CONF_SOURCE,
+    CONF_TYPE,
+    CONF_URL,
+)
 from esphome.core import CORE, ID, HexInt
+from esphome.coroutine import CoroPriority, coroutine_with_priority
 from esphome.types import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,6 +30,18 @@ CODEOWNERS = ["@swoboda1337"]
 DEPENDENCIES = ["esp32_hosted"]
 
 CONF_HTTP_REQUEST_ID = "http_request_id"
+CONF_SERIAL = "serial"
+CONF_ENABLED = "enabled"
+CONF_SAFE_MODE_ID = "safe_mode_id"
+CONF_ON_PROGRESS = "on_progress"
+
+KEY_COMMAND_TARGETS = "esp32_hosted_update_command_targets"
+
+
+async def package_triggers_to_code(var, config):
+    for on_progress in config.get(CONF_ON_PROGRESS, []):
+        await automation.build_automation(var.get_progress_trigger(), [(float, "x")], on_progress)
+
 
 TYPE_EMBEDDED = "embedded"
 TYPE_HTTP = "http"
@@ -33,6 +53,8 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
     the storage component, pulled in only when 'type: storage' is selected — other sources pay
     nothing for it."""
     base = ["sha256", "watchdog", "json"]
+    if config and CONF_SERIAL in config:
+        base = base + ["md5", "uart"]
     if config and config.get(CONF_TYPE) == TYPE_STORAGE:
         return base + ["storage"]
     return base
@@ -44,6 +66,27 @@ UpdateMethod = esp32_hosted_ns.enum("UpdateMethod", is_class=True)
 Esp32HostedUpdate = esp32_hosted_ns.class_(
     "Esp32HostedUpdate", update.UpdateEntity, cg.PollingComponent
 )
+SafeModeComponent = cg.esphome_ns.namespace("safe_mode").class_(
+    "SafeModeComponent", cg.Component
+)
+UpdateSourceAction = esp32_hosted_ns.class_("UpdateSourceAction", automation.Action, cg.Parented.template(Esp32HostedUpdate))
+
+@automation.register_action(
+    "esp32_hosted.update_source",
+    UpdateSourceAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(Esp32HostedUpdate),
+            cv.Required("text"): cv.use_id(cg.esphome_ns.namespace("text").class_("Text")),
+        }
+    ),
+    synchronous=True,
+)
+async def update_source_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_text(await cg.get_variable(config["text"])))
+    return var
 
 
 def _validate_sha256(value: Any) -> str:
@@ -57,8 +100,25 @@ def _validate_sha256(value: Any) -> str:
     return value
 
 
-BASE_SCHEMA = update.update_schema(Esp32HostedUpdate, device_class="firmware").extend(
-    cv.polling_component_schema("6h")
+SERIAL_SCHEMA = cv.Schema(
+    {
+        cv.Optional(CONF_BAUD_RATE, default=460800): cv.int_range(
+            min=115200, max=2000000
+        ),
+        cv.Optional(CONF_ENABLED, default=False): cv.boolean,
+    }
+)
+
+BASE_SCHEMA = (
+    update.update_schema(Esp32HostedUpdate, device_class="firmware")
+    .extend(cv.polling_component_schema("6h"))
+    .extend(
+        {
+            cv.Optional(CONF_SERIAL): SERIAL_SCHEMA,
+            cv.OnlyWith(CONF_SAFE_MODE_ID, "safe_mode"): cv.use_id(SafeModeComponent),
+            cv.Optional(CONF_ON_PROGRESS): automation.validate_automation({}),
+        }
+    )
 )
 
 EMBEDDED_SCHEMA = cv.All(
@@ -83,6 +143,8 @@ HTTP_SCHEMA = BASE_SCHEMA.extend(
 # storage path (e.g. /sdcard/slave_fw.bin) resolved through the storage registry — not a URL and
 # not a build-time file, so it is validated as a string and never opened during config.
 def _validate_storage_source(config: ConfigType) -> ConfigType:
+    if not config.get(CONF_SOURCE):
+        return config
     if not config[CONF_SOURCE].lower().endswith(".json") and CONF_SHA256 not in config:
         raise cv.Invalid("sha256 is required unless source is a manifest (.json)")
     return config
@@ -91,7 +153,7 @@ def _validate_storage_source(config: ConfigType) -> ConfigType:
 STORAGE_SCHEMA = cv.All(
     BASE_SCHEMA.extend(
         {
-            cv.Required(CONF_SOURCE): cv.string_strict,
+            cv.Optional(CONF_SOURCE): cv.string_strict,
             cv.Optional(CONF_SHA256): _validate_sha256,
         }
     ),
@@ -186,8 +248,33 @@ def _validate_firmware(config: ConfigType) -> None:
 FINAL_VALIDATE_SCHEMA = _validate_firmware
 
 
+@coroutine_with_priority(CoroPriority.FINAL)
+async def _add_commands() -> None:
+    if "json" not in CORE.loaded_integrations:
+        return
+    score, var = max(CORE.data[KEY_COMMAND_TARGETS], key=lambda target: target[0])
+    if score == 0:
+        return
+    cg.add_define("USE_ESP32_HOSTED_COMMANDS")
+    cg.add(esp32_hosted_ns.register_commands(var))
+
+
 async def to_code(config: dict[str, Any]) -> None:
     var = await update.new_update(config)
+
+    if (serial := config.get(CONF_SERIAL)) is not None:
+        uart.request_port_ids()
+        cg.add(var.set_serial_baud_rate(serial[CONF_BAUD_RATE]))
+        cg.add(var.set_serial_default(serial[CONF_ENABLED]))
+        cg.add_define("USE_ESP32_HOSTED_SERIAL")
+    if CONF_SAFE_MODE_ID in config:
+        safe_mode = await cg.get_variable(config[CONF_SAFE_MODE_ID])
+        cg.add(var.set_safe_mode(safe_mode))
+        cg.add_define("USE_ESP32_HOSTED_UPDATE_SAFE_MODE")
+    for on_progress in config.get(CONF_ON_PROGRESS, []):
+        await automation.build_automation(
+            var.get_progress_trigger(), [(float, "x")], on_progress
+        )
 
     firmware_type = config[CONF_TYPE]
     if firmware_type == TYPE_EMBEDDED:
@@ -211,7 +298,8 @@ async def to_code(config: dict[str, Any]) -> None:
             sha256_bytes = bytes.fromhex(config[CONF_SHA256])
             cg.add(var.set_firmware_sha256([HexInt(b) for b in sha256_bytes]))
         cg.add(var.set_method(UpdateMethod.STORAGE))
-        cg.add(var.set_storage_path(config[CONF_SOURCE]))
+        if CONF_SOURCE in config:
+            cg.add(var.set_storage_path(config[CONF_SOURCE]))
         cg.add_define("USE_ESP32_HOSTED_STORAGE_UPDATE")
         request_storage_worker()
     else:
@@ -223,3 +311,14 @@ async def to_code(config: dict[str, Any]) -> None:
             cg.add_define("USE_ESP32_HOSTED_UPDATE_NETWORK_EVENT")
 
     await cg.register_component(var, config)
+
+    targets = CORE.data.setdefault(KEY_COMMAND_TARGETS, [])
+    if not targets:
+        CORE.add_job(_add_commands)
+    targets.append(
+        (
+            (2 if CONF_SERIAL in config else 0)
+            + (1 if firmware_type == TYPE_STORAGE else 0),
+            var,
+        )
+    )

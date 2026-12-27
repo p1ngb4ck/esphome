@@ -33,6 +33,10 @@
 #include "esphome/core/log.h"
 #include "esphome/core/progmem.h"
 #include "esphome/core/version.h"
+
+#ifdef USE_STORE_YAML
+#include "store_yaml_size.h"
+#endif
 #ifdef USE_PROVISIONING
 #include "esphome/components/provisioning/provisioning.h"
 #endif
@@ -42,6 +46,9 @@
 #endif
 #ifdef USE_HOMEASSISTANT_TIME
 #include "esphome/components/homeassistant/time/homeassistant_time.h"
+namespace esphome::homeassistant {
+HomeassistantTime *global_homeassistant_time = nullptr;
+}
 #endif
 #ifdef USE_BLUETOOTH_PROXY
 #include "esphome/components/bluetooth_proxy/bluetooth_proxy.h"
@@ -50,7 +57,7 @@
 #include "esphome/components/climate/climate_mode.h"
 #endif
 #ifdef USE_VOICE_ASSISTANT
-#include "esphome/components/voice_assistant/voice_assistant.h"
+#include "voice_assistant_bridge.h"
 #endif
 #ifdef USE_ZWAVE_PROXY
 #include "esphome/components/zwave_proxy/zwave_proxy.h"
@@ -170,13 +177,15 @@ void APIConnection::start() {
 
 APIConnection::~APIConnection() {
 #ifdef USE_BLUETOOTH_PROXY
-  if (bluetooth_proxy::global_bluetooth_proxy->get_api_connection() == this) {
+  if (bluetooth_proxy::global_bluetooth_proxy != nullptr &&
+      bluetooth_proxy::global_bluetooth_proxy->get_api_connection() == this) {
     bluetooth_proxy::global_bluetooth_proxy->unsubscribe_api_connection(this);
   }
 #endif
 #ifdef USE_VOICE_ASSISTANT
-  if (voice_assistant::global_voice_assistant->get_api_connection() == this) {
-    voice_assistant::global_voice_assistant->client_subscription(this, false);
+  if (global_voice_assistant_bridge != nullptr &&
+      global_voice_assistant_bridge->get_api_connection() == this) {
+    global_voice_assistant_bridge->client_subscription(this, false, 0);
   }
 #endif
 #ifdef USE_ZWAVE_PROXY
@@ -1089,6 +1098,8 @@ void APIConnection::try_send_camera_image_() {
     return;
 
   const auto *cam = camera::Camera::instance();
+  if (cam == nullptr)
+    return;
   // Send as many chunks as possible without blocking
   while (this->image_reader_->available()) {
     if (!this->helper_->can_write_without_blocking())
@@ -1109,11 +1120,9 @@ void APIConnection::try_send_camera_image_() {
       return;  // Send failed, try again later
     }
     this->image_reader_->consume_data(to_send);
-    if (done) {
-      this->image_reader_->return_image();
-      return;
-    }
   }
+  this->image_reader_->return_image();
+  this->image_reader_.reset();
 }
 void APIConnection::set_camera_state(std::shared_ptr<camera::CameraImage> image) {
   if (!this->flags_.state_subscription)
@@ -1124,11 +1133,14 @@ void APIConnection::set_camera_state(std::shared_ptr<camera::CameraImage> image)
     return;
   if (!image->was_requested_by(esphome::camera::API_REQUESTER) && !image->was_requested_by(esphome::camera::IDLE))
     return;
+  camera::Camera *camera = this->parent_->source_camera();
+  if (camera == nullptr)
+    return;
   if (!this->image_reader_) {
     // Created on the first image this connection will send, so connections
     // that never receive one never pay for a reader. Only a registered
     // camera's listener can reach this, so instance() is non-null here.
-    this->image_reader_ = std::unique_ptr<camera::CameraImageReader>{camera::Camera::instance()->create_image_reader()};
+    this->image_reader_ = std::unique_ptr<camera::CameraImageReader>{camera->create_image_reader()};
   }
   this->image_reader_->set_image(std::move(image));
   // Try to send immediately to reduce latency
@@ -1140,16 +1152,18 @@ uint16_t APIConnection::try_send_camera_info(EntityBase *entity, APIConnection *
   return fill_and_encode_entity_info(camera, msg, conn, remaining_size);
 }
 void APIConnection::on_camera_image_request(const CameraImageRequest &msg) {
-  if (camera::Camera::instance() == nullptr)
+  camera::Camera *camera = this->parent_->source_camera();
+  if (camera == nullptr)
     return;
+  this->parent_->listen_camera();
 
   if (msg.single)
-    camera::Camera::instance()->request_image(esphome::camera::API_REQUESTER);
+    camera->request_image(esphome::camera::API_REQUESTER);
   if (msg.stream) {
-    camera::Camera::instance()->start_stream(esphome::camera::API_REQUESTER);
+    this->parent_->start_camera_stream();
 
     App.scheduler.set_timeout(this->parent_, APIServer::CAMERA_STOP_STREAM_ID, CAMERA_STOP_STREAM_MS,
-                              []() { camera::Camera::instance()->stop_stream(esphome::camera::API_REQUESTER); });
+                              [server = this->parent_]() { server->stop_camera_stream(); });
   }
 }
 #endif
@@ -1220,30 +1234,40 @@ void APIConnection::on_get_time_response(const GetTimeResponse &msg) {
 #ifdef USE_BLUETOOTH_PROXY
 void APIConnection::on_subscribe_bluetooth_le_advertisements_request(
     const SubscribeBluetoothLEAdvertisementsRequest &msg) {
-  bluetooth_proxy::global_bluetooth_proxy->subscribe_api_connection(this, msg.flags);
+  if (bluetooth_proxy::global_bluetooth_proxy != nullptr)
+    bluetooth_proxy::global_bluetooth_proxy->subscribe_api_connection(this, msg.flags);
 }
 void APIConnection::on_unsubscribe_bluetooth_le_advertisements_request() {
-  bluetooth_proxy::global_bluetooth_proxy->unsubscribe_api_connection(this);
+  if (bluetooth_proxy::global_bluetooth_proxy != nullptr)
+    bluetooth_proxy::global_bluetooth_proxy->unsubscribe_api_connection(this);
 }
 #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
 void APIConnection::on_subscribe_bluetooth_connections_free_request() {
-  bluetooth_proxy::global_bluetooth_proxy->send_connections_free(this);
+  if (bluetooth_proxy::global_bluetooth_proxy != nullptr)
+    bluetooth_proxy::global_bluetooth_proxy->send_connections_free(this);
 }
 #endif
 
 void APIConnection::on_bluetooth_scanner_set_mode_request(const BluetoothScannerSetModeRequest &msg) {
-  bluetooth_proxy::global_bluetooth_proxy->bluetooth_scanner_set_mode(
-      msg.mode == enums::BluetoothScannerMode::BLUETOOTH_SCANNER_MODE_ACTIVE);
+  if (bluetooth_proxy::global_bluetooth_proxy != nullptr) {
+    bluetooth_proxy::global_bluetooth_proxy->bluetooth_scanner_set_mode(
+        msg.mode == enums::BluetoothScannerMode::BLUETOOTH_SCANNER_MODE_ACTIVE);
+  }
 }
 #endif
 
 #ifdef USE_VOICE_ASSISTANT
+VoiceAssistantBridge *global_voice_assistant_bridge = nullptr;
+
 bool APIConnection::check_voice_assistant_api_connection_() const {
-  return voice_assistant::global_voice_assistant->get_api_connection() == this;
+  return global_voice_assistant_bridge != nullptr &&
+         global_voice_assistant_bridge->get_api_connection() == this;
 }
 
 void APIConnection::on_subscribe_voice_assistant_request(const SubscribeVoiceAssistantRequest &msg) {
-  voice_assistant::global_voice_assistant->client_subscription(this, msg.subscribe, msg.flags);
+  if (global_voice_assistant_bridge != nullptr) {
+    global_voice_assistant_bridge->client_subscription(this, msg.subscribe, msg.flags);
+  }
 }
 void APIConnection::on_voice_assistant_response(const VoiceAssistantResponse &msg) {
   if (!this->check_voice_assistant_api_connection_()) {
@@ -1251,38 +1275,38 @@ void APIConnection::on_voice_assistant_response(const VoiceAssistantResponse &ms
   }
 
   if (msg.error) {
-    voice_assistant::global_voice_assistant->failed_to_start();
+    global_voice_assistant_bridge->failed_to_start();
     return;
   }
   if (msg.port == 0) {
     // Use API Audio
-    voice_assistant::global_voice_assistant->start_streaming();
+    global_voice_assistant_bridge->start_streaming();
   } else {
     struct sockaddr_storage storage;
     socklen_t len = sizeof(storage);
     this->helper_->getpeername((struct sockaddr *) &storage, &len);
-    voice_assistant::global_voice_assistant->start_streaming(&storage, msg.port);
+    global_voice_assistant_bridge->start_streaming(&storage, msg.port);
   }
 };
 void APIConnection::on_voice_assistant_event_response(const VoiceAssistantEventResponse &msg) {
   if (this->check_voice_assistant_api_connection_()) {
-    voice_assistant::global_voice_assistant->on_event(msg);
+    global_voice_assistant_bridge->on_event(msg);
   }
 }
 void APIConnection::on_voice_assistant_audio(const VoiceAssistantAudio &msg) {
   if (this->check_voice_assistant_api_connection_()) {
-    voice_assistant::global_voice_assistant->on_audio(msg);
+    global_voice_assistant_bridge->on_audio(msg);
   }
 };
 void APIConnection::on_voice_assistant_timer_event_response(const VoiceAssistantTimerEventResponse &msg) {
   if (this->check_voice_assistant_api_connection_()) {
-    voice_assistant::global_voice_assistant->on_timer_event(msg);
+    global_voice_assistant_bridge->on_timer_event(msg);
   }
 };
 
 void APIConnection::on_voice_assistant_announce_request(const VoiceAssistantAnnounceRequest &msg) {
   if (this->check_voice_assistant_api_connection_()) {
-    voice_assistant::global_voice_assistant->on_announce(msg);
+    global_voice_assistant_bridge->on_announce(msg);
   }
 }
 
@@ -1296,7 +1320,7 @@ void APIConnection::on_voice_assistant_configuration_request(const VoiceAssistan
     return;
   }
 
-  auto &config = voice_assistant::global_voice_assistant->get_configuration();
+  auto &config = global_voice_assistant_bridge->get_configuration();
   for (auto &wake_word : config.available_wake_words) {
     resp.available_wake_words.emplace_back();
     auto &resp_wake_word = resp.available_wake_words.back();
@@ -1314,17 +1338,20 @@ void APIConnection::on_voice_assistant_configuration_request(const VoiceAssistan
 
 void APIConnection::on_voice_assistant_set_configuration(const VoiceAssistantSetConfiguration &msg) {
   if (this->check_voice_assistant_api_connection_()) {
-    voice_assistant::global_voice_assistant->on_set_configuration(msg.active_wake_words);
+    global_voice_assistant_bridge->on_set_configuration(msg.active_wake_words);
   }
 }
 #endif
 
 #ifdef USE_ZWAVE_PROXY
 void APIConnection::on_z_wave_proxy_frame(const ZWaveProxyFrame &msg) {
-  zwave_proxy::global_zwave_proxy->send_frame(this, msg.data, msg.data_len);
+  if (zwave_proxy::global_zwave_proxy != nullptr)
+    zwave_proxy::global_zwave_proxy->send_frame(this, msg.data, msg.data_len);
 }
 
 void APIConnection::on_z_wave_proxy_request(const ZWaveProxyRequest &msg) {
+  if (zwave_proxy::global_zwave_proxy == nullptr)
+    return;
   ZWaveProxyRequestResponse resp{};
   resp.type = msg.type;
   resp.status = zwave_proxy::global_zwave_proxy->zwave_proxy_request(this, msg.type);
@@ -1342,6 +1369,11 @@ void APIConnection::on_sendspin_pairing_token_request() {
   // never reach hello, and activating a key closes every session opened before it.
   if (!this->parent_->get_noise_ctx().has_psk()) {
     resp.status = enums::SENDSPIN_PAIRING_TOKEN_STATUS_ENCRYPTION_REQUIRED;
+    this->send_or_fatal_(resp);
+    return;
+  }
+  if (sendspin_::global_sendspin_hub == nullptr) {
+    resp.status = enums::SENDSPIN_PAIRING_TOKEN_STATUS_NOT_READY;
     this->send_or_fatal_(resp);
     return;
   }
@@ -1927,17 +1959,22 @@ void APIConnection::on_device_info_request() {
   resp.webserver_port = USE_WEBSERVER_PORT;
 #endif
 #ifdef USE_BLUETOOTH_PROXY
-  resp.bluetooth_proxy_feature_flags = bluetooth_proxy::global_bluetooth_proxy->get_feature_flags();
   char bluetooth_mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
-  bluetooth_proxy::global_bluetooth_proxy->get_bluetooth_mac_address_pretty(bluetooth_mac);
-  resp.bluetooth_mac_address = StringRef(bluetooth_mac);
+  if (bluetooth_proxy::global_bluetooth_proxy != nullptr) {
+    resp.bluetooth_proxy_feature_flags = bluetooth_proxy::global_bluetooth_proxy->get_feature_flags();
+    bluetooth_proxy::global_bluetooth_proxy->get_bluetooth_mac_address_pretty(bluetooth_mac);
+    resp.bluetooth_mac_address = StringRef(bluetooth_mac);
+  }
 #endif
 #ifdef USE_VOICE_ASSISTANT
-  resp.voice_assistant_feature_flags = voice_assistant::global_voice_assistant->get_feature_flags();
+  if (global_voice_assistant_bridge != nullptr)
+    resp.voice_assistant_feature_flags = global_voice_assistant_bridge->get_feature_flags();
 #endif
 #ifdef USE_ZWAVE_PROXY
-  resp.zwave_proxy_feature_flags = zwave_proxy::global_zwave_proxy->get_feature_flags();
-  resp.zwave_home_id = zwave_proxy::global_zwave_proxy->get_home_id();
+  if (zwave_proxy::global_zwave_proxy != nullptr) {
+    resp.zwave_proxy_feature_flags = zwave_proxy::global_zwave_proxy->get_feature_flags();
+    resp.zwave_home_id = zwave_proxy::global_zwave_proxy->get_home_id();
+  }
 #endif
 #ifdef USE_SERIAL_PROXY
   fill_serial_proxy_infos(resp.serial_proxies);
@@ -1980,17 +2017,22 @@ void APIConnection::on_device_capabilities_request() {
   // below in sync with on_device_info_request() until those copies are removed.
   DeviceCapabilitiesResponse resp;
 #ifdef USE_BLUETOOTH_PROXY
-  resp.bluetooth_proxy.feature_flags = bluetooth_proxy::global_bluetooth_proxy->get_feature_flags();
   char bluetooth_mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
-  bluetooth_proxy::global_bluetooth_proxy->get_bluetooth_mac_address_pretty(bluetooth_mac);
-  resp.bluetooth_proxy.mac_address = StringRef(bluetooth_mac);
+  if (bluetooth_proxy::global_bluetooth_proxy != nullptr) {
+    resp.bluetooth_proxy.feature_flags = bluetooth_proxy::global_bluetooth_proxy->get_feature_flags();
+    bluetooth_proxy::global_bluetooth_proxy->get_bluetooth_mac_address_pretty(bluetooth_mac);
+    resp.bluetooth_proxy.mac_address = StringRef(bluetooth_mac);
+  }
 #endif
 #ifdef USE_VOICE_ASSISTANT
-  resp.voice_assistant.feature_flags = voice_assistant::global_voice_assistant->get_feature_flags();
+  if (global_voice_assistant_bridge != nullptr)
+    resp.voice_assistant.feature_flags = global_voice_assistant_bridge->get_feature_flags();
 #endif
 #ifdef USE_ZWAVE_PROXY
-  resp.zwave_proxy.feature_flags = zwave_proxy::global_zwave_proxy->get_feature_flags();
-  resp.zwave_proxy.home_id = zwave_proxy::global_zwave_proxy->get_home_id();
+  if (zwave_proxy::global_zwave_proxy != nullptr) {
+    resp.zwave_proxy.feature_flags = zwave_proxy::global_zwave_proxy->get_feature_flags();
+    resp.zwave_proxy.home_id = zwave_proxy::global_zwave_proxy->get_home_id();
+  }
 #endif
 #ifdef USE_SERIAL_PROXY
   fill_serial_proxy_infos(resp.serial_proxies);
@@ -1999,8 +2041,10 @@ void APIConnection::on_device_capabilities_request() {
   resp.wizard.configured = true;
 #endif
 #ifdef USE_SENDSPIN
-  resp.sendspin.feature_flags = sendspin_::global_sendspin_hub->get_feature_flags();
-  resp.sendspin.client_id = sendspin_::global_sendspin_hub->get_client_id();
+  if (sendspin_::global_sendspin_hub != nullptr) {
+    resp.sendspin.feature_flags = sendspin_::global_sendspin_hub->get_feature_flags();
+    resp.sendspin.client_id = sendspin_::global_sendspin_hub->get_client_id();
+  }
 #endif
 #ifdef USE_STORE_YAML
   resp.store_yaml.supported = true;

@@ -4,14 +4,19 @@
 
 #include "sdkconfig.h"
 
-#ifdef CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
+#include "esphome/core/defines.h"
+
+#if defined(USE_ESP32_HOSTED_RX_STAGING_WRAP) && defined(CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO)
 
 #include <cstdint>
 
 namespace esphome::esp32_hosted {
 
-// ESP_TRANSPORT_SDIO_MAX_BUF_SIZE
+#ifdef ESP_TRANSPORT_SDIO_MAX_BUF_SIZE
+static constexpr uint32_t SDIO_FRAME_SIZE = ESP_TRANSPORT_SDIO_MAX_BUF_SIZE;
+#else
 static constexpr uint32_t SDIO_FRAME_SIZE = 1536;
+#endif
 
 }  // namespace esphome::esp32_hosted
 
@@ -31,4 +36,4 @@ void __wrap_eh_host_bus_sdio_set_rx_staging_target(uint32_t target_size) {
 }  // extern "C"
 // NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
 
-#endif  // CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO
+#endif  // USE_ESP32_HOSTED_RX_STAGING_WRAP && CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO

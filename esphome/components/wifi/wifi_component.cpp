@@ -1,5 +1,8 @@
 #include "wifi_component.h"
 #include "esphome/components/network/util.h"
+#if defined(USE_ESP32) && defined(USE_NETWORK_INTERFACE_EVENTS)
+#include "esphome/components/network/network_component.h"
+#endif
 #ifdef USE_WIFI
 #include <cassert>
 #include <cinttypes>
@@ -657,7 +660,22 @@ static const char *eap_phase2_to_str(esp_eap_ttls_phase2_types type) {
 }
 #endif
 
+void WiFiComponent::update_connected_state_() {
+  const bool connected = this->is_connected_();
+#if defined(USE_ESP32) && defined(USE_NETWORK_INTERFACE_EVENTS)
+  if (connected != this->connected_) {
+    this->connected_ = connected;
+    network::interface_state_changed();
+    return;
+  }
+#endif
+  this->connected_ = connected;
+}
+
 void WiFiComponent::setup() {
+#ifdef USE_ESP32
+  this->register_addon_();
+#endif
   this->wifi_pre_setup_();
 
 #if defined(USE_ESP32) && defined(USE_WIFI_RUNTIME_POWER_SAVE)
@@ -714,6 +732,28 @@ void WiFiComponent::setup() {
   SavedWifiNetworksHeader header{};
   if (this->saved_header_pref_.load(&header) && header.version == SAVED_WIFI_NETWORKS_VERSION)
     this->enable_on_boot_ = !(header.flags & SAVED_WIFI_NETWORKS_DISABLED);
+#endif
+
+#if defined(USE_WIFI_AP) && defined(USE_NETWORK_NAME_NVS)
+  if (this->has_ap_) {
+    char stored[65];
+    if (network::identity_string("ap_enable", stored, sizeof(stored)) && std::strcmp(stored, "off") == 0) {
+      this->has_ap_ = false;
+    } else {
+      WiFiAP ap = this->ap_;
+      bool changed = false;
+      if (network::identity_string("ap_name", stored, sizeof(stored)) && std::strlen(stored) <= 32) {
+        ap.set_ssid(stored);
+        changed = true;
+      }
+      if (network::identity_string("ap_pw", stored, sizeof(stored)) && std::strlen(stored) >= 8) {
+        ap.set_password(stored);
+        changed = true;
+      }
+      if (changed)
+        this->set_ap(ap);
+    }
+  }
 #endif
 
   // Here, not in start(): every wifi.enable() runs start(), and each make_preference() call allocates
@@ -865,6 +905,10 @@ void WiFiComponent::restart_adapter() {
 }
 
 void WiFiComponent::loop() {
+#ifdef USE_ESP32
+  if (this->stopping_ && this->stop_done_.load(std::memory_order_acquire))
+    this->finish_stop_();
+#endif
   bool events_processed = this->wifi_loop_();
   const uint32_t now = App.get_loop_component_start_time();
   // Connection state can only change when events are processed (ESP-IDF/LibreTiny)
@@ -949,6 +993,12 @@ void WiFiComponent::loop() {
       }
 
       case WIFI_COMPONENT_STATE_STA_CONNECTED: {
+#ifdef USE_ESP32
+        if (this->held_) {
+          this->set_last_connected_(now);
+          break;
+        }
+#endif
         // Use cached connected_ set unconditionally at the top of loop()
         if (!this->connected_) {
           ESP_LOGW(TAG, "Connection lost; reconnecting");
@@ -1087,7 +1137,7 @@ void WiFiComponent::loop() {
 #ifdef USE_WIFI_AP_PERSISTENT
   // The AP stays up next to the upstream, so it is started with any upstream; a start that failed is
   // tried again after ap_timeout. A bridge without a portal waits for a resolver to offer.
-  if (!this->ap_setup_ && this->state_ != WIFI_COMPONENT_STATE_DISABLED &&
+  if (this->has_ap() && !this->ap_setup_ && this->state_ != WIFI_COMPONENT_STATE_DISABLED &&
 #if defined(USE_WIFI_AP_WISP) && !defined(USE_WIFI_AP_WISP_PORTAL)
       this->ap_dns_known_() &&
 #endif
@@ -1207,9 +1257,10 @@ void WiFiComponent::setup_ap_config_() {
   ESP_LOGCONFIG(TAG,
                 "Setting up AP:\n"
                 "  AP SSID: '%s'\n"
-                "  AP Password: '%s'\n"
+                "  AP Password: %s\n"
                 "  IP Address: %s",
-                this->ap_.ssid_.c_str(), this->ap_.password_.c_str(), this->wifi_soft_ap_ip().str_to(ip_buf));
+                this->ap_.ssid_.c_str(), this->ap_.password_.empty() ? "none" : "set",
+                this->wifi_soft_ap_ip().str_to(ip_buf));
 
 #ifdef USE_WIFI_MANUAL_IP
   auto manual_ip = this->ap_.get_manual_ip();
@@ -1274,6 +1325,9 @@ void WiFiComponent::set_ap(const WiFiAP &ap) {
 }
 #endif  // USE_WIFI_AP
 
+#ifdef USE_WIFI_SAVED_NETWORKS
+void WiFiComponent::init_sta(size_t count) { this->sta_.init(count); }
+#endif
 void WiFiComponent::add_sta(const WiFiAP &ap) { this->sta_.push_back(ap); }
 void WiFiComponent::clear_sta() {
   // Clear roaming state - no more configured networks
@@ -1290,6 +1344,9 @@ void WiFiComponent::clear_sta() {
 }
 void WiFiComponent::set_sta(const WiFiAP &ap) {
   this->clear_sta();  // Also clears roaming state
+#ifdef USE_WIFI_SAVED_NETWORKS
+  this->init_sta(1);
+#endif
   this->add_sta(ap);
   this->selected_sta_index_ = 0;
   this->connect_attempts_ = 0;
@@ -1501,6 +1558,7 @@ void WiFiComponent::use_networks_(const std::vector<WiFiAP> &networks) {
       all.push_back(ap);
   }
   this->clear_sta();
+  this->init_sta(all.size());
   for (size_t i = 0; i < all.size(); i++) {
     WiFiAP ap = all[i];
     // The order is the priority
@@ -1514,6 +1572,7 @@ void WiFiComponent::use_networks_(const std::vector<WiFiAP> &networks) {
 #endif
   if (!this->sta_.empty())
     this->selected_sta_index_ = 0;
+  this->connect_attempts_ = 0;
 }
 
 bool WiFiComponent::change_networks_(const std::vector<WiFiAP> &networks) {
@@ -1744,6 +1803,15 @@ void WiFiComponent::start_connecting(const WiFiAP &ap) {
   // Every attempt passes through here, so the credentials set_sta() flagged are tried now
   this->skip_cooldown_next_cycle_ = false;
 
+#ifdef USE_ESP32
+  if (const auto *usb = network::addon_usb_wifi; usb != nullptr && usb->connected_ssid != nullptr &&
+                                                  ap.get_ssid() == StringRef(usb->connected_ssid())) {
+    ESP_LOGW(TAG, "%.*s is connected through another adapter", static_cast<int>(ap.get_ssid().size()),
+             ap.get_ssid().c_str());
+    this->start_cooldown_();
+    return;
+  }
+#endif
   if (!this->wifi_sta_connect_(ap)) {
     ESP_LOGE(TAG, "wifi_sta_connect_ failed");
     // Enter cooldown to allow WiFi hardware to stabilize
@@ -1864,6 +1932,12 @@ void WiFiComponent::print_connect_params_() {
 void WiFiComponent::enable() {
   if (this->state_ != WIFI_COMPONENT_STATE_DISABLED)
     return;
+#ifdef USE_ESP32
+  if (this->stopping_) {
+    this->enable_after_stop_ = true;
+    return;
+  }
+#endif
 
   ESP_LOGD(TAG, "Enabling");
   this->state_ = WIFI_COMPONENT_STATE_OFF;
@@ -1876,6 +1950,9 @@ void WiFiComponent::enable() {
 }
 
 void WiFiComponent::disable() {
+#ifdef USE_ESP32
+  this->enable_after_stop_ = false;
+#endif
   if (this->state_ == WIFI_COMPONENT_STATE_DISABLED)
     return;
 
@@ -1888,12 +1965,16 @@ void WiFiComponent::disable() {
 #ifdef USE_WIFI_DPP
   this->stop_dpp_listen_();
 #endif
-  this->wifi_disconnect_();
 #ifdef USE_WIFI_AP
   // The AP goes down with the radio; enable() has to configure it, and its portal, again
   this->forget_ap_();
 #endif
+#ifdef USE_ESP32
+  this->stop_radio_(!this->stop_in_place_);
+#else
+  this->wifi_disconnect_();
   this->wifi_mode_(false, false);
+#endif
 #ifdef USE_WIFI_AP_PERSISTENT
   this->ap_changed_ = 0;  // at once, not after ap_timeout
 #endif
@@ -2839,14 +2920,12 @@ bool WiFiComponent::is_captive_portal_active_() {
 
 bool WiFiComponent::is_ap_portal_active_() {
 #ifdef USE_WEBSERVER_CAPTIVE
-  if (web_server::global_web_server->is_captive())
+  if (web_server::global_web_server != nullptr && web_server::global_web_server->is_captive())
     return true;
 #endif
   return this->is_captive_portal_active_();
 }
 
-// global_web_server needs no null check: codegen always instantiates WebServer when
-// USE_WEBSERVER_CAPTIVE is defined, and the constructor assigns the global.
 void WiFiComponent::start_ap_portal_() {
   // Only behind an AP that came up; a fallback AP (networks and an ap_timeout) is retried by loop()
   if (!this->ap_setup_)
@@ -2858,7 +2937,8 @@ void WiFiComponent::start_ap_portal_() {
     captive_portal::global_captive_portal->start();
 #endif
 #ifdef USE_WEBSERVER_CAPTIVE
-  web_server::global_web_server->start_captive();
+  if (web_server::global_web_server != nullptr)
+    web_server::global_web_server->start_captive();
 #endif
 #ifdef USE_WIFI_AP_WISP_PORTAL
   this->apply_ap_dns_();  // point the clients at the portal; a failed refresh takes the AP down for loop() to retry
@@ -2883,7 +2963,8 @@ void WiFiComponent::end_ap_portal_() {
     captive_portal::global_captive_portal->end();
 #endif
 #ifdef USE_WEBSERVER_CAPTIVE
-  web_server::global_web_server->end_captive();
+  if (web_server::global_web_server != nullptr)
+    web_server::global_web_server->end_captive();
 #endif
 #ifdef USE_WIFI_AP_WISP_PORTAL
   if (this->ap_setup_ && this->ap_offers_own_dns_)

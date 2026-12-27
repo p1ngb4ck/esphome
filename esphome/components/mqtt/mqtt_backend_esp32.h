@@ -69,9 +69,10 @@ struct QueueElement {
   uint8_t type : 2;
   uint8_t qos : 2;  // QoS only needs values 0-2
   uint8_t retain : 1;
-  uint8_t reserved : 3;  // Reserved for future use
+  uint8_t tracked : 1;
+  uint8_t reserved : 2;
 
-  QueueElement() : topic(nullptr), payload(nullptr), payload_len(0), qos(0), retain(0), reserved(0) {}
+  QueueElement() : topic(nullptr), payload(nullptr), payload_len(0), qos(0), retain(0), tracked(0), reserved(0) {}
 
   // Helper to set topic/payload (uses RAMAllocator)
   bool set_data(const char *topic_str, const char *payload_data, size_t len) {
@@ -183,6 +184,10 @@ class MQTTBackendESP32 final : public MQTTBackend {
     // The MQTT task closes the socket 1 to 20 s later; report it down now so it is never reused
     this->is_connected_ = false;
 
+#if defined(USE_MQTT_IDF_ENQUEUE)
+    if (this->task_stop_.load())
+      return;
+#endif
     if (is_initialized_)
       esp_mqtt_client_disconnect(handler_.get());
   }
@@ -195,7 +200,7 @@ class MQTTBackendESP32 final : public MQTTBackend {
 #if defined(USE_MQTT_IDF_ENQUEUE)
     const bool sent = this->enqueue_(MQTT_QUEUE_TYPE_SUBSCRIBE, topic, qos);
 #else
-    const bool sent = esp_mqtt_client_subscribe(this->handler_.get(), topic, qos) != -1;
+    const bool sent = this->is_initialized_ && esp_mqtt_client_subscribe(this->handler_.get(), topic, qos) != -1;
 #endif
     if (sent)
       this->subscribes_sent_++;
@@ -215,7 +220,7 @@ class MQTTBackendESP32 final : public MQTTBackend {
 #if defined(USE_MQTT_IDF_ENQUEUE)
     return enqueue_(MQTT_QUEUE_TYPE_UNSUBSCRIBE, topic);
 #else
-    return esp_mqtt_client_unsubscribe(handler_.get(), topic) != -1;
+    return this->is_initialized_ && esp_mqtt_client_unsubscribe(handler_.get(), topic) != -1;
 #endif
   }
 
@@ -225,7 +230,8 @@ class MQTTBackendESP32 final : public MQTTBackend {
 #else
     // might block for several seconds, either due to network timeout (10s)
     // or if publishing payloads longer than internal buffer (due to message fragmentation)
-    return esp_mqtt_client_publish(handler_.get(), topic, payload, length, qos, retain) != -1;
+    return this->is_initialized_ &&
+           esp_mqtt_client_publish(handler_.get(), topic, payload, length, qos, retain) != -1;
 #endif
   }
   using MQTTBackend::publish;
@@ -236,22 +242,22 @@ class MQTTBackendESP32 final : public MQTTBackend {
   void loop() final;
 
 #ifdef USE_MQTT_TLS
-  // The certificates are string literals from code generation, so only the pointers are kept
   void set_ca_certificate(const char *cert) { this->ca_certificate_ = cert; }
   void set_cl_certificate(const char *cert) { this->cl_certificate_ = cert; }
   void set_cl_key(const char *key) { this->cl_key_ = key; }
   void set_skip_cert_cn_check(bool skip_check) { this->skip_cert_cn_check_ = skip_check; }
+  void set_tls(bool tls) { this->tls_ = tls; }
+  bool get_tls() const { return this->tls_; }
+  void set_tls_pending(bool pending) { this->tls_pending_ = pending; }
+  bool tls_pending() const { return this->tls_pending_; }
 #endif
   void set_transport(MQTTTransport transport) { this->transport_ = transport; }
   void set_ws_path(const char *path) { this->ws_path_ = path; }
   MQTTTransport get_transport() const { return this->transport_; }
   const char *get_ws_path() const { return this->ws_path_; }
 
-  // No destructor needed: ESPHome components live for the entire device runtime.
-  // The MQTT task and queue will run until the device reboots or loses power,
-  // at which point the entire process terminates and FreeRTOS cleans up all tasks.
-  // Implementing a destructor would add complexity and potential race conditions
-  // for a scenario that never occurs in practice.
+  bool stop();
+  bool is_initialized() const { return this->is_initialized_; }
 
  protected:
   bool initialize_();
@@ -317,6 +323,8 @@ class MQTTBackendESP32 final : public MQTTBackend {
   const char *cl_certificate_{nullptr};
   const char *cl_key_{nullptr};
   bool skip_cert_cn_check_{false};
+  bool tls_{false};
+  bool tls_pending_{false};
 #endif
   MQTTTransport transport_{MQTTTransport::MQTT_TRANSPORT_TCP};
   const char *ws_path_{nullptr};
@@ -326,12 +334,14 @@ class MQTTBackendESP32 final : public MQTTBackend {
   EventPool<struct QueueElement, MQTT_QUEUE_LENGTH - 1> mqtt_outbound_pool_;
   NotifyingLockFreeQueue<struct QueueElement, MQTT_QUEUE_LENGTH> mqtt_queue_;
   TaskHandle_t task_handle_{nullptr};
+  std::atomic<bool> task_stop_{false};
+  std::atomic<bool> task_stopped_{false};
   // Only the task writes, so no atomic read-modify-write is needed
   void count_lost_subscribe_() {
     this->subscribes_lost_.store(this->subscribes_lost_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   }
   bool enqueue_(MqttQueueTypeT type, const char *topic, int qos = 0, bool retain = false, const char *payload = NULL,
-                size_t len = 0);
+                size_t len = 0, bool tracked = false);
 #endif
 
   // callbacks

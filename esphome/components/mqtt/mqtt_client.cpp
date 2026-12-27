@@ -9,15 +9,18 @@
 #include "esphome/components/network/util.h"
 #include "esphome/core/application.h"
 #include "esphome/core/entity_base.h"
+#include "esphome/components/api_core/entity_settings.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/core/progmem.h"
+#include "esphome/core/util.h"
 #include "esphome/core/version.h"
 #ifdef USE_LOGGER
 #include "esphome/components/logger/logger.h"
 #endif
 #include "lwip/dns.h"
 #include "lwip/err.h"
+#include "mqtt_commands.h"
 #include "mqtt_component.h"
 #include "mqtt_topic_match.h"
 
@@ -104,6 +107,15 @@ static void format_esphome_topic(char (&topic)[ESPHOME_TOPIC_BUFFER_SIZE], const
 }
 
 void MQTTClientComponent::setup() {
+  mqtt_connected_hook = []() { return global_mqtt_client != nullptr && global_mqtt_client->is_connected(); };
+  note_registration([](void *, void *, void *) { mqtt_connected_hook = nullptr; }, this, nullptr, nullptr);
+#if defined(USE_ESP32) && defined(USE_MQTT_TLS)
+  void tls_setup(MQTTClientComponent *client);
+  tls_setup(this);
+#endif
+#ifdef USE_MQTT_RUNTIME_COMPANIONS
+  this->companions_setup_();
+#endif
   this->publish_setup_();
   this->mqtt_backend_.set_on_message(
       [this](const char *topic, const char *payload, size_t len, size_t index, size_t total) {
@@ -208,8 +220,12 @@ void MQTTClientComponent::setup() {
     this->subscribe(ping_topic, [this](StringRef topic, StringRef payload) { this->send_device_info_(); }, 2);
   }
 
-  if (this->enable_on_boot_) {
+  commands_setup(this);
+
+  if (this->enable_on_boot_ && this->has_auth_()) {
     this->enable();
+  } else if (this->enable_on_boot_) {
+    ESP_LOGI(TAG, "Disabled: no broker / auth set");
   }
 }
 
@@ -246,9 +262,8 @@ void MQTTClientComponent::send_device_info_() {
         if (!App.get_friendly_name().empty()) {
           root[ESPHOME_F("friendly_name")] = App.get_friendly_name();
         }
-#ifdef USE_API
-        root[ESPHOME_F("port")] = api::global_api_server->get_port();
-#endif
+        if (api_port_hook != nullptr)
+          root[ESPHOME_F("port")] = api_port_hook();
         root[ESPHOME_F("version")] = ESPHOME_VERSION;
         char mac_buf[MAC_ADDRESS_BUFFER_SIZE];
         get_mac_address_into_buffer(mac_buf);
@@ -265,7 +280,13 @@ void MQTTClientComponent::send_device_info_() {
 #endif
 
         root[ESPHOME_F("board")] = ESPHOME_BOARD;
-#if defined(USE_WIFI)
+#ifdef USE_ESP32
+        if (network::addon_wifi != nullptr) {
+          root[ESPHOME_F("network")] = ESPHOME_F("wifi");
+        } else if (network::addon_ethernet != nullptr) {
+          root[ESPHOME_F("network")] = ESPHOME_F("ethernet");
+        }
+#elif defined(USE_WIFI)
         root[ESPHOME_F("network")] = ESPHOME_F("wifi");
 #elif defined(USE_ETHERNET)
         root[ESPHOME_F("network")] = ESPHOME_F("ethernet");
@@ -280,11 +301,9 @@ void MQTTClientComponent::send_device_info_() {
         root[ESPHOME_F("package_import_url")] = dashboard_import::get_package_import_url();
 #endif
 
-#ifdef USE_API_NOISE
-        root[api::global_api_server->get_noise_ctx().has_psk() ? ESPHOME_F("api_encryption")
-                                                               : ESPHOME_F("api_encryption_supported")] =
-            ESPHOME_F("Noise_NNpsk0_25519_ChaChaPoly_SHA256");
-#endif
+        if (api_encryption_hook != nullptr)
+          root[api_encryption_hook() ? ESPHOME_F("api_encryption") : ESPHOME_F("api_encryption_supported")] =
+              ESPHOME_F("Noise_NNpsk0_25519_ChaChaPoly_SHA256");
       },
       2, this->discovery_info_.retain);
   // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
@@ -440,7 +459,7 @@ void MQTTClientComponent::dns_found_callback(const char *name, const ip_addr_t *
 }
 
 void MQTTClientComponent::start_connect_() {
-  if (!network::is_connected())
+  if (!network::is_connected() || !App.packages_loaded())
     return;
 
   ESP_LOGI(TAG, "Connecting");
@@ -570,22 +589,37 @@ void MQTTClientComponent::publish_sort_() {
   });
 }
 
-void MQTTClientComponent::add_publish_entry(const EntityBase *entity, MQTTComponent *component, PublishWay way) {
+void MQTTClientComponent::add_publish_entry(const EntityBase *entity, MQTTComponent *component) {
   if (this->publish_count_ >= this->publish_capacity_ && !this->publish_grow_())
     return;
-  this->publish_[this->publish_count_] = {entity, component, way, way};
+  this->publish_[this->publish_count_] = {entity, component};
   this->publish_order_[this->publish_count_] = this->publish_count_;
   this->publish_count_++;
-  component->set_publish_off(way == PUBLISH_API);
+  component->set_publish_off((entity->get_publish_off() & ENTITY_MQTT_OFF) != 0);
   if (App.is_setup_complete())
     this->publish_sort_();
+  note_registration(&MQTTClientComponent::remove_publish_entry_, this, const_cast<EntityBase *>(entity), nullptr);
+}
+
+void MQTTClientComponent::remove_publish_entry_(void *client, void *entity, void *unused) {
+  auto *self = static_cast<MQTTClientComponent *>(client);
+  for (uint16_t i = 0; i < self->publish_count_; i++) {
+    if (self->publish_[i].entity != entity)
+      continue;
+    std::memmove(&self->publish_[i], &self->publish_[i + 1], (self->publish_count_ - i - 1) * sizeof(PublishEntry));
+    self->publish_count_--;
+    for (uint16_t j = 0; j < self->publish_count_; j++)
+      self->publish_order_[j] = j;
+    self->publish_sort_();
+    return;
+  }
 }
 
 const char *MQTTClientComponent::publish_kind(uint16_t index) const {
   return this->publish_[index].component->component_type();
 }
 
-PublishWay MQTTClientComponent::publish_way_of(const EntityBase *entity) const {
+int MQTTClientComponent::publish_index_(const EntityBase *entity) const {
   const std::less<const EntityBase *> less;
   uint16_t low = 0;
   uint16_t high = this->publish_count_;
@@ -598,97 +632,41 @@ PublishWay MQTTClientComponent::publish_way_of(const EntityBase *entity) const {
     }
   }
   if (low < this->publish_count_ && this->publish_[this->publish_order_[low]].entity == entity)
-    return static_cast<PublishWay>(this->publish_[this->publish_order_[low]].way);
-  return PUBLISH_BOTH;
+    return this->publish_order_[low];
+  return -1;
 }
 
-struct __attribute__((packed)) PublishSaved {
-  uint32_t key;
-  uint8_t way;
-};
-
-static uint32_t publish_key(const EntityBase *entity) {
-#ifdef USE_DEVICES
-  return entity->get_object_id_hash() ^ entity->get_device_id();
-#else
-  return entity->get_object_id_hash();
-#endif
+void MQTTClientComponent::publish_changed_(EntityBase *entity) {
+  int index = this->publish_index_(entity);
+  if (index < 0) {
+    for (uint16_t i = 0; i < this->publish_count_ && index < 0; i++) {
+      if (this->publish_[i].entity == entity)
+        index = i;
+    }
+  }
+  if (index >= 0)
+    this->publish_[index].component->set_publish_off((entity->get_publish_off() & ENTITY_MQTT_OFF) != 0);
 }
 
 void MQTTClientComponent::publish_setup_() {
-  if (this->publish_count_ == 0)
-    return;
-  this->publish_sort_();
-  this->publish_pref_ = global_preferences->make_preference(this->publish_count_ * sizeof(PublishSaved),
-                                                            fnv1_hash("mqtt_publish_ways"));
-  RAMAllocator<PublishSaved> allocator(RAMAllocator<PublishSaved>::ALLOC_EXTERNAL);
-  PublishSaved *saved = allocator.allocate(this->publish_count_);
-  if (saved == nullptr)
-    return;
-  if (this->publish_pref_.load(reinterpret_cast<uint8_t *>(saved), this->publish_count_ * sizeof(PublishSaved))) {
-    for (uint16_t s = 0; s < this->publish_count_; s++) {
-      if (saved[s].key == 0 || saved[s].way > PUBLISH_MQTT)
-        continue;
-      for (uint16_t i = 0; i < this->publish_count_; i++) {
-        if (publish_key(this->publish_[i].entity) == saved[s].key) {
-          this->publish_apply_(i, static_cast<PublishWay>(saved[s].way));
-          break;
-        }
-      }
-    }
-  }
-  allocator.deallocate(saved, this->publish_count_);
-}
-
-bool MQTTClientComponent::publish_apply_(uint16_t index, PublishWay way) {
-  PublishEntry &entry = this->publish_[index];
-  const bool api_changed = (entry.way == PUBLISH_MQTT) != (way == PUBLISH_MQTT);
-  entry.way = way;
-  entry.component->set_publish_off(way == PUBLISH_API);
-  return api_changed;
-}
-
-void MQTTClientComponent::publish_save_() {
-  RAMAllocator<PublishSaved> allocator(RAMAllocator<PublishSaved>::ALLOC_EXTERNAL);
-  PublishSaved *saved = allocator.allocate(this->publish_count_);
-  if (saved == nullptr)
-    return;
+  if (this->publish_count_ != 0)
+    this->publish_sort_();
+  global_entity_settings.sign_on(ENTITY_MQTT_OFF, this->publish_all_entities_);
   for (uint16_t i = 0; i < this->publish_count_; i++) {
     const PublishEntry &entry = this->publish_[i];
-    saved[i].key = entry.way != entry.yaml_way ? publish_key(entry.entity) : 0;
-    saved[i].way = entry.way;
+    entry.component->set_publish_off((entry.entity->get_publish_off() & ENTITY_MQTT_OFF) != 0);
   }
-  this->publish_pref_.save(reinterpret_cast<const uint8_t *>(saved), this->publish_count_ * sizeof(PublishSaved));
-  allocator.deallocate(saved, this->publish_count_);
-}
-
-void MQTTClientComponent::set_publish_way(uint16_t index, PublishWay way) {
-  if (index >= this->publish_count_ || way > PUBLISH_MQTT || this->publish_[index].way == way)
-    return;
-  const bool api_changed = this->publish_apply_(index, way);
-  this->publish_save_();
-#ifdef USE_API
-  if (api_changed && api::global_api_server != nullptr)
-    api::global_api_server->relist_clients();
-#endif
-}
-
-void MQTTClientComponent::set_publish_way_all(PublishWay way) {
-  if (way > PUBLISH_MQTT)
-    return;
-  bool api_changed = false;
-  for (uint16_t i = 0; i < this->publish_count_; i++) {
-    if (this->publish_[i].way != way)
-      api_changed |= this->publish_apply_(i, way);
-  }
-  this->publish_save_();
-#ifdef USE_API
-  if (api_changed && api::global_api_server != nullptr)
-    api::global_api_server->relist_clients();
-#endif
+  global_entity_settings.add_on_change_callback([this](EntityBase *entity) { this->publish_changed_(entity); });
 }
 
 void MQTTClientComponent::loop() {
+#ifdef USE_MQTT_RUNTIME_COMPANIONS
+  if (this->companions_pending_) {
+    this->companions_pending_ = false;
+    this->companions_add_all_();
+    this->publish_sort_();
+  }
+#endif
   // Call the backend loop first
   mqtt_backend_.loop();
 #ifdef MQTT_CLIENT_QUEUES_MESSAGES
@@ -721,6 +699,10 @@ void MQTTClientComponent::loop() {
     case MQTT_CLIENT_DISABLED:
       return;  // Return to avoid a reboot when disabled
     case MQTT_CLIENT_DISCONNECTED:
+#if defined(USE_ESP32) && defined(USE_MQTT_TLS)
+      if (this->mqtt_backend_.tls_pending())
+        break;
+#endif
       // Back off 5 s after a failed attempt. Without a network no attempt was made, so the
       // first one starts as soon as the network is up instead of 5 s after boot.
       if (this->waiting_for_network_ || now - this->connect_begin_ > 5000) {
@@ -771,7 +753,7 @@ void MQTTClientComponent::loop() {
     App.reboot();
   }
 }
-float MQTTClientComponent::get_setup_priority() const { return setup_priority::AFTER_WIFI; }
+float MQTTClientComponent::get_setup_priority() const { return setup_priority::LATE - 1.0f; }
 
 // Subscribe
 bool MQTTClientComponent::subscribe_(const char *topic, uint8_t qos) {
@@ -943,6 +925,8 @@ void MQTTClientComponent::add_subscription_(MQTTTopicSource topic, mqtt_subscrip
       .removed = false,
   });
   this->resubscribe_subscription_(&subscription);
+  note_registration(&MQTTClientComponent::remove_subscription_, this, reinterpret_cast<void *>(callback.fn_),
+                    callback.ctx_);
 }
 
 // Out of line so the topic buffer is not part of unsubscribe()'s stack frame
@@ -956,14 +940,21 @@ void MQTTClientComponent::unsubscribe(const std::string &topic) {
   // Before the broker drops the topic, so a reset in between cannot leave a matching fingerprint
   this->set_session_fingerprint_(UNTRUSTED_SESSION_FINGERPRINT);
 #endif
-  bool ret = this->mqtt_backend_.unsubscribe(topic.c_str());
-  yield();
-  if (ret) {
-    ESP_LOGV(TAG, "unsubscribe(topic='%s')", topic.c_str());
-  } else {
-    delay(5);
-    ESP_LOGV(TAG, "Unsubscribe failed for topic='%s'.", topic.c_str());
-    this->status_momentary_warning(1000);
+#ifdef USE_ESP32
+  const bool stopped = !this->mqtt_backend_.is_initialized();
+#else
+  const bool stopped = false;
+#endif
+  if (!stopped) {
+    bool ret = this->mqtt_backend_.unsubscribe(topic.c_str());
+    yield();
+    if (ret) {
+      ESP_LOGV(TAG, "unsubscribe(topic='%s')", topic.c_str());
+    } else {
+      delay(5);
+      ESP_LOGV(TAG, "Unsubscribe failed for topic='%s'.", topic.c_str());
+      this->status_momentary_warning(1000);
+    }
   }
 
   for (auto &subscription : this->subscriptions_) {
@@ -1041,7 +1032,7 @@ bool MQTTClientComponent::publish_json(const char *topic, json::JsonBuildRef f, 
 }
 
 void MQTTClientComponent::enable() {
-  if (this->state_ != MQTT_CLIENT_DISABLED)
+  if (this->state_ != MQTT_CLIENT_DISABLED || !this->has_auth_())
     return;
   ESP_LOGD(TAG, "Enabling");
   this->state_ = MQTT_CLIENT_DISCONNECTED;
@@ -1199,7 +1190,28 @@ void MQTTClientComponent::dispatch_pending_messages_() {
 // Setters
 void MQTTClientComponent::disable_log_message() { this->log_message_.topic = ""; }
 bool MQTTClientComponent::is_log_message_enabled() const { return !this->log_message_.topic.empty(); }
-void MQTTClientComponent::register_mqtt_component(MQTTComponent *component) { this->children_.push_back(component); }
+void MQTTClientComponent::register_mqtt_component(MQTTComponent *component) {
+  this->children_.push_back(component);
+  note_registration(&MQTTClientComponent::unregister_mqtt_component_, this, component, nullptr);
+}
+void MQTTClientComponent::unregister_mqtt_component_(void *client, void *component, void *unused) {
+  static_cast<MQTTComponent *>(component)->clear_discovery();
+  auto &children = static_cast<MQTTClientComponent *>(client)->children_;
+  children.erase(std::remove(children.begin(), children.end(), static_cast<MQTTComponent *>(component)),
+                 children.end());
+}
+void MQTTClientComponent::remove_subscription_(void *client, void *fn, void *ctx) {
+  auto *self = static_cast<MQTTClientComponent *>(client);
+  for (auto &subscription : self->subscriptions_) {
+    if (subscription.removed || reinterpret_cast<void *>(subscription.callback.fn_) != fn ||
+        subscription.callback.ctx_ != ctx)
+      continue;
+    char buf[MQTT_DEFAULT_TOPIC_MAX_LEN];
+    const std::string topic = subscription.topic.build(buf).str();
+    self->unsubscribe(topic);
+    return;
+  }
+}
 void MQTTClientComponent::set_keep_alive(uint16_t keep_alive_s) { this->mqtt_backend_.set_keep_alive(keep_alive_s); }
 const MQTTDiscoveryInfo &MQTTClientComponent::get_discovery_info() const { return this->discovery_info_; }
 const std::string &MQTTClientComponent::get_topic_prefix() const { return this->topic_prefix_; }
@@ -1277,9 +1289,19 @@ bool MQTTClientComponent::teardown() {
   // A disconnect drops a message the broker has not confirmed; the core's teardown timeout bounds the wait
   if (this->shutdown_message_sent_ && this->mqtt_backend_.connected() && !this->mqtt_backend_.publish_acknowledged())
     return false;
+#if defined(USE_ESP32) && defined(USE_MQTT_IDF_ENQUEUE)
+  const bool stopped = this->mqtt_backend_.stop();
   this->mqtt_backend_.disconnect();
+  return stopped;
+#else
+  this->mqtt_backend_.disconnect();
+#ifdef USE_ESP32
+  return this->mqtt_backend_.stop();
+#else
   // Wait for the broker to close after DISCONNECT, so a reboot does not cut it off
   return !this->mqtt_backend_.link_open();
+#endif
+#endif
 }
 
 #ifdef USE_ESP8266
@@ -1295,6 +1317,157 @@ void MQTTClientComponent::on_powerdown() {
 #endif
 
 MQTTClientComponent *global_mqtt_client = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+#if defined(USE_ESP32) && defined(USE_MQTT_TLS)
+}
+#ifdef USE_MQTT_CERT_STORE
+#include "esphome/components/cert_store/cert_store.h"
+#endif
+namespace esphome::mqtt {
+
+static const char *tls_ca_name = "";
+static const char *tls_client_name = "";
+static char *tls_material[3] = {nullptr, nullptr, nullptr};
+#ifdef USE_MQTT_CERT_STORE
+static constexpr uint8_t TLS_DONE = 3;
+static cert_store::CertStore *tls_store = nullptr;
+static char *tls_loaded[3] = {nullptr, nullptr, nullptr};
+static uint8_t tls_step = TLS_DONE;
+static bool tls_reading = false;
+static bool tls_stopping = false;
+static const void *const TLS_OWNER = &tls_step;
+#endif
+
+static void tls_release(char *pem) {
+  if (pem != nullptr)
+    RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(pem, 0);
+}
+
+void MQTTClientComponent::set_tls_names(const char *ca, const char *client) {
+  tls_ca_name = ca != nullptr ? ca : "";
+  tls_client_name = client != nullptr ? client : "";
+  this->set_tls_pending(this->get_tls() && (tls_ca_name[0] != '\0' || tls_client_name[0] != '\0'));
+}
+
+void MQTTClientComponent::set_cert_store(Component *store) {
+#ifdef USE_MQTT_CERT_STORE
+  tls_store = static_cast<cert_store::CertStore *>(store);
+#endif
+}
+
+static void tls_free_material() {
+  for (char *&pem : tls_material) {
+    tls_release(pem);
+    pem = nullptr;
+  }
+}
+
+static void tls_take_material(char *ca, char *cert, char *key) {
+  if (global_mqtt_client == nullptr || global_mqtt_client->client_initialized() || (ca == nullptr && cert == nullptr)) {
+    tls_release(ca);
+    tls_release(cert);
+    tls_release(key);
+    return;
+  }
+  if (tls_material[0] != nullptr)
+    global_mqtt_client->set_ca_certificate(nullptr);
+  if (tls_material[1] != nullptr) {
+    global_mqtt_client->set_cl_certificate(nullptr);
+    global_mqtt_client->set_cl_key(nullptr);
+  }
+  tls_free_material();
+  tls_material[0] = ca;
+  tls_material[1] = cert;
+  tls_material[2] = key;
+  if (ca != nullptr)
+    global_mqtt_client->set_ca_certificate(ca);
+  if (cert != nullptr && key != nullptr) {
+    global_mqtt_client->set_cl_certificate(cert);
+    global_mqtt_client->set_cl_key(key);
+  }
+  global_mqtt_client->set_tls_pending(false);
+}
+
+#ifdef USE_MQTT_CERT_STORE
+static void tls_release_loaded() {
+  for (char *&pem : tls_loaded) {
+    tls_release(pem);
+    pem = nullptr;
+  }
+}
+
+static void tls_next();
+
+static void tls_loaded_cb(storage::StorageError err, char *pem) {
+  tls_reading = false;
+  if (tls_stopping) {
+    tls_release(pem);
+    return;
+  }
+  if (err == storage::StorageError::STORAGE_ERROR_NOT_READY) {
+    tls_store->when_idle(TLS_OWNER, []() { tls_next(); });
+    return;
+  }
+  if (err != storage::StorageError::STORAGE_ERROR_OK || pem == nullptr) {
+    ESP_LOGE(TAG, "Certificate '%s' not loaded", tls_step == 0 ? tls_ca_name : tls_client_name);
+    tls_release(pem);
+    tls_release_loaded();
+    tls_step = TLS_DONE;
+    return;
+  }
+  tls_loaded[tls_step++] = pem;
+  tls_next();
+}
+
+static void tls_next() {
+  if (tls_stopping)
+    return;
+  while (tls_step < TLS_DONE && (tls_step == 0 ? tls_ca_name : tls_client_name)[0] == '\0')
+    tls_step++;
+  if (tls_step >= TLS_DONE) {
+    char *ca = tls_loaded[0];
+    char *cert = tls_loaded[1];
+    char *key = tls_loaded[2];
+    tls_loaded[0] = tls_loaded[1] = tls_loaded[2] = nullptr;
+    tls_take_material(ca, cert, key);
+    ESP_LOGI(TAG, "TLS certificates loaded");
+    return;
+  }
+  tls_reading = true;
+  tls_store->read_pem(tls_step == 0 ? tls_ca_name : tls_client_name,
+                      tls_step == 2 ? cert_store::PemKind::KEY : cert_store::PemKind::CERT,
+                      [](storage::StorageError err, char *pem, size_t) { tls_loaded_cb(err, pem); });
+}
+#endif
+
+void tls_setup(MQTTClientComponent *client) {
+  note_registration(
+      [](void *, void *, void *) {
+#ifdef USE_MQTT_CERT_STORE
+        tls_stopping = true;
+        if (tls_store != nullptr)
+          tls_store->cancel_idle(TLS_OWNER);
+        if (package_stopping && tls_reading && retry_registration_undo())
+          return;
+        tls_release_loaded();
+        tls_step = TLS_DONE;
+#endif
+        tls_free_material();
+      },
+      client, nullptr, nullptr);
+  if (!client->get_tls() || (tls_ca_name[0] == '\0' && tls_client_name[0] == '\0'))
+    return;
+#ifdef USE_MQTT_CERT_STORE
+  if (tls_store != nullptr) {
+    tls_stopping = false;
+    tls_step = 0;
+    tls_next();
+    return;
+  }
+#endif
+  ESP_LOGE(TAG, "TLS certificate names set, the certificate store is not installed");
+}
+#endif
 
 }  // namespace esphome::mqtt
 

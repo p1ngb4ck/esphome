@@ -74,11 +74,16 @@ class EntityIteratorTest : public ::testing::Test {
   }
   // The entities the test __init__.py adds to the App lists, constructed in place once, as setup() never runs
   static void SetUpTestSuite() {
-    EntityIdentity::configure(new (app_lists::APP_BINARY_SENSOR_LIST[0]) binary_sensor::BinarySensor(), "Door",
-                              BINARY_SENSOR_KEY);
-    EntityIdentity::configure(new (app_lists::APP_SENSOR_LIST[0]) sensor::Sensor(), "Temperature", SENSOR_KEY);
-    EntityIdentity::configure(new (app_lists::APP_SENSOR_LIST[1]) sensor::Sensor(), "Hidden", INTERNAL_SENSOR_KEY);
-    app_lists::APP_SENSOR_LIST[1]->set_internal(true);
+    static binary_sensor::BinarySensor door;
+    static sensor::Sensor temperature;
+    static sensor::Sensor hidden;
+    EntityIdentity::configure(&door, "Door", BINARY_SENSOR_KEY);
+    EntityIdentity::configure(&temperature, "Temperature", SENSOR_KEY);
+    EntityIdentity::configure(&hidden, "Hidden", INTERNAL_SENSOR_KEY);
+    hidden.set_internal(true);
+    App.register_binary_sensor(&door);
+    App.register_sensor(&temperature);
+    App.register_sensor(&hidden);
   }
 
   // Flushes the batch and returns the type of each plaintext frame the client receives for this suite's

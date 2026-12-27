@@ -167,8 +167,6 @@ enum MQTTClientState {
 
 class MQTTComponent;
 
-enum PublishWay : uint8_t { PUBLISH_BOTH = 0, PUBLISH_API = 1, PUBLISH_MQTT = 2 };
-
 class MQTTClientComponent final : public Component {
  public:
   MQTTClientComponent();
@@ -204,16 +202,19 @@ class MQTTClientComponent final : public Component {
   const MQTTDiscoveryInfo &get_discovery_info() const;
   /// Globally disable Home Assistant discovery.
   void disable_discovery();
+  void set_discovery(bool enable) {
+    if (!enable)
+      this->discovery_info_.prefix.clear();
+    else if (this->discovery_info_.prefix.empty())
+      this->discovery_info_.prefix = "homeassistant";
+  }
+  void set_discover_ip(bool enable) { this->discovery_info_.discover_ip = enable; }
   void set_publish_count(uint16_t count);
-  void add_publish_entry(const EntityBase *entity, MQTTComponent *component, PublishWay way);
+  void add_publish_entry(const EntityBase *entity, MQTTComponent *component);
+  void set_publish_all_entities(bool publish_all_entities) { this->publish_all_entities_ = publish_all_entities; }
   uint16_t publish_count() const { return this->publish_count_; }
   const EntityBase *publish_entity(uint16_t index) const { return this->publish_[index].entity; }
   const char *publish_kind(uint16_t index) const;
-  PublishWay publish_way(uint16_t index) const { return static_cast<PublishWay>(this->publish_[index].way); }
-  PublishWay publish_way_of(const EntityBase *entity) const;
-  bool is_mqtt_only(const EntityBase *entity) const { return this->publish_way_of(entity) == PUBLISH_MQTT; }
-  void set_publish_way(uint16_t index, PublishWay way);
-  void set_publish_way_all(PublishWay way);
   bool is_discovery_enabled() const;
   bool is_discovery_ip_enabled() const;
 
@@ -222,6 +223,12 @@ class MQTTClientComponent final : public Component {
   void set_cl_certificate(const char *cert) { this->mqtt_backend_.set_cl_certificate(cert); }
   void set_cl_key(const char *key) { this->mqtt_backend_.set_cl_key(key); }
   void set_skip_cert_cn_check(bool skip_check) { this->mqtt_backend_.set_skip_cert_cn_check(skip_check); }
+  void set_tls(bool tls) { this->mqtt_backend_.set_tls(tls); }
+  bool get_tls() const { return this->mqtt_backend_.get_tls(); }
+  void set_tls_pending(bool pending) { this->mqtt_backend_.set_tls_pending(pending); }
+  bool client_initialized() const { return this->mqtt_backend_.is_initialized(); }
+  void set_tls_names(const char *ca, const char *client);
+  void set_cert_store(Component *store);
 #endif
 #if defined(USE_ESP8266) && ASYNC_TCP_SSL_ENABLED
   // The broker's certificate SHA1, generated as SSL_FINGERPRINT in flash; the library keeps its own copy
@@ -384,8 +391,16 @@ class MQTTClientComponent final : public Component {
   void set_reboot_timeout(uint32_t reboot_timeout) { this->reboot_timeout_ = reboot_timeout; }
 
   void register_mqtt_component(MQTTComponent *component);
+  static void unregister_mqtt_component_(void *client, void *component, void *unused);
+  static void remove_publish_entry_(void *client, void *entity, void *unused);
+#ifdef USE_MQTT_RUNTIME_COMPANIONS
+  struct CompanionKind;
+  static void free_companion_(void *client, void *component, void *kind);
+  bool companion_add_(const CompanionKind *kind, EntityBase *entity);
+#endif
   bool publish_grow_();
   void publish_sort_();
+  static void remove_subscription_(void *client, void *fn, void *ctx);
 
   bool is_connected();
   void set_enable_on_boot(bool enable_on_boot) { this->enable_on_boot_ = enable_on_boot; }
@@ -424,18 +439,27 @@ class MQTTClientComponent final : public Component {
   struct PublishEntry {
     const EntityBase *entity;
     MQTTComponent *component;
-    uint8_t way;
-    uint8_t yaml_way;
   };
   void publish_setup_();
-  bool publish_apply_(uint16_t index, PublishWay way);
-  void publish_save_();
+  void publish_changed_(EntityBase *entity);
+  int publish_index_(const EntityBase *entity) const;
   PublishEntry *publish_{nullptr};
   uint16_t *publish_order_{nullptr};
   uint16_t publish_count_{0};
   uint16_t publish_capacity_{0};
-  ESPPreferenceObject publish_pref_;
+  bool publish_all_entities_{true};
+  bool companions_pending_{false};
+#ifdef USE_MQTT_RUNTIME_COMPANIONS
+  int publish_find_(const EntityBase *entity) const;
+  void companions_setup_();
+  void companions_add_all_();
+  void companion_remove_(EntityBase *entity);
+#endif
 
+  bool has_auth_() const {
+    return !this->credentials_.address.empty() && !this->credentials_.username.empty() &&
+           !this->credentials_.password.empty();
+  }
   /// Reconnect to the MQTT broker if not already connected.
   void start_connect_();
   void start_dnslookup_();

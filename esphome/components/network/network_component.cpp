@@ -10,6 +10,7 @@
 
 #ifdef USE_NETWORK_DEFAULT_ROUTE
 #include <algorithm>
+#include "util.h"
 #include "esphome/core/application.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/preferences.h"
@@ -18,15 +19,9 @@
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
 #include "lwip/netif.h"
-#ifdef USE_ETHERNET
-#include "esphome/components/ethernet/ethernet_component.h"
 #endif
-#ifdef USE_WIFI
-#include "esphome/components/wifi/wifi_component.h"
-#endif
-#ifdef USE_USB_ETHERNET
-#include "esphome/components/usb_ethernet/usb_ethernet.h"
-#endif
+#ifdef USE_NETWORK_INTERFACE_EVENTS
+#include "util.h"
 #endif
 
 namespace esphome::network {
@@ -36,6 +31,13 @@ ESPHOME_LOG_TAG(TAG, "network");
 NetworkComponent *global_network_component = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 NetworkComponent::NetworkComponent() { global_network_component = this; }
+
+#ifdef USE_NETWORK_INTERFACE_EVENTS
+void interface_state_changed() {
+  if (global_network_component != nullptr)
+    global_network_component->enable_loop_soon_any_context();
+}
+#endif
 
 #ifdef USE_NETWORK_DEFAULT_ROUTE
 struct SavedNetworkOrder {
@@ -80,6 +82,34 @@ void NetworkComponent::setup() {
 #endif
 }
 
+#ifdef USE_NETWORK_INTERFACE_EVENTS
+void NetworkComponent::loop() {
+  this->disable_loop();
+  NetworkInterface active = NetworkInterface::NETWORK_INTERFACE_NONE;
+  const bool wifi = addon_wifi != nullptr && addon_wifi->connected();
+#ifdef USE_NETWORK_PRIMARY_INTERFACE_WIFI
+  if (wifi)
+    active = NetworkInterface::NETWORK_INTERFACE_WIFI;
+#endif
+  if (active == NetworkInterface::NETWORK_INTERFACE_NONE && addon_ethernet != nullptr && addon_ethernet->connected())
+    active = NetworkInterface::NETWORK_INTERFACE_ETHERNET;
+  if (active == NetworkInterface::NETWORK_INTERFACE_NONE && wifi)
+    active = NetworkInterface::NETWORK_INTERFACE_WIFI;
+  if (active == NetworkInterface::NETWORK_INTERFACE_NONE && addon_usb_ethernet != nullptr &&
+      addon_usb_ethernet->connected())
+    active = NetworkInterface::NETWORK_INTERFACE_USB_ETHERNET;
+  if (active == NetworkInterface::NETWORK_INTERFACE_NONE && addon_spi_ethernet != nullptr &&
+      addon_spi_ethernet->connected())
+    active = NetworkInterface::NETWORK_INTERFACE_SPI_ETHERNET;
+  if (active == NetworkInterface::NETWORK_INTERFACE_NONE && addon_usb_wifi != nullptr && addon_usb_wifi->connected())
+    active = NetworkInterface::NETWORK_INTERFACE_USB_WIFI;
+  if (active == this->active_interface_)
+    return;
+  this->active_interface_ = active;
+  this->active_interface_callbacks_.call(active);
+}
+#endif
+
 void NetworkComponent::dump_config() {
   // The effective compile-time lwIP value, so the log reflects tcp_send_buffer
   // or the high performance bundle when either changed it.
@@ -91,29 +121,32 @@ void NetworkComponent::dump_config() {
 
 #ifdef USE_NETWORK_DEFAULT_ROUTE
 static esp_netif_t *connected_wifi_netif() {
-#ifdef USE_WIFI
-  auto *wifi = wifi::global_wifi_component;
-  if (wifi != nullptr && wifi->is_connected())
-    return wifi->get_esp_netif_sta();
-#endif
+  if (addon_wifi != nullptr && addon_wifi->connected())
+    return addon_wifi->netif();
   return nullptr;
 }
 
 static esp_netif_t *connected_ethernet_netif() {
-#ifdef USE_ETHERNET
-  auto *eth = ethernet::global_eth_component;
-  if (eth != nullptr && eth->is_connected())
-    return eth->get_esp_netif();
-#endif
+  if (addon_ethernet != nullptr && addon_ethernet->connected())
+    return addon_ethernet->netif();
   return nullptr;
 }
 
 static esp_netif_t *connected_usb_ethernet_netif() {
-#ifdef USE_USB_ETHERNET
-  auto *usb = usb_ethernet::global_usb_ethernet;
-  if (usb != nullptr && usb->is_connected())
-    return usb->get_esp_netif();
-#endif
+  if (addon_usb_ethernet != nullptr && addon_usb_ethernet->connected())
+    return addon_usb_ethernet->netif();
+  return nullptr;
+}
+
+static esp_netif_t *connected_usb_wifi_netif() {
+  if (addon_usb_wifi != nullptr && addon_usb_wifi->connected())
+    return addon_usb_wifi->netif();
+  return nullptr;
+}
+
+static esp_netif_t *connected_spi_ethernet_netif() {
+  if (addon_spi_ethernet != nullptr && addon_spi_ethernet->connected())
+    return addon_spi_ethernet->netif();
   return nullptr;
 }
 
@@ -125,8 +158,82 @@ static esp_netif_t *connected_netif(NetworkInterface interface) {
       return connected_wifi_netif();
     case NetworkInterface::NETWORK_INTERFACE_USB_ETHERNET:
       return connected_usb_ethernet_netif();
+    case NetworkInterface::NETWORK_INTERFACE_USB_WIFI:
+      return connected_usb_wifi_netif();
+    case NetworkInterface::NETWORK_INTERFACE_SPI_ETHERNET:
+      return connected_spi_ethernet_netif();
     default:
       return nullptr;
+  }
+}
+
+static const AddOnInterface *addon_of(NetworkInterface interface) {
+  switch (interface) {
+    case NetworkInterface::NETWORK_INTERFACE_ETHERNET:
+      return addon_ethernet;
+    case NetworkInterface::NETWORK_INTERFACE_WIFI:
+      return addon_wifi;
+    case NetworkInterface::NETWORK_INTERFACE_USB_ETHERNET:
+      return addon_usb_ethernet;
+    case NetworkInterface::NETWORK_INTERFACE_USB_WIFI:
+      return addon_usb_wifi;
+    case NetworkInterface::NETWORK_INTERFACE_SPI_ETHERNET:
+      return addon_spi_ethernet;
+    default:
+      return nullptr;
+  }
+}
+
+void NetworkComponent::hold_same_subnets_() {
+  uint32_t nets[INTERFACE_SLOTS];
+  uint32_t masks[INTERFACE_SLOTS];
+  size_t kept = 0;
+  auto in_kept = [&](uint32_t ip) {
+    for (size_t i = 0; i < kept; i++) {
+      if ((ip & masks[i]) == nets[i])
+        return true;
+    }
+    return false;
+  };
+  for (NetworkInterface interface : this->order_) {
+    const size_t slot = static_cast<size_t>(interface);
+    if (slot >= INTERFACE_SLOTS)
+      continue;
+    const uint8_t bit = 1u << slot;
+    const AddOnInterface *addon = addon_of(interface);
+    if (addon == nullptr) {
+      this->held_mask_ &= ~bit;
+      continue;
+    }
+    if (this->held_mask_ & bit) {
+      if (in_kept(this->held_ip_[slot])) {
+        if (connected_netif(interface) != nullptr)
+          addon->hold(true);
+        continue;
+      }
+      this->held_mask_ &= ~bit;
+      ESP_LOGI(TAG, "Interface %u back in use", static_cast<unsigned>(slot));
+      addon->hold(false);
+      continue;
+    }
+    esp_netif_t *netif = connected_netif(interface);
+    if (netif == nullptr)
+      continue;
+    esp_netif_ip_info_t info{};
+    if (esp_netif_get_ip_info(netif, &info) != ESP_OK || info.ip.addr == 0)
+      continue;
+    if (in_kept(info.ip.addr) && addon->hold != nullptr) {
+      this->held_mask_ |= bit;
+      this->held_ip_[slot] = info.ip.addr;
+      ESP_LOGI(TAG, "Interface %u on standby: same subnet as a preferred one", static_cast<unsigned>(slot));
+      addon->hold(true);
+      continue;
+    }
+    if (kept < INTERFACE_SLOTS) {
+      nets[kept] = info.ip.addr & info.netmask.addr;
+      masks[kept] = info.netmask.addr;
+      kept++;
+    }
   }
 }
 
@@ -190,6 +297,15 @@ bool NetworkComponent::move_interface(NetworkInterface interface, int delta) {
 }
 
 void NetworkComponent::loop() {
+  uint8_t connected = 0;
+  for (NetworkInterface interface : this->order_) {
+    if (static_cast<size_t>(interface) < INTERFACE_SLOTS && connected_netif(interface) != nullptr)
+      connected |= 1u << static_cast<size_t>(interface);
+  }
+  if (connected != this->connected_mask_) {
+    this->connected_mask_ = connected;
+    this->hold_same_subnets_();
+  }
   // Pin the default route to the first connected interface in the priority order
   // (order_); ESP-IDF's own route_prio selection would always favor WiFi.
   esp_netif_t *best = nullptr;
@@ -237,14 +353,14 @@ void NetworkComponent::loop() {
     // stops ESP-IDF from refilling it (espressif/esp-idf#19082); re-asserting copies it back.
 #ifdef CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
     dns_is_ours = route_is_ours && dns_is_netifs(best);
+    if (route_is_ours && !dns_is_ours)
+      ESP_LOGV(TAG, "DNS servers lost; restoring those of %s", esp_netif_get_desc(best));
 #else
     dns_is_ours = route_is_ours;
 #endif
     if (dns_is_ours)
       return;
     dns_only = route_is_ours;
-    if (dns_only)
-      ESP_LOGW(TAG, "DNS servers lost; restoring those of %s", esp_netif_get_desc(best));
   }
   esp_err_t err = esp_netif_set_default_netif(best);
   if (err != ESP_OK) {

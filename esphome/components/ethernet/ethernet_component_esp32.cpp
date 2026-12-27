@@ -2,10 +2,8 @@
 
 #if defined(USE_ETHERNET) && defined(USE_ESP32)
 
-#include "esphome/components/network/util.h"
-#ifdef USE_NETWORK_DEFAULT_ROUTE
 #include "esphome/components/network/network_component.h"
-#endif
+#include "esphome/components/network/util.h"
 #include "esphome/core/application.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -92,9 +90,36 @@
 #endif
 #endif
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) || defined(USE_ETHERNET_LAN8670)
+extern "C" {
+#ifdef USE_ETHERNET_LAN8720
+esp_eth_phy_t *esp_eth_phy_new_lan87xx(const eth_phy_config_t *config) __attribute__((weak));
+#endif
+#ifdef USE_ETHERNET_RTL8201
+esp_eth_phy_t *esp_eth_phy_new_rtl8201(const eth_phy_config_t *config) __attribute__((weak));
+#endif
+#ifdef USE_ETHERNET_DP83848
+esp_eth_phy_t *esp_eth_phy_new_dp83848(const eth_phy_config_t *config) __attribute__((weak));
+#endif
+#ifdef USE_ETHERNET_IP101
+esp_eth_phy_t *esp_eth_phy_new_ip101(const eth_phy_config_t *config) __attribute__((weak));
+#endif
+#ifdef USE_ETHERNET_KSZ8081
+esp_eth_phy_t *esp_eth_phy_new_ksz80xx(const eth_phy_config_t *config) __attribute__((weak));
+#endif
+#ifdef USE_ETHERNET_LAN8670
+esp_eth_phy_t *esp_eth_phy_new_lan867x(const eth_phy_config_t *config) __attribute__((weak));
+#endif
+}
+#endif
+
 namespace esphome::ethernet {
 
 ESPHOME_LOG_TAG(TAG, "ethernet");
+
+template<typename F> static esp_eth_phy_t *phy_new(F *make, const eth_phy_config_t *config) {
+  return make != nullptr ? make(config) : nullptr;
+}
 
 // PHY register size for hex logging
 static constexpr size_t PHY_REG_SIZE = 2;
@@ -191,6 +216,7 @@ void EthernetComponent::loop() {
         // connection established
         ESP_LOGI(TAG, "Connected");
         this->state_ = EthernetComponentState::CONNECTED;
+        network::interface_state_changed();
 
         this->dump_connect_params_();
         this->status_clear_warning();
@@ -200,6 +226,8 @@ void EthernetComponent::loop() {
           this->on_connect_();
 #endif
         this->notify_connect_state_listeners_(true);
+      } else if (this->held_) {
+        this->disable_loop();
       } else if (!link_up) {
         // No cable link: restarting DHCP cannot get an address, and every restart clears the
         // DNS servers. The link-up event wakes the loop; the wait for an address starts then.
@@ -221,6 +249,7 @@ void EthernetComponent::loop() {
       if (!this->started_) {
         ESP_LOGI(TAG, "Stopped connection");
         this->state_ = EthernetComponentState::STOPPED;
+        network::interface_state_changed();
 #ifdef USE_ETHERNET_DISCONNECT_TRIGGER
         if (this->on_disconnect_ != nullptr)
           this->on_disconnect_();
@@ -229,6 +258,7 @@ void EthernetComponent::loop() {
       } else if (!this->connected_) {
         ESP_LOGW(TAG, "Connection lost; reconnecting");
         this->state_ = EthernetComponentState::CONNECTING;
+        network::interface_state_changed();
         this->start_connect_();
 #ifdef USE_ETHERNET_DISCONNECT_TRIGGER
         if (this->on_disconnect_ != nullptr)
@@ -379,6 +409,7 @@ void EthernetComponent::apply_manual_ip(const optional<ManualIP> &manual_ip) {
 #ifdef USE_ETHERNET_EMAC_PROBE
   if (this->ethernet_initialized_ && this->started_) {
     this->state_ = EthernetComponentState::CONNECTING;
+    network::interface_state_changed();
     this->start_connect_();
     this->enable_loop();
   }
@@ -400,12 +431,63 @@ void EthernetComponent::set_enabled(bool enabled) {
 #endif  // USE_ETHERNET_MANUAL_IP
 
 void EthernetComponent::setup() {
+  static const network::AddOnInterface ADDON = {
+      []() { return global_eth_component->is_connected(); },
+      []() { return global_eth_component->link_up_.load(std::memory_order_relaxed); },
+      []() -> esp_netif_t * { return global_eth_component->get_esp_netif(); },
+      []() { return global_eth_component->get_ip_addresses(); },
+      []() { return global_eth_component->is_disabled(); },
+      []() { return global_eth_component->get_use_address(); },
+#ifdef USE_ETHERNET_MANUAL_IP
+      [](bool enabled) { global_eth_component->set_enabled(enabled); },
+      [](network::ManualIP &out) -> bool {
+        const auto &manual = global_eth_component->get_manual_ip();
+        if (!manual.has_value())
+          return false;
+        out = {manual->static_ip, manual->gateway, manual->subnet, manual->dns1, manual->dns2};
+        return true;
+      },
+      [](const network::ManualIP *manual) {
+        if (manual == nullptr) {
+          global_eth_component->apply_manual_ip({});
+          return;
+        }
+        global_eth_component->apply_manual_ip(
+            ManualIP{manual->static_ip, manual->gateway, manual->subnet, manual->dns1, manual->dns2});
+      },
+#else
+      nullptr,
+      nullptr,
+      nullptr,
+#endif
+      [](uint16_t &mbps, bool &full_duplex) -> bool {
+        if (!global_eth_component->is_connected())
+          return false;
+        const auto speed = global_eth_component->get_link_speed();
+        mbps = speed == ETH_SPEED_10M ? 10 : speed == ETH_SPEED_100M ? 100 : 1000;
+        full_duplex = global_eth_component->get_duplex_mode() == ETH_DUPLEX_FULL;
+        return true;
+      },
+      nullptr,
+      [](bool held) { global_eth_component->hold_(held); },
+  };
+  network::addon_ethernet = &ADDON;
+  note_registration(
+      [](void *target, void *, void *) {
+        network::addon_ethernet = nullptr;
+        static_cast<EthernetComponent *>(target)->release_();
+        global_eth_component = nullptr;
+      },
+      this, nullptr, nullptr);
 #ifdef USE_ETHERNET_MANUAL_IP
   this->load_settings_();
 #endif
   if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
     // Delay here to allow power to stabilise before Ethernet is initialized.
-    delay(300);  // NOLINT
+    static constexpr uint32_t POWER_STABLE_MS = 300;
+    const uint32_t uptime = millis();
+    if (uptime < POWER_STABLE_MS)
+      delay(POWER_STABLE_MS - uptime);
   }
 
   if (this->enable_on_boot_) {
@@ -499,6 +581,15 @@ void EthernetComponent::ethernet_lazy_init_() {
   spi_host_device_t host;
 #ifdef USE_SPI
   if (this->spi_parent_ != nullptr) {
+    if (!this->spi_claimed_) {
+      const char *refusal = this->spi_parent_->bus_claim(this, "the Ethernet chip has the bus alone", false);
+      if (refusal != nullptr) {
+        ESP_LOGE(TAG, "SPI bus not available: %s", refusal);
+        this->mark_failed();
+        return;
+      }
+      this->spi_claimed_ = true;
+    }
     // The bus is owned and already initialized by the spi component; share its host.
     host = this->spi_parent_->get_interface();
   } else
@@ -634,25 +725,25 @@ void EthernetComponent::ethernet_lazy_init_() {
 #if CONFIG_ETH_USE_ESP32_EMAC
 #ifdef USE_ETHERNET_LAN8720
     case ETHERNET_TYPE_LAN8720: {
-      this->phy_ = esp_eth_phy_new_lan87xx(&phy_config);
+      this->phy_ = phy_new(esp_eth_phy_new_lan87xx, &phy_config);
       break;
     }
 #endif
 #ifdef USE_ETHERNET_RTL8201
     case ETHERNET_TYPE_RTL8201: {
-      this->phy_ = esp_eth_phy_new_rtl8201(&phy_config);
+      this->phy_ = phy_new(esp_eth_phy_new_rtl8201, &phy_config);
       break;
     }
 #endif
 #ifdef USE_ETHERNET_DP83848
     case ETHERNET_TYPE_DP83848: {
-      this->phy_ = esp_eth_phy_new_dp83848(&phy_config);
+      this->phy_ = phy_new(esp_eth_phy_new_dp83848, &phy_config);
       break;
     }
 #endif
 #ifdef USE_ETHERNET_IP101
     case ETHERNET_TYPE_IP101: {
-      this->phy_ = esp_eth_phy_new_ip101(&phy_config);
+      this->phy_ = phy_new(esp_eth_phy_new_ip101, &phy_config);
       break;
     }
 #endif
@@ -667,13 +758,13 @@ void EthernetComponent::ethernet_lazy_init_() {
 #ifdef USE_ETHERNET_KSZ8081
     case ETHERNET_TYPE_KSZ8081:
     case ETHERNET_TYPE_KSZ8081RNA: {
-      this->phy_ = esp_eth_phy_new_ksz80xx(&phy_config);
+      this->phy_ = phy_new(esp_eth_phy_new_ksz80xx, &phy_config);
       break;
     }
 #endif
 #ifdef USE_ETHERNET_LAN8670
     case ETHERNET_TYPE_LAN8670: {
-      this->phy_ = esp_eth_phy_new_lan867x(&phy_config);
+      this->phy_ = phy_new(esp_eth_phy_new_lan867x, &phy_config);
       break;
     }
 #endif
@@ -731,6 +822,13 @@ void EthernetComponent::ethernet_lazy_init_() {
     }
   }
 
+  if (this->phy_ == nullptr) {
+    ESP_LOGE(TAG, "No PHY driver for this type");
+    if (mac != nullptr)
+      mac->del(mac);
+    this->mark_failed();
+    return;
+  }
   this->mac_ = mac;
   esp_eth_config_t eth_config = ETH_DEFAULT_CONFIG(mac, this->phy_);
   this->eth_handle_ = nullptr;
@@ -836,24 +934,6 @@ bool EthernetComponent::stop_driver_() {
   return false;
 }
 
-#ifdef USE_ETHERNET_EMAC_PROBE
-static constexpr uint32_t PHY_REG_BMCR = 0;
-static constexpr uint32_t PHY_REG_BMSR = 1;
-static constexpr uint32_t BMCR_AUTONEG_RESTART = 0x1200;
-static constexpr uint32_t BMCR_POWER_DOWN = 0x0800;
-static constexpr uint32_t BMSR_LINK_UP = 0x0004;
-static constexpr uint64_t PROBE_PERIOD_US = 2000000;
-static constexpr uint32_t MII_WAIT_US = 1000;
-
-static bool mii_wait_idle(emac_hal_context_t *hal) {
-  for (uint32_t waited = 0; emac_hal_is_mii_busy(hal); waited++) {
-    if (waited >= MII_WAIT_US)
-      return false;
-    esp_rom_delay_us(1);
-  }
-  return true;
-}
-
 void EthernetComponent::driver_uninstall_() {
   if (!this->ethernet_initialized_)
     return;
@@ -870,6 +950,12 @@ void EthernetComponent::driver_uninstall_() {
   }
   this->mac_->del(this->mac_);
   this->phy_->del(this->phy_);
+#if defined(USE_ETHERNET_SPI) && defined(USE_SPI)
+  if (this->spi_claimed_) {
+    this->spi_parent_->bus_release(this, false);
+    this->spi_claimed_ = false;
+  }
+#endif
   this->mac_ = nullptr;
   this->phy_ = nullptr;
   this->eth_handle_ = nullptr;
@@ -877,6 +963,47 @@ void EthernetComponent::driver_uninstall_() {
   this->started_ = false;
   this->connected_ = false;
   this->link_up_ = false;
+}
+
+void EthernetComponent::release_() {
+  if (this->handlers_registered_) {
+    esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, &EthernetComponent::eth_event_handler);
+    esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, &EthernetComponent::got_ip_event_handler);
+#if USE_NETWORK_IPV6
+    esp_event_handler_unregister(IP_EVENT, IP_EVENT_GOT_IP6, &EthernetComponent::got_ip6_event_handler);
+#endif
+    this->handlers_registered_ = false;
+  }
+#ifdef USE_ETHERNET_EMAC_PROBE
+  this->probe_stop_(false);
+  if (this->probe_timer_ != nullptr) {
+    esp_timer_delete(this->probe_timer_);
+    this->probe_timer_ = nullptr;
+  }
+#endif
+  this->driver_uninstall_();
+  if (this->eth_netif_ != nullptr) {
+    esp_netif_destroy(this->eth_netif_);
+    this->eth_netif_ = nullptr;
+  }
+}
+
+#ifdef USE_ETHERNET_EMAC_PROBE
+static constexpr uint32_t PHY_REG_BMCR = 0;
+static constexpr uint32_t PHY_REG_BMSR = 1;
+static constexpr uint32_t BMCR_AUTONEG_RESTART = 0x1200;
+static constexpr uint32_t BMCR_POWER_DOWN = 0x0800;
+static constexpr uint32_t BMSR_LINK_UP = 0x0004;
+static constexpr uint64_t PROBE_PERIOD_US = 2000000;
+static constexpr uint32_t MII_WAIT_US = 1000;
+
+static bool mii_wait_idle(emac_hal_context_t *hal) {
+  for (uint32_t waited = 0; emac_hal_is_mii_busy(hal); waited++) {
+    if (waited >= MII_WAIT_US)
+      return false;
+    esp_rom_delay_us(1);
+  }
+  return true;
 }
 
 bool EthernetComponent::outranked_() const {
@@ -903,15 +1030,14 @@ void EthernetComponent::update_driver_() {
   if (this->disabled_ || this->is_failed())
     return;
   if (this->ethernet_initialized_) {
-    const bool lost = this->link_lost_.load(std::memory_order_acquire);
-    if (lost || this->outranked_()) {
-      ESP_LOGD(TAG, "Driver released (%s)", lost ? "link down" : "another interface active");
+    if (this->link_lost_.load(std::memory_order_acquire)) {
+      ESP_LOGD(TAG, "Driver released (link down)");
       this->driver_uninstall_();
       this->probe_start_();
     }
     return;
   }
-  if (!this->probe_running_ || !this->probe_link_.load(std::memory_order_acquire) || this->outranked_())
+  if (!this->probe_running_ || !this->probe_link_.load(std::memory_order_acquire))
     return;
   ESP_LOGD(TAG, "Link: installing the driver");
   this->probe_stop_(false);
@@ -919,6 +1045,7 @@ void EthernetComponent::update_driver_() {
   this->ethernet_lazy_init_();
   if (!this->ethernet_initialized_)
     return;
+  this->driver_stopped_.store(0, std::memory_order_relaxed);
   esp_err_t err = esp_eth_start(this->eth_handle_);
   if (err != ESP_OK)
     ESP_LOGE(TAG, "esp_eth_start failed: %s", esp_err_to_name(err));
@@ -1184,6 +1311,11 @@ network::IPAddress EthernetComponent::get_dns_address(uint8_t num) {
 void EthernetComponent::eth_event_handler(void *arg, esp_event_base_t event_base, int32_t event, void *event_data) {
   [[maybe_unused]] const char *event_name;
 
+  const esp_eth_handle_t own = global_eth_component->eth_handle_;
+  const esp_eth_handle_t sender = event_data != nullptr ? *static_cast<esp_eth_handle_t *>(event_data) : own;
+  if (sender != own && !(own == nullptr && event == ETHERNET_EVENT_STOP))
+    return;
+
   switch (event) {
     case ETHERNET_EVENT_START:
       event_name = "ETH started";
@@ -1206,6 +1338,7 @@ void EthernetComponent::eth_event_handler(void *arg, esp_event_base_t event_base
 #if defined(USE_ETHERNET_IP_STATE_LISTENERS) && defined(USE_ETHERNET_MANUAL_IP)
       if (global_eth_component->manual_ip_.has_value()) {
         global_eth_component->ip_state_pending_.store(1, std::memory_order_release);
+        global_eth_component->enable_loop_soon_any_context();
       }
 #endif
 #if USE_NETWORK_IPV6
@@ -1330,6 +1463,35 @@ void EthernetComponent::finish_connect_() {
     this->ipv6_setup_done_ = true;
   }
 #endif /* USE_NETWORK_IPV6 */
+}
+
+void EthernetComponent::hold_(bool held) {
+  if (held == this->held_)
+    return;
+  this->held_ = held;
+  if (!held) {
+    ESP_LOGI(TAG, "Standby ended");
+    if (this->state_ != EthernetComponentState::STOPPED && this->link_up_)
+      this->start_connect_();
+    this->enable_loop_soon_any_context();
+    return;
+  }
+  ESP_LOGI(TAG, "Standby: a preferred interface is in the same subnet");
+  if (this->eth_netif_ != nullptr) {
+    esp_netif_dhcpc_stop(this->eth_netif_);
+    esp_netif_ip_info_t info{};
+    esp_netif_set_ip_info(this->eth_netif_, &info);
+#ifdef USE_NETWORK_DEFAULT_ROUTE
+    network::restore_default_dns(this->eth_netif_);
+#endif
+  }
+  this->connected_ = false;
+  this->got_ipv4_address_ = false;
+  if (this->state_ == EthernetComponentState::CONNECTED) {
+    this->state_ = EthernetComponentState::CONNECTING;
+    network::interface_state_changed();
+  }
+  this->enable_loop_soon_any_context();
 }
 
 void EthernetComponent::start_connect_() {
@@ -1554,18 +1716,19 @@ eth_speed_t EthernetComponent::get_link_speed() {
 }
 
 bool EthernetComponent::powerdown() {
+#ifdef USE_ETHERNET_EMAC_PROBE
+  if (this->phy_ == nullptr && this->probe_running_) {
+    ESP_LOGI(TAG, "Powering down ethernet PHY");
+    this->probe_stop_(true);
+    return true;
+  }
+#endif
   // If driver install failed, phy_ still points at its freed driver, and pwrctl() would crash
   if (!this->ethernet_initialized_) {
     ESP_LOGD(TAG, "Not initialized, not powering down PHY");
     return false;
   }
   ESP_LOGI(TAG, "Powering down ethernet PHY");
-#ifdef USE_ETHERNET_EMAC_PROBE
-  if (this->phy_ == nullptr && this->probe_running_) {
-    this->probe_stop_(true);
-    return true;
-  }
-#endif
   if (this->phy_ == nullptr) {
     ESP_LOGE(TAG, "Ethernet PHY not assigned");
     return false;

@@ -13,6 +13,9 @@ class CaptivePortal final : public AsyncWebHandler, public Component {
  public:
   CaptivePortal(web_server_base::WebServerBase *base);
   void setup() override;
+#ifdef USE_ESP32
+  bool teardown() override;
+#endif
   void dump_config() override;
   void loop() override { this->dns_.loop(); }
   float get_setup_priority() const override;
@@ -40,7 +43,6 @@ class CaptivePortal final : public AsyncWebHandler, public Component {
 
  protected:
   web_server_base::WebServerBase *base_;
-  bool initialized_{false};
   bool active_{false};
   web_server_base::CaptiveDNS dns_;
 };

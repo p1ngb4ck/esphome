@@ -957,6 +957,8 @@ async def to_code(config):
     for _ in networks:
         _request_network_slot(_NETWORKS_KEY)
     if networks:
+        if config.get(CONF_SAVED_NETWORKS) is not None:
+            cg.add(var.init_sta(len(networks)))
         if len(networks) > 1:
             # The ESP32 scan can filter one SSID in the driver; with several the whole list is kept
             cg.add_define("USE_WIFI_MULTI_SSID")
@@ -1036,7 +1038,6 @@ async def to_code(config):
     if (saved_networks := config.get(CONF_SAVED_NETWORKS)) is not None:
         cg.add_define("USE_WIFI_SAVED_NETWORKS")
         cg.add_define("WIFI_SAVED_NETWORKS_MAX", saved_networks)
-        request_wifi_network_slots(saved_networks)
         # Several networks and a manual address each, at runtime; the networks around stay for the list
         cg.add_define("USE_WIFI_MULTI_SSID")
         request_wifi_scan_results()
@@ -1288,6 +1289,14 @@ _request_connect_state_slot = cg.slot_counter("ESPHOME_WIFI_CONNECT_STATE_LISTEN
 _request_power_save_slot = cg.slot_counter("ESPHOME_WIFI_POWER_SAVE_LISTENERS")
 
 
+PACKAGE_CORE_DEFINES = (
+    "USE_WIFI_CONNECT_TRIGGER",
+    "USE_WIFI_DISCONNECT_TRIGGER",
+    "USE_WIFI_SCAN_RESULTS_TRIGGER",
+)
+PACKAGE_CORE_COUNTS = (KEEP_SCAN_RESULTS_KEY,)
+
+
 async def _scan_results_to_code(var, config):
     if on_scan_results := config.get(CONF_ON_SCAN_RESULTS):
         cg.add_define("USE_WIFI_SCAN_RESULTS_TRIGGER")
@@ -1298,6 +1307,17 @@ async def _scan_results_to_code(var, config):
             request_scan_results_listener()
             cg.add(var.add_scan_results_listener(trigger))
             await automation.build_automation(trigger, [], conf)
+
+
+async def package_triggers_to_code(var, config):
+    for conf_key, define, setter in (
+        (CONF_ON_CONNECT, "USE_WIFI_CONNECT_TRIGGER", var.set_on_connect),
+        (CONF_ON_DISCONNECT, "USE_WIFI_DISCONNECT_TRIGGER", var.set_on_disconnect),
+    ):
+        if (conf := config.get(conf_key)) is not None:
+            cg.add_define(define)
+            cg.add(setter(await automation.build_trigger_callback([], conf, params=[])))
+    await _scan_results_to_code(var, config)
 
 
 def request_wifi_scan_results():
@@ -1476,6 +1496,11 @@ async def final_step():
             f"wifi networks and requested network slots add up to {network_count}, "
             f"more than the {MAX_WIFI_NETWORKS} allowed"
         )
+
+    # Slots requested by packages arrive as counts only
+    for name in ("IP_STATE", "SCAN_RESULTS", "CONNECT_STATE", "POWER_SAVE"):
+        if cg.get_slot_count(f"ESPHOME_WIFI_{name}_LISTENERS"):
+            cg.add_define(f"USE_WIFI_{name}_LISTENERS")
 
 
 @automation.register_action(

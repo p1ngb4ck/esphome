@@ -10,7 +10,7 @@ def test_synchronous_chain_keeps_zero_copy_args(generate_main):
     main_cpp = generate_main(CONFIG)
 
     assert re.search(
-        r"api::UserServiceCallback<esphome__\w+__fn, "
+        r"api::UserServiceTrigger<"
         r"api::enums::SUPPORTS_RESPONSE_NONE, StringRef>\(api_action0_strings,",
         main_cpp,
     )
@@ -24,7 +24,7 @@ def test_response_callback_args_are_owning(generate_main):
     main_cpp = generate_main(CONFIG)
 
     assert re.search(
-        r"api::UserServiceCallback<esphome__\w+__fn, "
+        r"api::UserServiceTrigger<"
         r"api::enums::SUPPORTS_RESPONSE_NONE, std::string>\(api_action1_strings,",
         main_cpp,
     )

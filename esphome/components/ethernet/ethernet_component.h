@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esphome/core/component.h"
+#include "esphome/core/entity_list.h"
 #include "esphome/core/defines.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
@@ -338,6 +339,9 @@ class EthernetComponent final : public Component
   // from enable() on first runtime enable. Mirrors wifi_lazy_init_() in WiFi.
   void ethernet_lazy_init_();
   bool stop_driver_();
+  void driver_uninstall_();
+  void release_();
+  void hold_(bool held);
 #ifdef USE_ETHERNET_LINK_DETECT_TRIGGER
   // Polls the PHY link bit while the driver is not installed; see w5500_link_probe_start().
   void start_link_detect_();
@@ -345,7 +349,6 @@ class EthernetComponent final : public Component
 #endif
 #endif
 #ifdef USE_ETHERNET_EMAC_PROBE
-  void driver_uninstall_();
   void update_driver_();
   bool outranked_() const;
   void probe_start_();
@@ -398,6 +401,7 @@ class EthernetComponent final : public Component
   // When set, the SPI bus is owned and initialized by this spi component
   // and the ethernet chip only adds a device to it.
   spi::SPIComponent *spi_parent_{nullptr};
+  bool spi_claimed_{false};
 #endif
   uint32_t polling_interval_{0};
 #else
@@ -481,6 +485,7 @@ class EthernetComponent final : public Component
   EthernetComponentState state_{EthernetComponentState::STOPPED};
   bool started_{false};
   bool connected_{false};
+  bool held_{false};
   bool got_ipv4_address_{false};
   // Codegen-time YAML option. When false, setup() defers esp_eth_start().
   bool enable_on_boot_{true};

@@ -78,13 +78,15 @@ KEY_NETWORK_PRIORITY = "network_priority"
 # accepted in the priority list. openthread and modem will be added here when
 # they wire up their setup-priority consumer in their own to_code — see
 # NETWORK_PLAN.md for the full multi-interface roadmap.
-VALID_NETWORK_TYPES = ["ethernet", "wifi", "usb_ethernet"]
+VALID_NETWORK_TYPES = ["ethernet", "wifi", "usb_ethernet", "usb_wifi", "spi_ethernet"]
 
 # Interfaces NetworkComponent::loop() knows how to arbitrate the default route
 # for. Deliberately NOT derived from VALID_NETWORK_TYPES: extending that list
 # without extending the C++ arbitration (and then this set) is caught in
 # _final_validate() as a config error instead of a silently mis-routed interface.
-ARBITRATED_NETWORK_TYPES = frozenset({"ethernet", "wifi", "usb_ethernet"})
+ARBITRATED_NETWORK_TYPES = frozenset(
+    {"ethernet", "wifi", "usb_ethernet", "usb_wifi", "spi_ethernet"}
+)
 
 # Setup priority base values — first in list gets the highest priority.
 #
@@ -124,6 +126,14 @@ _request_active_interface_listener_slot = cg.slot_counter(
 )
 
 
+async def package_triggers_to_code(var, config):
+    for conf in config.get(CONF_ON_ACTIVE_INTERFACE, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID])
+        _request_active_interface_listener_slot()
+        cg.add(var.add_active_interface_listener(trigger))
+        await automation.build_automation(trigger, [], conf)
+
+
 def has_active_interface() -> bool:
     """Return True when NetworkComponent tracks the interface holding the default route.
 
@@ -161,12 +171,36 @@ async def register_active_interface_listener(listener: cg.MockObj) -> bool:
     return True
 
 
+KEY_INTERFACE_EVENTS = "network_interface_events"
+
+
+async def register_interface_listener(listener: cg.MockObj) -> bool:
+    if (network := await request_active_interface_listener()) is not None:
+        cg.add(network.add_active_interface_listener(listener))
+        return True
+    if not CORE.is_esp32 or DOMAIN not in CORE.config:
+        return False
+    if not CORE.data.get(KEY_INTERFACE_EVENTS, False):
+        CORE.data[KEY_INTERFACE_EVENTS] = True
+        cg.add_define("USE_NETWORK_INTERFACE_EVENTS")
+        if CONF_WIFI in CORE.config:
+            from esphome.components import wifi
+
+            wifi.request_connect_state_listener()
+    _request_active_interface_listener_slot()
+    network = await cg.get_variable(CORE.config[DOMAIN][CONF_ID])
+    cg.add(network.add_active_interface_listener(listener))
+    return True
+
+
 IPAddress = network_ns.class_("IPAddress")
 NetworkInterface = network_ns.enum("NetworkInterface", is_class=True)
 NETWORK_INTERFACES = {
     "ethernet": NetworkInterface.NETWORK_INTERFACE_ETHERNET,
     "wifi": NetworkInterface.NETWORK_INTERFACE_WIFI,
     "usb_ethernet": NetworkInterface.NETWORK_INTERFACE_USB_ETHERNET,
+    "usb_wifi": NetworkInterface.NETWORK_INTERFACE_USB_WIFI,
+    "spi_ethernet": NetworkInterface.NETWORK_INTERFACE_SPI_ETHERNET,
 }
 ActiveInterfaceTrigger = network_ns.class_(
     "ActiveInterfaceTrigger", automation.Trigger.template()

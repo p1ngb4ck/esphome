@@ -177,6 +177,7 @@ class APIConnection final : public APIServerConnectionBase {
 
   void on_fatal_error();
   void on_no_setup_connection();
+  void forget_entity(const EntityBase *entity) { this->deferred_batch_.remove_entity(entity); }
 
   // Function pointer type for type-erased message encoding
   using MessageEncodeFn = ProtoEncodeFn;

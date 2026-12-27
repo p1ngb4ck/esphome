@@ -57,6 +57,11 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/core/util.h"
+#include "scan_list.h"
+#include <cstring>
+#ifdef CONFIG_ESP_HOSTED_HOST
+#include "esphome/components/esp32_hosted/esp32_hosted.h"
+#endif
 
 #ifdef USE_WIFI_LONG_RANGE
 #include "esphome/components/esp32_wifi/esp32_wifi.h"
@@ -78,6 +83,189 @@ static bool s_sta_connecting = false;         // NOLINT(cppcoreguidelines-avoid-
 static bool s_wifi_started = false;           // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 static ExpectedDisconnect s_expected_disconnect;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+void WiFiComponent::register_addon_() {
+  static const network::AddOnInterface ADDON = {
+      []() { return global_wifi_component->is_connected(); },
+      []() { return global_wifi_component->is_connected(); },
+      []() -> esp_netif_t * { return global_wifi_component->get_esp_netif_sta(); },
+      []() { return global_wifi_component->get_ip_addresses(); },
+      []() { return global_wifi_component->is_disabled(); },
+      []() { return global_wifi_component->get_use_address(); },
+      [](bool enabled) {
+#ifdef USE_WIFI_SAVED_NETWORKS
+        global_wifi_component->set_enabled(enabled);
+#else
+        if (enabled) {
+          global_wifi_component->enable();
+        } else {
+          global_wifi_component->disable();
+        }
+#endif
+      },
+      [](network::ManualIP &out) -> bool {
+#ifdef USE_WIFI_MANUAL_IP
+        const auto manual = global_wifi_component->get_sta().get_manual_ip();
+        if (!manual.has_value())
+          return false;
+        out = {manual->static_ip, manual->gateway, manual->subnet, manual->dns1, manual->dns2};
+        return true;
+#else
+        return false;
+#endif
+      },
+      nullptr,
+      nullptr,
+      nullptr,
+      [](bool held) { global_wifi_component->hold_(held); },
+  };
+  static const network::WifiAddOn WIFI = {
+      []() { return global_wifi_component->is_ready(); },
+      []() { return global_wifi_component->has_sta(); },
+      []() { global_wifi_component->start_scanning(); },
+      [](const char *ssid) {
+        if (!global_wifi_component->is_connected())
+          return false;
+        char buffer[SSID_BUFFER_SIZE];
+        return std::strcmp(global_wifi_component->wifi_ssid_to(buffer), ssid) == 0;
+      },
+      [](const char *ssid, const char *password, bool hidden, const network::ManualIP *manual) {
+        WiFiAP sta{};
+        sta.set_ssid(ssid);
+        sta.set_password(password);
+        sta.set_hidden(hidden);
+#ifdef USE_WIFI_MANUAL_IP
+        if (manual != nullptr)
+          sta.set_manual_ip(ManualIP{manual->static_ip, manual->gateway, manual->subnet, manual->dns1, manual->dns2});
+#endif
+        global_wifi_component->set_sta(sta);
+        global_wifi_component->start_connecting(sta);
+      },
+      [](const char *ssid, const char *password) { global_wifi_component->save_wifi_sta(ssid, password); },
+      []() { global_wifi_component->clear_sta(); },
+      [](void (*entry)(void *context, const char *ssid, size_t length, int8_t rssi, bool auth), void *context) {
+        const auto &results = global_wifi_component->get_scan_result();
+        for (const auto &scan : results) {
+          bool with_auth = false;
+          if (!should_show_scan_entry(results, scan, with_auth))
+            continue;
+          const auto &ssid = scan.get_ssid();
+          entry(context, ssid.c_str(), ssid.size(), scan.get_rssi(), with_auth);
+        }
+      },
+#ifdef USE_WIFI_AP
+      []() { return global_wifi_component->wifi_soft_ap_ip(); },
+#else
+      nullptr,
+#endif
+      []() { return global_wifi_component->wifi_rssi(); },
+      [](char *buffer) -> const char * {
+        return global_wifi_component->wifi_ssid_to(std::span<char, SSID_BUFFER_SIZE>(buffer, SSID_BUFFER_SIZE));
+      },
+      []() { return global_wifi_component->get_wifi_channel(); },
+#ifdef USE_WIFI_SAVED_NETWORKS
+      []() { return global_wifi_component->network_count(); },
+      [](size_t index, network::WifiNetwork &out) -> bool {
+        if (index >= global_wifi_component->network_count())
+          return false;
+        const WiFiAP &ap = global_wifi_component->network_at(index);
+        const StringRef ssid = ap.get_ssid();
+        const StringRef password = ap.get_password();
+        out = {};
+        std::memcpy(out.ssid, ssid.c_str(), std::min<size_t>(ssid.size(), network::WIFI_SSID_SIZE - 1));
+        std::memcpy(out.password, password.c_str(), std::min<size_t>(password.size(), network::WIFI_PASSWORD_SIZE - 1));
+        out.hidden = ap.get_hidden();
+#ifdef USE_WIFI_WPA2_EAP
+        out.eap = ap.get_eap().has_value();
+#endif
+#ifdef USE_WIFI_MANUAL_IP
+        const auto manual = ap.get_manual_ip();
+        out.manual = manual.has_value();
+        if (out.manual)
+          out.manual_ip = {manual->static_ip, manual->gateway, manual->subnet, manual->dns1, manual->dns2};
+#endif
+        return true;
+      },
+      [](int index, const network::WifiNetwork &entry) -> bool {
+        WiFiAP ap;
+        const size_t length = std::strlen(entry.ssid);
+        if (index >= 0 && static_cast<size_t>(index) < global_wifi_component->network_count()) {
+          ap = global_wifi_component->network_at(static_cast<size_t>(index));
+          const StringRef ssid = ap.get_ssid();
+          if (ssid.size() != length || std::memcmp(ssid.c_str(), entry.ssid, length) != 0) {
+            ap.clear_bssid();
+            ap.clear_channel();
+          }
+        }
+        ap.set_ssid(entry.ssid);
+        ap.set_password(entry.password);
+        ap.set_hidden(entry.hidden);
+#ifdef USE_WIFI_MANUAL_IP
+        if (entry.manual) {
+          const network::ManualIP &ip = entry.manual_ip;
+          ap.set_manual_ip(ManualIP{ip.static_ip, ip.gateway, ip.subnet, ip.dns1, ip.dns2});
+        } else {
+          ap.set_manual_ip(MANUAL_IP_NONE);
+        }
+#endif
+        return index >= 0 ? global_wifi_component->replace_network(static_cast<size_t>(index), ap)
+                          : global_wifi_component->put_network(ap);
+      },
+      [](size_t index) { return global_wifi_component->forget_network(index); },
+      [](size_t index, int delta) { return global_wifi_component->move_network(index, delta); },
+      []() { return global_wifi_component->browse_scan(); },
+      []() { return global_wifi_component->is_browse_scanning(); },
+#else
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+#endif
+      [](void (*entry)(void *context, const char *ssid, size_t length, int8_t rssi, uint8_t channel, bool auth),
+         void *context) {
+        for (const auto &scan : global_wifi_component->get_scan_result()) {
+          const StringRef ssid = scan.get_ssid();
+          entry(context, ssid.c_str(), ssid.size(), scan.get_rssi(), scan.get_channel(), scan.get_with_auth());
+        }
+      },
+      []() { return global_wifi_component->get_connect_attempts(); },
+  };
+  network::addon_wifi = &ADDON;
+  network::wifi_addon = &WIFI;
+#ifdef CONFIG_ESP_HOSTED_HOST
+  esp32_hosted::set_wifi_pause([](bool paused) {
+    if (global_wifi_component == nullptr)
+      return;
+    if (paused) {
+      global_wifi_component->stop_in_place_ = true;
+      global_wifi_component->disable();
+      global_wifi_component->stop_in_place_ = false;
+      esp_wifi_deinit();
+      return;
+    }
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (sta != nullptr)
+      esp_netif_action_stop(sta, nullptr, 0, nullptr);
+    wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+    config.nvs_enable = false;
+    esp_err_t err = esp_wifi_init(&config);
+    if (err == ESP_OK)
+      err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (err != ESP_OK)
+      ESP_LOGE(TAG, "Wi-Fi not started again: %s", esp_err_to_name(err));
+    global_wifi_component->enable();
+  });
+#endif
+  note_registration(
+      [](void *, void *, void *) {
+        network::addon_wifi = nullptr;
+        network::wifi_addon = nullptr;
+      },
+      this, nullptr, nullptr);
+}
 
 #ifdef USE_WIFI_DPP
 /// Terminated copies of the received station credentials; the supplicant's wifi_config_t would grow every event
@@ -1224,6 +1412,7 @@ void WiFiComponent::wifi_process_event_(IDFWiFiEvent *data) {
       s_sta_connect_error = true;
     }
     s_sta_connected = false;
+    this->held_ = false;
     if (!expected_disconnect) {
       s_sta_connecting = false;
       this->error_from_callback_ = true;
@@ -1729,8 +1918,66 @@ void WiFiComponent::on_powerdown() {
 
 bool WiFiComponent::wifi_disconnect_() { return esp_wifi_disconnect(); }
 
+void WiFiComponent::stop_task_fn_(void *arg) {
+  auto *self = static_cast<WiFiComponent *>(arg);
+  self->wifi_disconnect_();
+  self->wifi_mode_(false, false);
+  self->stop_done_.store(true, std::memory_order_release);
+  self->enable_loop_soon_any_context();
+  vTaskSuspend(nullptr);
+}
+
+void WiFiComponent::stop_radio_(bool in_task) {
+  if (in_task) {
+    this->stop_done_.store(false, std::memory_order_release);
+    if (this->stop_task_.create(&WiFiComponent::stop_task_fn_, "wifi_stop", 4096, this, 1, true)) {
+      this->stopping_ = true;
+      return;
+    }
+    ESP_LOGE(TAG, "No memory for the stop task");
+  }
+  this->wifi_disconnect_();
+  this->wifi_mode_(false, false);
+}
+
+void WiFiComponent::hold_(bool held) {
+  if (held == this->held_ || s_sta_netif == nullptr)
+    return;
+  this->held_ = held;
+  if (!held) {
+    ESP_LOGI(TAG, "Standby ended");
+    const WiFiAP *ap = this->get_selected_sta_();
+#ifdef USE_WIFI_MANUAL_IP
+    this->wifi_sta_ip_config_(ap != nullptr ? ap->get_manual_ip() : optional<ManualIP>{});
+#else
+    this->wifi_sta_ip_config_({});
+#endif
+    return;
+  }
+  ESP_LOGI(TAG, "Standby: a preferred interface is in the same subnet");
+  esp_netif_dhcpc_stop(s_sta_netif);
+  esp_netif_ip_info_t info{};
+  esp_netif_set_ip_info(s_sta_netif, &info);
+#ifdef USE_NETWORK_DEFAULT_ROUTE
+  network::restore_default_dns(s_sta_netif);
+#endif
+  this->got_ipv4_address_ = false;
+}
+
+void WiFiComponent::finish_stop_() {
+  if (!this->stop_task_.deallocate())
+    return;
+  this->stopping_ = false;
+  if (this->enable_after_stop_) {
+    this->enable_after_stop_ = false;
+    this->enable();
+  }
+}
+
 bssid_t WiFiComponent::wifi_bssid() {
   bssid_t bssid{};
+  if (!s_sta_connected)
+    return bssid;
   wifi_ap_record_t info;
   esp_err_t err = esp_wifi_sta_get_ap_info(&info);
   if (err != ESP_OK) {
@@ -1742,6 +1989,10 @@ bssid_t WiFiComponent::wifi_bssid() {
   return bssid;
 }
 const char *WiFiComponent::wifi_ssid_to(std::span<char, SSID_BUFFER_SIZE> buffer) {
+  if (!s_sta_connected) {
+    buffer[0] = '\0';
+    return buffer.data();
+  }
   wifi_ap_record_t info{};
   esp_err_t err = esp_wifi_sta_get_ap_info(&info);
   if (err != ESP_OK) {
@@ -1755,6 +2006,8 @@ const char *WiFiComponent::wifi_ssid_to(std::span<char, SSID_BUFFER_SIZE> buffer
   return buffer.data();
 }
 int8_t WiFiComponent::wifi_rssi() {
+  if (!s_sta_connected)
+    return WIFI_RSSI_DISCONNECTED;
   wifi_ap_record_t info;
   esp_err_t err = esp_wifi_sta_get_ap_info(&info);
   if (err != ESP_OK) {
@@ -1765,6 +2018,8 @@ int8_t WiFiComponent::wifi_rssi() {
   return info.rssi;
 }
 int32_t WiFiComponent::get_wifi_channel() {
+  if (!s_wifi_started)
+    return 0;
   uint8_t primary;
   wifi_second_chan_t second;
   esp_err_t err = esp_wifi_get_channel(&primary, &second);

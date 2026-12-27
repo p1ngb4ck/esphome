@@ -2,12 +2,17 @@
 #ifdef USE_API
 #include <cerrno>
 #include <cinttypes>
+#include <cstdio>
 #include <cstring>
 #include "api_connection.h"
 #include "api_connection_buffer.h"
 #include "esphome/components/network/util.h"
+#ifdef USE_API_NOISE_GENERATE
+#include "esphome/core/alloc_helpers.h"
+#endif
 #include "esphome/core/application.h"
 #include "esphome/core/defines.h"
+#include "esphome/components/api_core/entity_settings.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -16,9 +21,25 @@
 #ifdef USE_API_HOMEASSISTANT_SERVICES
 #include "homeassistant_service.h"
 #endif
+#ifdef USE_API_USER_DEFINED_ACTIONS
+#include "esphome/core/component_iterator.h"
+#include "user_services.h"
+#endif
+#if defined(USE_API_MDNS_RUNTIME) && defined(USE_MDNS)
+#include "esphome/components/mdns/mdns_runtime.h"
+#ifdef USE_DASHBOARD_IMPORT
+#include "esphome/components/dashboard_import/dashboard_import.h"
+#endif
+#endif
 
 #ifdef USE_LOGGER
 #include "esphome/components/logger/logger.h"
+#endif
+#ifdef USE_SAFE_MODE_SPLIT
+#include "esphome/components/safe_mode/safe_mode.h"
+#endif
+#if defined(USE_IR_RF) && defined(USE_PACKAGE_MANAGER)
+#include "esphome/components/ir_rf_base/ir_rf_base.h"
 #endif
 
 #include <algorithm>
@@ -31,30 +52,12 @@ ESPHOME_LOG_TAG(TAG, "api");
 // APIServer
 APIServer *global_api_server = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
-#ifdef USE_API_NOISE
-static constexpr uint32_t NOISE_PSK_PREF_HASH = 88491486UL;
-#endif
-
-#if defined(USE_API_NOISE) && defined(USE_OTA_ENCRYPTION_PROVISIONED)
-bool load_saved_noise_psk(noise::psk_t &out) {
-  SavedNoisePsk saved;
-#ifdef USE_PREFERENCE_KEY_LOOKUP
-  const bool loaded =
-      global_preferences->load_from_key(NOISE_PSK_PREF_HASH, reinterpret_cast<uint8_t *>(&saved), sizeof(saved));
-#else
-  // Slot backends need the reservation walk; it only lands on the record when the reservations before
-  // it match a normal boot, otherwise the type checked checksum fails the load
-  const bool loaded = global_preferences->make_preference<SavedNoisePsk>(NOISE_PSK_PREF_HASH, true).load(&saved);
-#endif
-  // The all-zeros record means no key
-  if (!loaded || noise::NoiseContext::is_all_zeros(saved.psk))
-    return false;
-  out = saved.psk;
-  return true;
-}
-#endif
-
 APIServer::APIServer() { global_api_server = this; }
+
+APIServer::~APIServer() {
+  if (global_api_server == this)
+    global_api_server = nullptr;
+}
 
 void APIServer::socket_failed_(const LogString *msg) {
   ESP_LOGW(TAG, "Socket %s: errno %d", LOG_STR_ARG(msg), errno);
@@ -67,7 +70,100 @@ void APIServer::socket_failed_(const LogString *msg) {
 #endif
 }
 
+#if defined(USE_API_MDNS_RUNTIME) && defined(USE_MDNS)
+static void announce_mdns(APIServer *server) {
+  char mac[MAC_ADDRESS_BUFFER_SIZE];
+  char hash[format_hex_size(sizeof(uint32_t))];
+  get_mac_address_into_buffer(mac);
+  format_hex_to(hash, App.get_config_hash());
+  mdns::RuntimeTxt txt[13];
+  size_t count = 0;
+  const StringRef friendly_name = network::device_friendly_name();
+  if (!friendly_name.empty())
+    txt[count++] = {"friendly_name", friendly_name.c_str()};
+  txt[count++] = {"version", ESPHOME_VERSION};
+  txt[count++] = {"config_hash", hash};
+  txt[count++] = {"mac", mac};
+#ifdef USE_ESP32
+  txt[count++] = {"platform", "ESP32"};
+#endif
+  txt[count++] = {"board", ESPHOME_BOARD};
+#ifdef USE_ESP32
+  if (network::addon_wifi != nullptr) {
+    txt[count++] = {"network", "wifi"};
+  } else if (network::addon_ethernet != nullptr) {
+    txt[count++] = {"network", "ethernet"};
+  }
+#elif defined(USE_WIFI)
+  txt[count++] = {"network", "wifi"};
+#elif defined(USE_ETHERNET)
+  txt[count++] = {"network", "ethernet"};
+#endif
+#ifdef USE_API_NOISE
+  const bool has_psk = server->get_noise_ctx().has_psk();
+  txt[count++] = {has_psk ? "api_encryption" : "api_encryption_supported", "Noise_NNpsk0_25519_ChaChaPoly_SHA256"};
+#ifndef USE_API_NOISE_PSK_FROM_YAML
+  if (!has_psk)
+    txt[count++] = {"api_provisioning", "zero-psk"};
+#endif
+#endif
+#ifdef USE_OTA_SIGNED_VERIFICATION
+  txt[count++] = {"ota_signed", "1"};
+#endif
+#ifdef ESPHOME_PROJECT_NAME
+  txt[count++] = {"project_name", ESPHOME_PROJECT_NAME};
+  txt[count++] = {"project_version", ESPHOME_PROJECT_VERSION};
+#endif
+#ifdef USE_DASHBOARD_IMPORT
+  txt[count++] = {"package_import_url", dashboard_import::get_package_import_url()};
+#endif
+  if (!mdns::add_runtime_service("_esphomelib", "_tcp", server->get_port(), txt, count))
+    return;
+  note_registration([](void *, void *, void *) { mdns::remove_runtime_service("_esphomelib", "_tcp"); }, server,
+                    nullptr, nullptr);
+}
+#endif
+
 void APIServer::setup() {
+  global_entity_settings.sign_on(ENTITY_API_OFF, this->publish_all_entities_);
+#ifdef USE_API_NOISE_GENERATE
+  global_commands.add_provider(this);
+#endif
+#ifdef USE_API_COMMANDS
+  global_user_services.carry_commands();
+#endif
+  api_connected_hook = []() { return global_api_server != nullptr && global_api_server->is_connected(); };
+  api_port_hook = []() -> uint16_t { return global_api_server != nullptr ? global_api_server->get_port() : 0; };
+#ifdef USE_API_NOISE
+  api_encryption_hook = []() { return global_api_server != nullptr && global_api_server->get_noise_ctx().has_psk(); };
+#endif
+  note_registration(
+      [](void *, void *, void *) {
+        api_connected_hook = nullptr;
+        api_port_hook = nullptr;
+        api_encryption_hook = nullptr;
+      },
+      this, nullptr, nullptr);
+#if defined(USE_IR_RF) && defined(USE_PACKAGE_MANAGER)
+  ir_rf_base::IrRfEntity::receive_hook = [](uint32_t device_id, uint32_t key, remote_base::RawTimingsView timings) {
+    if (global_api_server != nullptr)
+      global_api_server->send_infrared_rf_receive_event(device_id, key, timings);
+  };
+  ir_rf_base::IrRfEntity::reply_hook = [](APIConnection *conn, uint32_t device_id, uint32_t key, bool sent) {
+    return conn->send_infrared_rf_transmit_complete(device_id, key, sent);
+  };
+  note_registration(
+      [](void *, void *, void *) {
+        ir_rf_base::IrRfEntity::receive_hook = nullptr;
+        ir_rf_base::IrRfEntity::reply_hook = nullptr;
+      },
+      this, nullptr, nullptr);
+#endif
+#ifdef USE_API_USER_DEFINED_ACTIONS
+  ComponentIterator::service_step_hook = &ComponentIterator::service_step;
+  note_registration([](void *, void *, void *) { ComponentIterator::service_step_hook = nullptr; }, this, nullptr,
+                    nullptr);
+#endif
 #ifdef USE_API_HOMEASSISTANT_IMPORTS
   if (this->homeassistant_subscribe_publisher_ != nullptr)
     this->homeassistant_subscribe_publisher_();
@@ -75,13 +171,13 @@ void APIServer::setup() {
 #ifdef USE_API_NOISE
   // Always reserve the slot: flash preferences are positional on esp8266, so
   // a yaml key build must keep the layout of a runtime key build
-  this->noise_pref_ = global_preferences->make_preference<SavedNoisePsk>(NOISE_PSK_PREF_HASH, true);
+  this->noise_pref_ = global_preferences->make_preference<SavedNoisePsk>(noise::NOISE_PSK_PREF_HASH, true);
 #ifndef USE_API_NOISE_PSK_FROM_YAML
-  // A cleared record loads fine but holds no key
-  if (this->load_and_apply_noise_psk_() && this->noise_ctx_.has_psk()) {
-    ESP_LOGD(TAG, "Loaded saved Noise PSK");
-  }
+  this->setup_noise_psk_();
 #endif
+#endif
+#if defined(USE_API_MDNS_RUNTIME) && defined(USE_MDNS)
+  announce_mdns(this);
 #endif
 
 #ifdef USE_LOGGER
@@ -91,13 +187,16 @@ void APIServer::setup() {
 #endif
 
 #ifdef USE_CAMERA
-  if (camera::Camera::instance() != nullptr && !camera::Camera::instance()->is_internal() &&
-      !this->is_hidden(camera::Camera::instance())) {
-    camera::Camera::instance()->add_listener(this);
-  }
+  this->listen_camera();
 #endif
 
   App.add_on_entities_changed_callback([this]() { this->defer("relist", [this]() { this->relist_clients(); }); });
+  App.add_on_entity_event_callback([this](const char *, EntityBase *entity, bool added) {
+    if (added)
+      return;
+    for (auto &c : this->active_clients())
+      c->forget_entity(entity);
+  });
 
   // Initialize last_connected_ for reboot timeout tracking
   this->last_connected_ = App.get_loop_component_start_time();
@@ -176,7 +275,14 @@ void APIServer::setup() {
 
 void APIServer::loop() {
   // Accept new clients only if the socket exists and has incoming connections
-  if (this->socket_.is_open() && this->socket_.ready()) {
+#ifdef USE_SAFE_MODE_SPLIT
+  const bool accepting =
+      safe_mode::global_safe_mode_component == nullptr || safe_mode::global_safe_mode_component->tiers_ready();
+#else
+  const bool accepting = true;
+#endif
+  if (accepting && App.packages_loaded() && !App.packages_busy() && this->socket_.is_open() &&
+      this->socket_.ready()) {
     this->accept_new_connections_();
   }
 
@@ -208,6 +314,8 @@ void APIServer::loop() {
     // onboarded / reset instead of rebooting itself; resumes once provisioned.
     if (this->reboot_timeout_ != 0 && !this->provisioning_pending_()) {
       const uint32_t now = App.get_loop_component_start_time();
+      if (App.packages_busy())
+        this->last_connected_ = now;
       if (now - this->last_connected_ > this->reboot_timeout_) {
         ESP_LOGE(TAG, "No clients; rebooting");
         App.reboot();
@@ -709,6 +817,85 @@ bool APIServer::load_and_apply_noise_psk_() {
   return true;
 }
 
+void APIServer::set_encryption_key(const char *base64) {
+  static constexpr size_t ENCODED_SIZE = 44;
+  if (base64 == nullptr || base64[0] == '\0')
+    return;
+  noise::psk_t psk;
+  if (strlen(base64) != ENCODED_SIZE || base64[ENCODED_SIZE - 1] != '=' ||
+      base64_decode(reinterpret_cast<const uint8_t *>(base64), ENCODED_SIZE, psk.data(), psk.size()) != psk.size() ||
+      noise::NoiseContext::is_all_zeros(psk)) {
+    ESP_LOGW(TAG, "Pre-defined Noise PSK is not base64 of 32 bytes");
+    return;
+  }
+  this->saved_psk_.psk = psk;
+  this->predefined_psk_ = true;
+}
+
+void APIServer::store_and_apply_noise_psk_() {
+  if (!this->noise_pref_.save(&this->saved_psk_) || !global_preferences->sync()) {
+    ESP_LOGW(TAG, "Failed to save Noise PSK");
+  }
+  this->noise_ctx_.set_psk(this->saved_psk_.psk.data());
+}
+
+void APIServer::setup_noise_psk_() {
+  if (this->predefined_psk_) {
+    SavedNoisePsk saved{};
+    if (this->noise_pref_.load(&saved) && saved.psk == this->saved_psk_.psk) {
+      this->noise_ctx_.set_psk(this->saved_psk_.psk.data());
+    } else {
+      this->store_and_apply_noise_psk_();
+    }
+    return;
+  }
+  if (this->load_and_apply_noise_psk_() && this->noise_ctx_.has_psk()) {
+    ESP_LOGD(TAG, "Loaded saved Noise PSK");
+    return;
+  }
+#ifdef USE_API_NOISE_GENERATE
+  if (!random_bytes(this->saved_psk_.psk.data(), this->saved_psk_.psk.size()) ||
+      noise::NoiseContext::is_all_zeros(this->saved_psk_.psk)) {
+    this->saved_psk_ = {};
+    ESP_LOGE(TAG, "No random bytes for a Noise PSK");
+    return;
+  }
+  this->store_and_apply_noise_psk_();
+  ESP_LOGI(TAG, "Generated Noise PSK");
+#endif
+}
+
+#ifdef USE_API_NOISE_GENERATE
+static constexpr char KEY_COMMAND[] = "api_key";
+
+size_t APIServer::command_name(uint16_t index, char *buffer, size_t size) const {
+  if (size == 0)
+    return 0;
+  const size_t length = index == 0 ? std::min<size_t>(sizeof(KEY_COMMAND) - 1, size - 1) : 0;
+  memcpy(buffer, KEY_COMMAND, length);
+  buffer[length] = '\0';
+  return length;
+}
+
+bool APIServer::run_command(const char *name, const char *, size_t, uint32_t call_id, const char **problem) {
+  if (strcmp(name, KEY_COMMAND) != 0)
+    return false;
+  if (!global_commands.over_serial(call_id)) {
+    *problem = "unknown command";
+    return false;
+  }
+  if (!this->noise_ctx_.has_psk()) {
+    *problem = "no key";
+    return false;
+  }
+  const std::string key = base64_encode(this->saved_psk_.psk.data(), this->saved_psk_.psk.size());
+  char json[64];
+  const int written = snprintf(json, sizeof(json), "{\"key\":\"%s\"}", key.c_str());
+  global_commands.respond(call_id, true, "", reinterpret_cast<const uint8_t *>(json), static_cast<size_t>(written));
+  return true;
+}
+#endif
+
 bool APIServer::save_noise_psk(noise::psk_t psk, bool make_active) {
   if (this->saved_psk_.psk == psk) {
     ESP_LOGW(TAG, "New PSK matches old");
@@ -781,6 +968,27 @@ void APIServer::on_log(uint8_t level, const char * /*tag*/, const char *message,
 #endif
 
 #ifdef USE_CAMERA
+void APIServer::listen_camera() {
+  camera::Camera *listed = camera::Camera::instance();
+  if (listed != nullptr && !listed->is_internal() && !this->is_hidden(listed))
+    camera::Camera::listen(this);
+}
+
+void APIServer::start_camera_stream() {
+  camera::Camera *camera = this->source_camera();
+  if (this->stream_camera_ != camera)
+    this->stop_camera_stream();
+  this->stream_camera_ = camera;
+  if (camera != nullptr)
+    camera->start_stream(camera::API_REQUESTER);
+}
+
+void APIServer::stop_camera_stream() {
+  if (camera::Camera::present(this->stream_camera_))
+    this->stream_camera_->stop_stream(camera::API_REQUESTER);
+  this->stream_camera_ = nullptr;
+}
+
 void APIServer::on_camera_image(const std::shared_ptr<camera::CameraImage> &image) {
   for (auto &c : this->active_clients()) {
     if (!c->flags_.remove)
@@ -859,7 +1067,7 @@ bool APIServer::teardown() {
 uint32_t APIServer::register_active_action_call(uint32_t client_call_id, APIConnection *conn) {
   uint32_t action_call_id = this->next_action_call_id_++;
   // Handle wraparound (skip 0 as it means "no call")
-  if (this->next_action_call_id_ == 0) {
+  if (this->next_action_call_id_ == 0 || this->next_action_call_id_ >= 0x80000000) {
     this->next_action_call_id_ = 1;
   }
   this->active_action_calls_.push_back({action_call_id, client_call_id, conn});
@@ -923,19 +1131,17 @@ void APIServer::send_action_response(uint32_t action_call_id, bool success, Stri
   }
   ESP_LOGW(TAG, "Cannot send response: no active call found for action_call_id %" PRIu32, action_call_id);
 }
-#ifdef USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
-void APIServer::send_action_response_json_(uint32_t action_call_id, bool success, StringRef error_message,
-                                           void (*build)(void *ctx, JsonObject root), void *ctx, bool with_data) {
-  if (!with_data) {
-    this->send_action_response(action_call_id, success, error_message);
-    return;
-  }
-  const auto json = json::build_json([build, ctx](JsonObject root) { build(ctx, root); });
-  this->send_action_response(action_call_id, success, error_message, reinterpret_cast<const uint8_t *>(json.data()),
-                             json.size());
-}
-#endif  // USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
 #endif  // USE_API_USER_DEFINED_ACTION_RESPONSES
 
 }  // namespace esphome::api
+
+#ifdef USE_API_USER_DEFINED_ACTIONS
+namespace esphome {
+
+bool ComponentIterator::service_step(ComponentIterator *iterator) {
+  return iterator->process_platform_item_(api::global_user_services.services(), &ComponentIterator::on_service);
+}
+
+}
+#endif
 #endif

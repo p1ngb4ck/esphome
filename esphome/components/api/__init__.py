@@ -84,6 +84,8 @@ _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "api"
 DEPENDENCIES = ["network"]
+PACKAGE_CORE_DEFINES = ("USE_NOISE_SPARE_EPHEMERAL",)
+PACKAGE_INCLUDE_ONLY_HEADERS = ("api_entity_types.h",)
 CODEOWNERS = ["@esphome/core"]
 
 
@@ -100,7 +102,7 @@ _get_data = core_data_accessor(DOMAIN, APIData)
 
 def AUTO_LOAD(config: ConfigType) -> list[str]:
     """Conditionally auto-load noise (encryption) and json (capture_response)."""
-    base = ["socket"]
+    base = ["socket", "api_core"]
 
     # A falsy config is a tooling probe for the maximal set (None from
     # dependency resolution, {} from the components-graph platform probe);
@@ -109,7 +111,14 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
         base = base + ["noise"]
 
     # Set during validation by capture_response: true or api.respond data
-    if not config or _get_data().needs_json:
+    raw = getattr(CORE, "raw_config", None) or {}
+    if (
+        not config
+        or config.get(CONF_ACTIONS)
+        or "commands" in raw
+        or "package_manager" in raw
+        or _get_data().needs_json
+    ):
         return base + ["json"]
 
     return base
@@ -125,7 +134,11 @@ ActionResponse = api_ns.class_("ActionResponse")
 HomeAssistantActionResponseTrigger = api_ns.class_(
     "HomeAssistantActionResponseTrigger", automation.Trigger
 )
-UserServiceCallback = api_ns.class_("UserServiceCallback")
+APIUnregisterServiceCallAction = api_ns.class_(
+    "APIUnregisterServiceCallAction", automation.Action
+)
+
+UserServiceTrigger = api_ns.class_("UserServiceTrigger", automation.Trigger)
 ListEntitiesServicesArgument = api_ns.class_("ListEntitiesServicesArgument")
 # Owning element type for each YAML service variable type.  Used to derive both
 # the zero-copy native types and the owning fallback types below.
@@ -160,6 +173,7 @@ SERVICE_ARG_FALLBACK_TYPES: dict[str, MockObj] = {
 CONF_BATCH_DELAY = "batch_delay"
 CONF_CUSTOM_SERVICES = "custom_services"
 CONF_EXAMPLE = "example"
+CONF_GENERATE_KEY = "generate_key"
 CONF_REQUIRED = "required"
 CONF_HOMEASSISTANT_SERVICES = "homeassistant_services"
 CONF_HOMEASSISTANT_STATES = "homeassistant_states"
@@ -167,6 +181,8 @@ CONF_LISTEN_BACKLOG = "listen_backlog"
 CONF_MAX_SEND_QUEUE = "max_send_queue"
 CONF_ON_CLIENT_SYNCED = "on_client_synced"
 CONF_OUTGOING_CONNECTION = "outgoing_connection"
+CONF_CAMERA_SOURCE = "camera_source"
+CONF_PUBLISH_ALL_ENTITIES = "publish_all_entities"
 CONF_STATE_SUBSCRIPTION_ONLY = "state_subscription_only"
 
 # Schema defaults that also match the C++ initializers in api_server.h; codegen
@@ -190,9 +206,31 @@ def _register_provisioning_source(config: ConfigType) -> ConfigType:
         from esphome.components import provisioning
 
         provisioning.register_source("api")
-        if CONF_KEY in encryption:
+        if encryption.get(CONF_KEY):
             provisioning.report_hardcoded_credentials("api")
     return config
+
+
+def _validate_api_encryption_key(value: Any) -> str:
+    value = cv.string_strict(value)
+    if not value:
+        return value
+    return validate_encryption_key(value)
+
+
+def _bare_encryption(config: ConfigType | None) -> ConfigType:
+    return {} if config is None else config
+
+
+API_ENCRYPTION_SCHEMA = cv.All(
+    _bare_encryption,
+    cv.Schema(
+        {
+            cv.Optional(CONF_KEY): cv.sensitive(_validate_api_encryption_key),
+            cv.Optional(CONF_GENERATE_KEY, default=False): cv.boolean,
+        }
+    ),
+)
 
 
 CONF_SUPPORTS_RESPONSE = "supports_response"
@@ -352,7 +390,7 @@ def _validate_reserved_variables(config: ConfigType) -> ConfigType:
 
 ACTIONS_SCHEMA = automation.validate_automation(
     {
-        cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(UserServiceCallback),
+        cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(UserServiceTrigger),
         cv.Exclusive(CONF_SERVICE, group_of_exclusion=CONF_ACTION): cv.valid_name,
         cv.Exclusive(CONF_ACTION, group_of_exclusion=CONF_ACTION): cv.valid_name,
         cv.Optional(CONF_DESCRIPTION): cv.string_strict,
@@ -475,7 +513,7 @@ CONFIG_SCHEMA = cv.All(
                 CONF_SERVICES, group_of_exclusion=CONF_ACTIONS
             ): ACTIONS_SCHEMA,
             cv.Exclusive(CONF_ACTIONS, group_of_exclusion=CONF_ACTIONS): ACTIONS_SCHEMA,
-            cv.Optional(CONF_ENCRYPTION): encryption_schema,
+            cv.Optional(CONF_ENCRYPTION): API_ENCRYPTION_SCHEMA,
             cv.Optional(wizard.CONF_WIZARD): wizard.WIZARD_SCHEMA,
             cv.Optional(CONF_OUTGOING_CONNECTION): _outgoing_connection_schema,
             # Sent to the client in HelloResponse; raised for sleepy devices
@@ -489,6 +527,8 @@ CONFIG_SCHEMA = cv.All(
                 CONF_BATCH_DELAY, default=DEFAULT_BATCH_DELAY
             ): cv.uint16_milliseconds(),
             cv.Optional(CONF_CUSTOM_SERVICES, default=False): cv.boolean,
+            cv.Optional(CONF_PUBLISH_ALL_ENTITIES, default=True): cv.boolean,
+            cv.Optional(CONF_CAMERA_SOURCE): cv.enum({"CSI": 0, "USB": 1}, upper=True),
             cv.Optional(CONF_HOMEASSISTANT_SERVICES, default=False): cv.boolean,
             cv.Optional(CONF_HOMEASSISTANT_STATES, default=False): cv.boolean,
             cv.Optional(CONF_ON_CLIENT_CONNECTED): automation.validate_automation(
@@ -626,23 +666,33 @@ def _add_action_strings(index: int, strings: list[str | None]) -> MockObj:
     )
 
 
+def _package_pass() -> bool:
+    if "package_manager" not in CORE.config:
+        return False
+    from esphome.components.package_manager.build import package_pass
+
+    return package_pass()
+
+
 def keep_loopback_clients() -> None:
     """Keep clients on the IPv4 loopback address (127.0.0.0/8) while the network is down; call from to_code."""
     cg.add_define("USE_API_LOOPBACK_CLIENTS")
 
 
-@coroutine_with_priority(CoroPriority.WEB)
 async def _actions_to_code(var, actions) -> list:
-    services: list[cg.MockObj] = []
+    triggers: list = []
     # Metadata is compiled in for every action once any action declares it, because the
     # string table layout is fixed by the define rather than per action
-    has_metadata = _has_action_metadata(actions)
+    shared_layout = _package_pass() or "package_manager" in CORE.config
+    has_metadata = shared_layout or _has_action_metadata(actions)
     if has_metadata:
         cg.add_define("USE_API_USER_DEFINED_ACTION_METADATA")
-    has_optional = _has_optional_args(actions)
+    has_optional = shared_layout or _has_optional_args(actions)
     if has_optional:
         cg.add_define("USE_API_USER_DEFINED_ACTION_OPTIONAL_ARGS")
-    # Collect all services first, then register all at once with initializer_list
+    if actions and not CORE.is_esp8266:
+        cg.add_define("USE_API_COMMANDS")
+    # Collect all triggers first, then register all at once with initializer_list
     for index, conf in enumerate(actions):
         func_args: list[tuple[MockObj, str]] = []
         service_template_args: list[MockObj] = []  # User service argument types
@@ -655,7 +705,7 @@ async def _actions_to_code(var, actions) -> list:
         is_optional = supports_response_key == "optional"
 
         # Add call_id and return_response based on supports_response mode
-        # These must match the arguments UserServiceCallback passes
+        # These must match the C++ Trigger template arguments
         # - none: no extra args
         # - status: call_id only (for reporting success/error without data)
         # - only: call_id only (response always expected with data)
@@ -686,47 +736,52 @@ async def _actions_to_code(var, actions) -> list:
             func_args.append((native, name))
         strings = _action_strings(conf, has_metadata, has_optional)
         table = _add_action_strings(index, strings)
-        # A call that can respond is unregistered once every action has finished
-        after = None
-        if not is_none:
-            server = automation.parent_ref(var)
-            after = [
-                f"if (call_id != 0)\n  {server}->unregister_active_action_call(call_id);"
-            ]
-        fn, build = automation.declare_automation_function(func_args, conf, after)
-        templ = cg.TemplateArguments(fn, supports_response, *service_template_args)
+        # Template args: supports_response mode, then user service arg types
+        templ = cg.TemplateArguments(supports_response, *service_template_args)
         # Key is hashed here because the name is not readable at runtime on ESP8266
-        services.append(
-            cg.new_Pvariable(
-                conf[CONF_TRIGGER_ID], templ, table, fnv1_hash(conf[CONF_ACTION])
-            )
+        trigger = cg.new_Pvariable(
+            conf[CONF_TRIGGER_ID], templ, table, fnv1_hash(conf[CONF_ACTION])
         )
-        await build()
+        triggers.append(trigger)
+        auto = await automation.build_automation(trigger, func_args, conf)
+
+        # For non-none response modes, automatically append unregister action
+        # This ensures the call is unregistered after all actions complete (including async ones)
+        if not is_none:
+            arg_types = [arg[0] for arg in func_args]
+            action_templ = cg.TemplateArguments(*arg_types)
+            unregister_id = ID(
+                f"{conf[CONF_TRIGGER_ID]}__unregister",
+                is_declaration=True,
+                type=APIUnregisterServiceCallAction.template(action_templ),
+            )
+            unregister_action = cg.new_Pvariable(unregister_id)
+            cg.add(auto.add_action(unregister_action))
     # Register all services at once - single allocation, no reallocations
-    return services
+    return triggers
 
 
+def PACKAGE_LIVE_OPTIONS(config: ConfigType) -> tuple[str, ...]:
+    return (CONF_CAMERA_SOURCE,)
+
+
+@coroutine_with_priority(CoroPriority.WEB)
 async def to_code(config: ConfigType) -> None:
-    from esphome.components.package_manager.build import package_pass
-
-    if package_pass():
-        var = await cg.get_variable(config[CONF_ID])
-        for service in await _actions_to_code(var, config.get(CONF_ACTIONS, [])):
-            cg.add(var.register_user_service(service))
+    if _package_pass() and config[CONF_ID] not in CORE.data.get("package_manager_owned", ()):
+        if actions := config.get(CONF_ACTIONS, []):
+            cg.add_define("USE_API_USER_DEFINED_ACTIONS")
+            cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES")
+            cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES_JSON")
+        for trigger in await _actions_to_code(None, actions):
+            cg.add(MockObj("api::global_user_services").add(trigger))
         return
     var = await cg.new_component(config)
 
-    CORE.register_controller(var)
-
-    if (CORE.config.get("mqtt") or {}).get("_publish"):
-        cg.add(
-            var.set_hidden_fn(
-                cg.RawExpression(
-                    "[](const esphome::EntityBase *entity) { "
-                    "return esphome::mqtt::global_mqtt_client->is_mqtt_only(entity); }"
-                )
-            )
-        )
+    if _package_pass():
+        cg.add(cg.MockObj("esphome::ControllerRegistry", "::").add_runtime_controller(var))
+        cg.add_define("USE_API_MDNS_RUNTIME")
+    else:
+        CORE.register_controller(var)
 
     # Request a log listener slot for API log streaming
     request_log_listener()
@@ -740,6 +795,10 @@ async def to_code(config: ConfigType) -> None:
         cg.add(var.set_reboot_timeout(reboot_timeout))
     if (batch_delay := config[CONF_BATCH_DELAY]) != cv.time_period(DEFAULT_BATCH_DELAY):
         cg.add(var.set_batch_delay(batch_delay))
+    if _package_pass() or not config[CONF_PUBLISH_ALL_ENTITIES]:
+        cg.add(var.set_publish_all_entities(config[CONF_PUBLISH_ALL_ENTITIES]))
+    if CONF_CAMERA_SOURCE in config:
+        cg.add(var.set_camera_source(config[CONF_CAMERA_SOURCE]))
     if (
         listen_backlog := config.get(CONF_LISTEN_BACKLOG)
     ) is not None and listen_backlog != DEFAULT_LISTEN_BACKLOG:
@@ -756,6 +815,22 @@ async def to_code(config: ConfigType) -> None:
     # Set USE_API_USER_DEFINED_ACTIONS if any services are enabled
     if has_user_actions:
         cg.add_define("USE_API_USER_DEFINED_ACTIONS")
+        cg.add_define("USE_COMPONENT_ITERATOR_SERVICES")
+
+    if not CORE.is_esp8266 and (
+        _package_pass()
+        or "commands" in CORE.config
+        or "package_manager" in CORE.config
+        or (CORE.is_esp32 and "json" in CORE.loaded_integrations)
+    ):
+        cg.add_define("USE_API_USER_DEFINED_ACTIONS")
+        cg.add_define("USE_COMPONENT_ITERATOR_SERVICES")
+        cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES")
+        cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES_JSON")
+        cg.add_define("USE_API_COMMANDS")
+    if _package_pass() or "package_manager" in CORE.config:
+        cg.add_define("USE_API_USER_DEFINED_ACTION_METADATA")
+        cg.add_define("USE_API_USER_DEFINED_ACTION_OPTIONAL_ARGS")
 
     # Set USE_API_CUSTOM_SERVICES if external components need dynamic service registration
     if config[CONF_CUSTOM_SERVICES]:
@@ -768,8 +843,12 @@ async def to_code(config: ConfigType) -> None:
         cg.add_define("USE_API_HOMEASSISTANT_STATES")
 
     if actions:
-        services = await _actions_to_code(var, actions)
-        cg.add(var.initialize_user_services(services))
+        triggers = await _actions_to_code(var, actions)
+        if _package_pass():
+            for trigger in triggers:
+                cg.add(MockObj("api::global_user_services").add(trigger))
+        else:
+            cg.add(var.initialize_user_services(triggers))
 
     if (wizard_config := config.get(wizard.CONF_WIZARD)) is not None:
         await wizard.to_code(wizard_config)
@@ -806,6 +885,9 @@ async def to_code(config: ConfigType) -> None:
             # The key will be saved in flash and used for future connections
             # and plaintext disabled. Only a factory reset can remove it.
             cg.add_define("USE_API_PLAINTEXT")
+            cg.add(var.set_encryption_key(""))
+            if encryption_config.get(CONF_GENERATE_KEY):
+                cg.add_define("USE_API_NOISE_GENERATE")
         cg.add_define("USE_API_NOISE")
         enable_spare_ephemeral()
     else:
@@ -1126,6 +1208,7 @@ CONF_SUCCESS = "success"
 CONF_ERROR_MESSAGE = "error_message"
 # Named from global scope, so a trigger argument cannot shadow it
 _STRING_REF = MockObj("::esphome::StringRef", "::")
+_USER_SERVICES = MockObj("::esphome::api::global_user_services", ".")
 
 
 def _validate_api_respond_data(config: ConfigType) -> ConfigType:
@@ -1171,7 +1254,6 @@ async def api_respond_to_code(
         )
 
     cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES")
-    server = automation.parent_ref(await cg.get_variable(config[CONF_ID]))
     # Lambdas are bound in order before the response is sent
     statements: list[str] = []
     if isinstance(success := config[CONF_SUCCESS], Lambda):
@@ -1190,7 +1272,7 @@ async def api_respond_to_code(
         error = _STRING_REF.from_lit(error)
     call_id = MockObj("call_id")
     if CONF_DATA not in config:
-        call = server.send_action_response(call_id, success, error)
+        call = _USER_SERVICES.respond(call_id, success, error)
     else:
         cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES_JSON")
         # Fills root; only args the lambda names are copied, so it may modify them
@@ -1204,9 +1286,7 @@ async def api_respond_to_code(
             ("bool", "return_response")
         ]
         data_args = [MockObj("return_response")] if optional else []
-        call = server.send_action_response_json(
-            call_id, success, error, build, *data_args
-        )
+        call = _USER_SERVICES.respond_json(call_id, success, error, build, *data_args)
     statements.append(str(cg.statement(call)))
     return automation.apply_statements_action(action_id, template_arg, args, statements)
 

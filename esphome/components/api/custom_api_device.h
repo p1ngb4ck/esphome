@@ -9,7 +9,7 @@
 namespace esphome::api {
 
 #ifdef USE_API_USER_DEFINED_ACTIONS
-template<typename T, typename... Ts> class CustomAPIDeviceService : public UserServiceDynamic<Ts...> {
+template<typename T, typename... Ts> class CustomAPIDeviceService final : public UserServiceDynamic<Ts...> {
  public:
   CustomAPIDeviceService(const std::string &name, const std::array<std::string, sizeof...(Ts)> &arg_names, T *obj,
                          void (T::*callback)(Ts...))
@@ -58,6 +58,7 @@ class CustomAPIDevice {
                         const std::array<std::string, sizeof...(Ts)> &arg_names) {
 #ifdef USE_API_CUSTOM_SERVICES
     auto *service = new CustomAPIDeviceService<T, Ts...>(name, arg_names, (T *) this, callback);  // NOLINT
+    note_registration(&registration_closure_undo<std::remove_pointer_t<decltype(service)>>, nullptr, nullptr, service);
     global_api_server->register_user_service(service);
 #else
     static_assert(
@@ -97,6 +98,7 @@ class CustomAPIDevice {
   template<typename T> void register_service(void (T::*callback)(), const std::string &name) {
 #ifdef USE_API_CUSTOM_SERVICES
     auto *service = new CustomAPIDeviceService<T>(name, {}, (T *) this, callback);  // NOLINT
+    note_registration(&registration_closure_undo<std::remove_pointer_t<decltype(service)>>, nullptr, nullptr, service);
     global_api_server->register_user_service(service);
 #else
     static_assert(

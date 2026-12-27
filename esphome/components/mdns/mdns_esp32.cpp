@@ -8,10 +8,39 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #include "mdns_component.h"
+#include "mdns_runtime.h"
 
 namespace esphome::mdns {
 
 ESPHOME_LOG_TAG(TAG, "mdns");
+
+#ifdef USE_OPENTHREAD_SRP
+bool add_runtime_service(const char *service_type, const char *proto, uint16_t port, const RuntimeTxt *txt,
+                         size_t count) {
+  return false;
+}
+void remove_runtime_service(const char *service_type, const char *proto) {}
+#else
+bool add_runtime_service(const char *service_type, const char *proto, uint16_t port, const RuntimeTxt *txt,
+                         size_t count) {
+  SmallBufferWithHeapFallback<16, mdns_txt_item_t> items(count);
+  for (size_t i = 0; i < count; i++) {
+    items.get()[i].key = txt[i].key;
+    items.get()[i].value = txt[i].value;
+  }
+  if (mdns_service_exists(service_type, proto, nullptr)) {
+    mdns_service_port_set(service_type, proto, port);
+    return false;
+  }
+  esp_err_t err = mdns_service_add(nullptr, service_type, proto, port, items.get(), count);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Failed to register service %s: %s", service_type, esp_err_to_name(err));
+    return false;
+  }
+  return true;
+}
+void remove_runtime_service(const char *service_type, const char *proto) { mdns_service_remove(service_type, proto); }
+#endif
 
 #ifndef USE_OPENTHREAD_SRP
 static esp_err_t add_service(const MDNSService &service) {
