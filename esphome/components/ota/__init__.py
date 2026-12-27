@@ -135,6 +135,14 @@ def request_ota_global_state_listener() -> None:
     _request_global_listener_slot()
 
 
+PACKAGE_CORE_DEFINES = ("USE_OTA_STATE_LISTENER",)
+
+
+async def package_triggers_to_code(var: MockObj, config: ConfigType) -> None:
+    await ota_to_code(var, config)
+    cg.add_define("USE_OTA_STATE_LISTENER")
+
+
 def request_ota_state_listeners() -> None:
     """Kept for older external components; new code calls request_ota_global_state_listener().
 

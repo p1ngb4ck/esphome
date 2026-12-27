@@ -25,6 +25,7 @@ class HttpContainerIDF : public HttpContainer {
   int read(uint8_t *buf, size_t max_len) override;
   int read_available(uint8_t *buf, size_t max_len) override;
   void end() override;
+  bool reopen(const char *url) override;
   bool is_read_complete() const override;
   HttpRequestProgress poll() override;
 

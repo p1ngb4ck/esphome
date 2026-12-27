@@ -96,13 +96,98 @@ void *query(const char *name, uint32_t type) {
   return found != nullptr && found->type == type ? found->addr : nullptr;
 }
 
+uint8_t list_ids(uint32_t type, const char **names, uint8_t max) {
+  uint8_t count = 0;
+  for (size_t i = 0; i < core_count && count < max; i++) {
+    if (core_entries[i].type == type)
+      names[count++] = core_entries[i].name;
+  }
+  for (uint8_t t = 0; t < table_count; t++) {
+    for (size_t i = 0; i < tables[t].count && count < max; i++) {
+      if (tables[t].entries[i].type == type)
+        names[count++] = tables[t].entries[i].name;
+    }
+  }
+  return count;
+}
+
+static Handler **handlers = nullptr;
+static uint16_t handler_count = 0;
+static uint16_t handler_capacity = 0;
+
+void register_handler(Handler *handler) {
+  if (handler_count == handler_capacity) {
+    const uint16_t capacity = handler_capacity == 0 ? 8 : handler_capacity * 2;
+    RAMAllocator<Handler *> allocator(RAMAllocator<Handler *>::ALLOC_EXTERNAL);
+    Handler **grown = allocator.allocate(capacity);
+    if (grown == nullptr) {
+      ESP_LOGE(TAG, "no PSRAM for handler '%s'", handler->get_name());
+      return;
+    }
+    if (handlers != nullptr) {
+      std::memcpy(grown, handlers, handler_count * sizeof(Handler *));
+      allocator.deallocate(handlers, handler_capacity);
+    }
+    handlers = grown;
+    handler_capacity = capacity;
+  }
+  handlers[handler_count++] = handler;
+  note_registration([](void *target, void *, void *) { unregister_handler(static_cast<Handler *>(target)); }, handler,
+                    nullptr, nullptr);
+}
+
+void unregister_handler(Handler *handler) {
+  for (uint16_t i = 0; i < handler_count; i++) {
+    if (handlers[i] != handler)
+      continue;
+    std::memmove(&handlers[i], &handlers[i + 1], (handler_count - i - 1) * sizeof(Handler *));
+    handler_count--;
+    break;
+  }
+  if (handler_count == 0 && handlers != nullptr) {
+    RAMAllocator<Handler *>(RAMAllocator<Handler *>::ALLOC_EXTERNAL).deallocate(handlers, handler_capacity);
+    handlers = nullptr;
+    handler_capacity = 0;
+  }
+}
+
+bool call(const char *name, const std::string &text, int number) {
+  for (uint16_t i = 0; i < handler_count; i++) {
+    if (std::strcmp(handlers[i]->get_name(), name) == 0 && handlers[i]->run(text, number))
+      return true;
+  }
+  return false;
+}
+
+bool call_all(const char *name, const std::string &text, int number) {
+  bool answered = false;
+  for (uint16_t i = 0; i < handler_count;) {
+    Handler *handler = handlers[i];
+    if (std::strcmp(handler->get_name(), name) == 0 && handler->run(text, number))
+      answered = true;
+    if (i < handler_count && handlers[i] == handler)
+      i++;
+  }
+  return answered;
+}
+
 bool entity_key_free(const EntityBase *entity) {
-  const uint32_t key = entity->get_object_id_hash();
+  const uint32_t key = entity->get_entity_key();
+#ifdef USE_DEVICES
+  const uint32_t device_id = entity->get_device_id();
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
   for (auto *other : App.get_##plural()) { \
-    if (static_cast<const EntityBase *>(other) != entity && other->get_object_id_hash() == key) \
+    if (static_cast<const EntityBase *>(other) != entity && other->get_entity_key() == key && \
+        other->get_device_id() == device_id) \
       return false; \
   }
+#else
+#define ENTITY_TYPE_(type, singular, plural, count, upper) \
+  for (auto *other : App.get_##plural()) { \
+    if (static_cast<const EntityBase *>(other) != entity && other->get_entity_key() == key) \
+      return false; \
+  }
+#endif
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
 #include "esphome/core/entity_types.h"

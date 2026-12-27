@@ -17,7 +17,6 @@
 #include "esphome/core/version.h"
 #include "esphome/core/hal.h"
 #include <algorithm>
-#include <bitset>
 #include <ranges>
 
 #ifdef USE_STATUS_LED
@@ -60,60 +59,83 @@ static void insertion_sort_by_priority(Iterator first, Iterator last) {
 static __NOINIT_ATTR uint32_t s_setup_marker[3];
 static constexpr uint32_t SETUP_MARKER_MAGIC = 0x53455450;
 static constexpr uint32_t SETUP_MARKER_KEEP = 0x5345544B;
-static constexpr uint32_t SETUP_SKIPS_MAGIC = 0x534B4950;
-static constexpr size_t SETUP_SKIP_WORDS = 8;
-static __NOINIT_ATTR uint32_t s_setup_skips[1 + SETUP_SKIP_WORDS];
+static constexpr uint32_t SETUP_SKIPS_MAGIC = 0x534B4E48;
+static constexpr size_t SETUP_SKIPS_MAX = 8;
+struct SetupSkips {
+  uint32_t magic;
+  uint32_t names[SETUP_SKIPS_MAX];
+  uint8_t reasons[SETUP_SKIPS_MAX];
+};
+static __NOINIT_ATTR SetupSkips s_setup_skips;
+#endif
+
+#ifdef USE_ESP32
+uint32_t Application::setup_name_(Component *component) {
+  return component->component_source_index_ == 0 ? 0 : fnv1_hash(LOG_STR_ARG(component->get_component_log_str()));
+}
 #endif
 
 void Application::adopt_setup_crash() {
 #ifdef USE_ESP32
   const esp_reset_reason_t reason = esp_reset_reason();
-  if (reason == ESP_RST_POWERON || reason == ESP_RST_EXT) {
+  const uint32_t name = s_setup_marker[0] == SETUP_MARKER_MAGIC ? s_setup_marker[2] : 0;
+  if (reason == ESP_RST_POWERON || reason == ESP_RST_EXT || reason == ESP_RST_USB || reason == ESP_RST_JTAG) {
     s_setup_marker[0] = 0;
-    s_setup_skips[0] = 0;
+    s_setup_skips.magic = 0;
     return;
   }
-  if (s_setup_marker[0] != SETUP_MARKER_MAGIC)
+  if (name == 0)
     return;
-  if (reason != ESP_RST_PANIC && reason != ESP_RST_INT_WDT && reason != ESP_RST_TASK_WDT && reason != ESP_RST_WDT)
+  if (reason != ESP_RST_PANIC && reason != ESP_RST_INT_WDT && reason != ESP_RST_TASK_WDT && reason != ESP_RST_WDT) {
+    s_setup_marker[0] = 0;
     return;
-  const uint32_t source = s_setup_marker[2];
-  if (source == 0 || source >= SETUP_SKIP_WORDS * 32)
-    return;
-  if (s_setup_skips[0] != SETUP_SKIPS_MAGIC) {
-    for (size_t i = 1; i <= SETUP_SKIP_WORDS; i++)
-      s_setup_skips[i] = 0;
-    s_setup_skips[0] = SETUP_SKIPS_MAGIC;
   }
-  s_setup_skips[1 + source / 32] |= 1UL << (source % 32);
+  if (s_setup_skips.magic != SETUP_SKIPS_MAGIC) {
+    std::fill(std::begin(s_setup_skips.names), std::end(s_setup_skips.names), 0);
+    s_setup_skips.magic = SETUP_SKIPS_MAGIC;
+  }
+  for (size_t i = 0; i < SETUP_SKIPS_MAX; i++) {
+    if (s_setup_skips.names[i] != 0 && s_setup_skips.names[i] != name)
+      continue;
+    s_setup_skips.names[i] = name;
+    s_setup_skips.reasons[i] = static_cast<uint8_t>(reason);
+    return;
+  }
 #endif
 }
 
 void Application::clear_setup_skips() {
 #ifdef USE_ESP32
-  s_setup_skips[0] = 0;
+  s_setup_skips.magic = 0;
 #endif
 }
 
 bool Application::setup_left_out_(Component *component) {
 #ifdef USE_ESP32
-  const uint32_t source = component->component_source_index_;
-  if (s_setup_skips[0] != SETUP_SKIPS_MAGIC || source == 0 || source >= SETUP_SKIP_WORDS * 32 ||
-      (s_setup_skips[1 + source / 32] & (1UL << (source % 32))) == 0)
+  if (s_setup_skips.magic != SETUP_SKIPS_MAGIC)
     return false;
-  ESP_LOGE(TAG, "%s crashed during its setup: left out", LOG_STR_ARG(component->get_component_log_str()));
-  component->set_component_state_(COMPONENT_STATE_FAILED);
-  this->disable_component_loop_(component);
-  return true;
-#else
-  return false;
+  const uint32_t name = setup_name_(component);
+  if (name == 0)
+    return false;
+  for (size_t i = 0; i < SETUP_SKIPS_MAX; i++) {
+    if (s_setup_skips.names[i] != name)
+      continue;
+    ESP_LOGE(TAG, "%s crashed during its setup (reset reason %u): left out",
+             LOG_STR_ARG(component->get_component_log_str()), s_setup_skips.reasons[i]);
+    component->set_component_state_(COMPONENT_STATE_FAILED);
+    this->disable_component_loop_(component);
+    return true;
+  }
 #endif
+  return false;
 }
 
 void Application::register_component_impl_(Component *comp, bool has_loop) {
   if (has_loop) {
     comp->component_state_ |= COMPONENT_HAS_LOOP;
   }
+  if (this->components_.capacity() == 0)
+    this->components_.reserve(ESPHOME_COMPONENT_COUNT);
   this->components_.push_back(comp);
 }
 void Application::setup() {
@@ -130,48 +152,48 @@ void Application::setup() {
   // Initialize looping_components_ early so enable_pending_loops_() works during setup
   this->calculate_looping_components_();
 
-  for (uint32_t i = 0; i < this->components_.size(); i++) {
-    Component *component = this->components_[i];
-
-    this->setup_done_ = i;
+  if (this->coreinstall_owner_ != nullptr) {
+    this->setup_pass_(true);
+    if (this->coreinstall_pending_ != nullptr && this->coreinstall_pending_()) {
 #ifdef USE_ESP32
-    if (this->setup_left_out_(component))
-      continue;
-    s_setup_marker[0] = SETUP_MARKER_MAGIC;
-    s_setup_marker[1] = i;
-    s_setup_marker[2] = component->component_source_index_;
+      s_setup_marker[0] = 0;
 #endif
-    // Update loop_component_start_time_ before calling each component during setup
-    this->loop_component_start_time_ = MillisInternal::get();
-    component->call();
-    this->scheduler.process_to_add();
-    this->feed_wdt();
-    if (component->can_proceed())
-      continue;
-
-    // Force the status LED to blink WARNING while we wait for a slow
-    // component to come up. Cleared after setup() finishes if no real
-    // component has warning set.
-    this->app_state_ |= STATUS_LED_WARNING;
-
-    do {
-      // Service scheduler and process pending loop enables to handle GPIO
-      // interrupts during setup. During setup we always run the component
-      // phase (no loop_interval_ gate), so call both helpers unconditionally.
-      this->scheduler_tick_(MillisInternal::get());
-      {
-        ComponentPhaseGuard phase_guard{*this};
-
-        for (uint32_t j = 0; j <= i; j++) {
-          // Update loop_component_start_time_ right before calling each component
-          this->loop_component_start_time_ = MillisInternal::get();
-          this->components_[j]->call();
-          this->feed_wdt();
+      clear_setup_skips();
+      ESP_LOGI(TAG, "Waiting for the corepackages");
+      this->app_state_ |= STATUS_LED_WARNING;
+      do {
+        this->scheduler_tick_(MillisInternal::get());
+        {
+          ComponentPhaseGuard phase_guard{*this};
+          for (Component *part : this->coreinstall_parts_) {
+            if (part == nullptr || (part->get_component_state() & COMPONENT_STATE_MASK) == COMPONENT_STATE_CONSTRUCTION)
+              continue;
+            this->loop_component_start_time_ = MillisInternal::get();
+            part->call();
+            this->feed_wdt();
+          }
+          if ((this->coreinstall_owner_->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION) {
+            this->loop_component_start_time_ = MillisInternal::get();
+            this->coreinstall_owner_->call();
+            this->feed_wdt();
+          }
         }
-      }
-      yield();
-    } while (!component->can_proceed() && !component->is_failed());
+        yield();
+      } while (this->coreinstall_pending_());
+    }
+    if (this->coreinstall_start_ != nullptr) {
+#ifdef USE_ESP32
+      s_setup_marker[0] = 0;
+#endif
+      const size_t before = this->components_.size();
+      this->coreinstall_start_();
+      if (this->components_.size() != before)
+        this->core_components_added_();
+    }
   }
+  this->setup_pass_(false);
+  if (this->coreinstall_resume_ != nullptr)
+    this->coreinstall_resume_();
 
   // Setup is complete. Reconcile STATUS_LED_WARNING: the slow-setup path
   // above may have forced it on, and any status_clear_warning() calls
@@ -218,6 +240,108 @@ void Application::setup() {
   }
 }
 
+bool Application::coreinstall_part_(Component *component) const {
+  for (uint8_t i = 0; i < this->coreinstall_count_; i++) {
+    if (this->coreinstall_parts_[i] == component)
+      return true;
+  }
+  return component == this->coreinstall_owner_;
+}
+
+void Application::setup_pass_(bool parts_only) {
+  for (uint32_t i = 0; i < this->components_.size(); i++) {
+    Component *component = this->components_[i];
+    if (this->coreinstall_owner_ != nullptr) {
+      if (parts_only && !this->coreinstall_part_(component))
+        continue;
+      if ((component->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION)
+        continue;
+    }
+    this->setup_done_ = i;
+    this->setup_progressed_();
+#ifdef USE_ESP32
+    const bool owner = component == this->coreinstall_owner_;
+    if (!owner && this->setup_left_out_(component))
+      continue;
+    s_setup_marker[0] = owner ? SETUP_MARKER_KEEP : SETUP_MARKER_MAGIC;
+    s_setup_marker[1] = i;
+    s_setup_marker[2] = setup_name_(component);
+#endif
+    // Update loop_component_start_time_ before calling each component during setup
+    this->loop_component_start_time_ = MillisInternal::get();
+    component->call();
+    this->scheduler.process_to_add();
+    this->feed_wdt();
+    if (component->can_proceed())
+      continue;
+
+    // Force the status LED to blink WARNING while we wait for a slow
+    // component to come up. Cleared after setup() finishes if no real
+    // component has warning set.
+    this->app_state_ |= STATUS_LED_WARNING;
+
+    if (this->coreinstall_owner_ != nullptr) {
+      this->setup_hold_(component);
+      continue;
+    }
+
+    do {
+      // Service scheduler and process pending loop enables to handle GPIO
+      // interrupts during setup. During setup we always run the component
+      // phase (no loop_interval_ gate), so call both helpers unconditionally.
+      this->scheduler_tick_(MillisInternal::get());
+      {
+        ComponentPhaseGuard phase_guard{*this};
+
+        for (uint32_t j = 0; j <= i; j++) {
+          // Update loop_component_start_time_ right before calling each component
+          this->loop_component_start_time_ = MillisInternal::get();
+          this->components_[j]->call();
+          this->feed_wdt();
+        }
+      }
+      yield();
+    } while (!component->can_proceed() && !component->is_failed());
+  }
+}
+
+void Application::core_components_added_() {
+  insertion_sort_by_priority<decltype(this->components_.begin()), &Component::get_actual_setup_priority>(
+      this->components_.begin(), this->components_.end());
+  size_t looping = 0;
+  for (Component *component : this->components_)
+    looping += component->has_overridden_loop() ? 1 : 0;
+  if (looping > this->looping_components_.capacity()) {
+    Component **storage = RAMAllocator<Component *>(RAMAllocator<Component *>::ALLOC_INTERNAL).allocate(looping);
+    if (storage == nullptr) {
+      ESP_LOGE(TAG, "No internal RAM for the loop list of %u components", static_cast<unsigned>(looping));
+      return;
+    }
+    this->looping_components_.clear();
+    this->looping_components_.init(std::span<Component *>(storage, looping));
+  } else {
+    this->looping_components_.clear();
+  }
+  this->calculate_looping_components_();
+}
+
+void Application::setup_hold_(Component *component) {
+  do {
+    this->scheduler_tick_(MillisInternal::get());
+    {
+      ComponentPhaseGuard phase_guard{*this};
+      for (Component *other : this->components_) {
+        if ((other->get_component_state() & COMPONENT_STATE_MASK) == COMPONENT_STATE_CONSTRUCTION)
+          continue;
+        this->loop_component_start_time_ = MillisInternal::get();
+        other->call();
+        this->feed_wdt();
+      }
+    }
+    yield();
+  } while (!component->can_proceed() && !component->is_failed());
+}
+
 uint8_t Application::setup_percent() const {
   const size_t count = this->components_.size();
   if (count <= this->setup_first_)
@@ -256,9 +380,10 @@ void Application::setup_added_components(size_t first) {
       continue;
     s_setup_marker[0] = this->setup_skippable_ ? SETUP_MARKER_MAGIC : SETUP_MARKER_KEEP;
     s_setup_marker[1] = static_cast<uint32_t>(i);
-    s_setup_marker[2] = this->components_[i]->component_source_index_;
+    s_setup_marker[2] = setup_name_(this->components_[i]);
 #endif
     this->setup_done_ = static_cast<uint32_t>(i);
+    this->setup_progressed_();
     this->loop_component_start_time_ = MillisInternal::get();
     this->components_[i]->call();
     this->scheduler.process_to_add();
@@ -412,51 +537,84 @@ void Application::run_powerdown_hooks() {
 }
 
 void Application::teardown_components(uint32_t timeout_ms) {
-  const uint32_t start_time = MillisInternal::get();
-  const size_t num_components = this->components_.size();
+  uint32_t start_time = MillisInternal::get();
 
-  // Teardown algorithm
-  // ==================
-  // Each pass calls teardown() on every pending component, in reverse setup order (the opposite of the
-  // setup_priority order Application::setup() sorted them into), matching run_safe_shutdown_hooks() above.
-  // A component that returns true is done and its bit is cleared, so later passes skip it; one that returns
-  // false is called again on the next pass, after a 1 ms delay for its I/O. Passes repeat until every
-  // component is done or timeout_ms runs out.
-  //
-  // components_ does not change after setup, so one bit per component index tracks what is pending. This
-  // keeps the stack small while the teardown() callbacks run on top of it: a copy of the pointer list
-  // would cost 4 bytes per component.
-  //
-  // Example with 4 components A, B, C, D in setup order (each pass goes D, C, B, A):
-  //   Pass 1: D needs more time, C done, B needs more time, A done   pending: B, D
-  //   Pass 2: D done, B needs more time                              pending: B
-  //   Pass 3: B done                                                 pending: none
-  std::bitset<ESPHOME_COMPONENT_COUNT> pending;
-  pending.set();
+  std::vector<Component *> pending_components(this->components_.rbegin(), this->components_.rend());
+  size_t num_components = pending_components.size();
 
   uint32_t now = start_time;
   size_t pending_count = num_components;
+
+  // Teardown Algorithm
+  // ==================
+  // We iterate through pending components, calling teardown() on each.
+  // Components that return false (need more time) are copied forward
+  // in the array. Components that return true (finished) are skipped.
+  //
+  // The compaction happens in-place during iteration:
+  //   - still_pending tracks the write position (where to put next pending component)
+  //   - i tracks the read position (which component we're testing)
+  //   - When teardown() returns false, we copy component[i] to component[still_pending]
+  //   - When teardown() returns true, we just skip it (don't increment still_pending)
+  //
+  // Example with 4 components where B can teardown immediately:
+  //
+  // Start:
+  //   pending_components: [A, B, C, D]
+  //   pending_count: 4    ^----------^
+  //
+  // Iteration 1:
+  //   i=0: A needs more time → keep at pos 0 (no copy needed)
+  //   i=1: B finished → skip
+  //   i=2: C needs more time → copy to pos 1
+  //   i=3: D needs more time → copy to pos 2
+  //
+  // After iteration 1:
+  //   pending_components: [A, C, D | D]
+  //   pending_count: 3    ^--------^
+  //
+  // Iteration 2:
+  //   i=0: A finished → skip
+  //   i=1: C needs more time → copy to pos 0
+  //   i=2: D finished → skip
+  //
+  // After iteration 2:
+  //   pending_components: [C | C, D, D]  (positions 1-3 have old values)
+  //   pending_count: 1    ^--^
+
   while (pending_count > 0 && (now - start_time) < timeout_ms) {
+    // Feed watchdog during teardown to prevent triggering
     this->feed_wdt_with_time(now);
 
-    for (size_t i = num_components; i-- > 0;) {
-      if (pending[i] && this->components_[i]->teardown()) {
-        pending[i] = false;
-        --pending_count;
+    // Process components and compact the array, keeping only those still pending
+    size_t still_pending = 0;
+    for (size_t i = 0; i < pending_count; ++i) {
+      if (!pending_components[i]->teardown()) {
+        // Component still needs time, copy it forward
+        if (still_pending != i) {
+          pending_components[still_pending] = pending_components[i];
+        }
+        ++still_pending;
       }
+      // Component finished teardown, skip it (don't increment still_pending)
     }
+    pending_count = still_pending;
 
+    // Give some time for I/O operations if components are still pending
     if (pending_count > 0) {
       esphome::internal::wakeable_delay(1);
     }
+
+    // Update time for next iteration
     now = MillisInternal::get();
   }
 
-  // Connections are down by now, so these warnings only reach the serial log.
-  for (size_t i = num_components; i-- > 0;) {
-    if (pending[i]) {
+  if (pending_count > 0) {
+    // Note: At this point, connections are either disconnected or in a bad state,
+    // so this warning will only appear via serial rather than being transmitted to clients
+    for (size_t i = 0; i < pending_count; ++i) {
       ESP_LOGW(TAG, "%s did not complete teardown within %" PRIu32 " ms",
-               LOG_STR_ARG(this->components_[i]->get_component_log_str()), timeout_ms);
+               LOG_STR_ARG(pending_components[i]->get_component_log_str()), timeout_ms);
     }
   }
 }

@@ -147,16 +147,21 @@ class Application {
 // NOLINTBEGIN(bugprone-macro-parentheses)
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
   void register_##singular(type *obj) { \
-    if (this->plural##_.push_back(obj) && this->is_setup_complete()) \
-      this->entities_changed_callbacks_.call(); \
+    if (this->plural##_.push_back(obj) && this->is_setup_complete()) { \
+      this->entities_changed_(); \
+      this->entity_event_callbacks_.call(#singular, obj, true); \
+    } \
   } \
   void register_##singular(type *obj, const char *name, uint32_t object_id_hash, uint32_t entity_fields) { \
     obj->configure_entity_(name, object_id_hash, entity_fields); \
+    entity_settings_registered(obj); \
     this->register_##singular(obj); \
   } \
   void unregister_##singular(type *obj) { \
-    if (this->plural##_.remove(obj)) \
-      this->entities_changed_callbacks_.call(); \
+    if (this->plural##_.remove(obj)) { \
+      this->entities_changed_(); \
+      this->entity_event_callbacks_.call(#singular, obj, false); \
+    } \
   }
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
@@ -280,8 +285,19 @@ class Application {
     this->setup_from_ = from;
     this->setup_to_ = to;
     this->setup_first_ = first;
+    this->setup_progressed_();
   }
   uint8_t setup_percent() const;
+  void set_setup_progress_callback(void (*callback)(void *), void *arg) {
+    this->setup_progress_callback_ = callback;
+    this->setup_progress_arg_ = arg;
+  }
+  void setup_progressed_() {
+    if (this->setup_progress_callback_ != nullptr)
+      this->setup_progress_callback_(this->setup_progress_arg_);
+  }
+  void (*setup_progress_callback_)(void *){nullptr};
+  void *setup_progress_arg_{nullptr};
   uint8_t setup_from_{10};
   uint8_t setup_to_{90};
   size_t setup_first_{0};
@@ -292,9 +308,38 @@ class Application {
   static void adopt_setup_crash();
   static void clear_setup_skips();
   bool setup_left_out_(Component *component);
+#ifdef USE_ESP32
+  static uint32_t setup_name_(Component *component);
+#endif
   bool stop_setup_{false};
   bool setup_skippable_{true};
   int32_t setup_skip_{-1};
+
+  static constexpr uint8_t COREINSTALL_PARTS_MAX = 8;
+  void add_coreinstall_part(Component *component) {
+    if (component != nullptr && this->coreinstall_count_ < COREINSTALL_PARTS_MAX)
+      this->coreinstall_parts_[this->coreinstall_count_++] = component;
+  }
+  void set_coreinstall(Component *owner, bool (*pending)(), void (*resume)(), void (*start)()) {
+    this->coreinstall_owner_ = owner;
+    this->coreinstall_pending_ = pending;
+    this->coreinstall_resume_ = resume;
+    this->coreinstall_start_ = start;
+  }
+  void register_core_component(Component *comp, bool has_loop) { this->register_component_impl_(comp, has_loop); }
+  bool core_package_starting() const { return this->core_package_starting_; }
+  void set_core_package_starting(bool starting) { this->core_package_starting_ = starting; }
+  bool coreinstall_part_(Component *component) const;
+  void setup_pass_(bool parts_only);
+  void setup_hold_(Component *component);
+  void core_components_added_();
+  Component *coreinstall_parts_[COREINSTALL_PARTS_MAX]{};
+  Component *coreinstall_owner_{nullptr};
+  bool (*coreinstall_pending_)(){nullptr};
+  void (*coreinstall_resume_)(){nullptr};
+  void (*coreinstall_start_)(){nullptr};
+  bool core_package_starting_{false};
+  uint8_t coreinstall_count_{0};
 
   /// Minimum interval between real arch_feed_wdt() calls in Application::loop(); component loops and scheduler
   /// items still feed after every op. Set per platform by loop_wdt_limits_ms() in core/config.py.
@@ -377,10 +422,32 @@ class Application {
 
   void notify_entities_changed() {
     if (this->is_setup_complete())
-      this->entities_changed_callbacks_.call();
+      this->entities_changed_();
+  }
+  bool packages_busy() const { return this->packages_busy_; }
+  void set_packages_busy(bool busy) {
+    this->packages_busy_ = busy;
+    if (busy || !this->entities_dirty_)
+      return;
+    this->entities_dirty_ = false;
+    this->entities_changed_callbacks_.call();
   }
   template<typename F> void add_on_entities_changed_callback(F &&callback) {
     this->entities_changed_callbacks_.add(std::forward<F>(callback));
+  }
+  bool packages_loaded() const { return this->packages_loaded_; }
+  void set_packages_loaded(bool loaded) {
+    if (loaded == this->packages_loaded_)
+      return;
+    this->packages_loaded_ = loaded;
+    if (loaded)
+      this->packages_loaded_callbacks_.call();
+  }
+  template<typename F> void add_on_packages_loaded_callback(F &&callback) {
+    this->packages_loaded_callbacks_.add(std::forward<F>(callback));
+  }
+  template<typename F> void add_on_entity_event_callback(F &&callback) {
+    this->entity_event_callbacks_.add(std::forward<F>(callback));
   }
 
 // Helper macro for entity getter method declarations
@@ -614,14 +681,26 @@ class Application {
   // 1-byte members (grouped together to minimize padding)
   bool boot_dump_held_{false};
   bool boot_dump_pending_{false};
+  bool packages_loaded_{true};
+  bool packages_busy_{false};
+  bool entities_dirty_{false};
+  void entities_changed_() {
+    if (this->packages_busy_) {
+      this->entities_dirty_ = true;
+      return;
+    }
+    this->entities_changed_callbacks_.call();
+  }
   uint8_t app_state_{0};
   bool in_loop_{false};
   volatile bool has_pending_enable_loop_requests_{false};
 
   LazyCallbackManager<void()> entities_changed_callbacks_;
+  LazyCallbackManager<void()> packages_loaded_callbacks_;
+  LazyCallbackManager<void(const char *, EntityBase *, bool)> entity_event_callbacks_;
 
   // StaticVectors (largest members - contain actual array data inline)
-  StaticVector<Component *, ESPHOME_COMPONENT_COUNT> components_{};
+  std::vector<Component *> components_{};
 
 // Entity StaticVector fields (generated from entity_types.h)
 // NOLINTBEGIN(bugprone-macro-parentheses)

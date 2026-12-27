@@ -112,6 +112,17 @@ void RemoteReceiverBase::register_listener(RemoteReceiverListener *listener) {
     return;
   }
   this->listeners_.push_back(listener);
+  note_registration(&RemoteReceiverBase::undo_listener_, this, listener, nullptr);
+}
+
+void RemoteReceiverBase::undo_listener_(void *target, void *listener, void *) {
+  auto *self = static_cast<RemoteReceiverBase *>(target);
+  size_t kept = 0;
+  for (size_t i = 0; i < self->listeners_.size(); i++) {
+    if (self->listeners_[i] != listener)
+      self->listeners_[kept++] = self->listeners_[i];
+  }
+  self->listeners_.resize(kept);
 }
 #endif
 

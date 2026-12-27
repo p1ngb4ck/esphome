@@ -17,6 +17,7 @@ from esphome.const import (
     CONF_DISABLED_BY_DEFAULT,
     CONF_ENDPOINT,
     CONF_ENTITY_CATEGORY,
+    CONF_ENTITY_GROUP,
     CONF_ICON,
     CONF_ID,
     CONF_INTERNAL,
@@ -39,7 +40,7 @@ from esphome.core import (
     CORE,
     ID,
     CoroPriority,
-    app_lists,
+    EsphomeError,
     core_data_accessor,
     coroutine_with_priority,
 )
@@ -58,7 +59,7 @@ from esphome.cpp_generator import (
     get_variable,
     register_indexed_string,
 )
-from esphome.cpp_types import TEMPERATURE_UNITS
+from esphome.cpp_types import TEMPERATURE_UNITS, App
 import esphome.final_validate as fv
 from esphome.helpers import cpp_string_escape, fnv1_hash_name, sanitize, snake_case
 from esphome.loader import get_component, get_platform
@@ -261,6 +262,54 @@ _CATEGORY_CONFIGS = (
 )
 
 
+_KEY_ENTITY_GROUPS = "entity_groups"
+
+
+def _register_entity_group(var: MockObj, group: str) -> None:
+    groups = CORE.data.setdefault(_KEY_ENTITY_GROUPS, [])
+    if not groups:
+        CORE.add_job(_entity_groups_job)
+    groups.append((var, group))
+
+
+@coroutine_with_priority(CoroPriority.FINAL)
+async def _entity_groups_job() -> None:
+    from esphome.cpp_generator import (
+        ArrayInitializer,
+        is_static_pointer,
+        shared_progmem_array,
+    )
+
+    groups = CORE.data[_KEY_ENTITY_GROUPS]
+    for var, group in groups:
+        if not is_static_pointer(var):
+            raise EsphomeError(
+                f"entity_group '{group}': the entity '{var}' has no address known at compile time"
+            )
+    table = shared_progmem_array(
+        "entity_groups_data",
+        cg.esphome_ns.struct("EntityGroupEntry"),
+        ArrayInitializer(
+            *(ArrayInitializer(var, group) for var, group in groups), multiline=True
+        ),
+        share=False,
+        constexpr=False,
+    )
+    from esphome.components.package_manager.build import package_pass
+
+    if not package_pass():
+        add(cg.esphome_ns.set_entity_groups(table, len(groups)))
+        return
+    list_type = cg.esphome_ns.struct("EntityGroupList")
+    node = cg.unique_global_id("entity_groups_list", list_type)
+    CORE.add_global_after_includes(
+        RawStatement(
+            f"static {list_type} {node}[1]{{{{{table}, {len(groups)}, nullptr}}}};"
+        )
+    )
+    add(cg.esphome_ns.add_entity_groups(MockObj(node)))
+
+
 @coroutine_with_priority(CoroPriority.FINAL)
 async def _generate_tables_job() -> None:
     """Generate all entity string table C++ code as a FINAL-priority job.
@@ -409,8 +458,7 @@ def finalize_entity_strings(var: MockObj, config: ConfigType) -> None:
     # Build inline comment describing the packed flags for readability
     comment = _describe_packed_flags(config, entity_category)
     if (app_list := config.get(_KEY_APP_LIST)) is not None:
-        app_lists.add_entity(app_list, var)
-        expr = getattr(_APPLICATION, f"configure_{app_list}")(
+        expr = getattr(App, f"register_{app_list}")(
             var, entity_name, entity_key, packed
         )
     else:
@@ -506,6 +554,8 @@ async def _setup_entity_impl(var: MockObj, config: ConfigType, platform: str) ->
     config[_KEY_DISABLED_BY_DEFAULT] = int(config[CONF_DISABLED_BY_DEFAULT])
     if CONF_INTERNAL in config:
         config[_KEY_INTERNAL] = int(config[CONF_INTERNAL])
+    if CONF_ENTITY_GROUP in config:
+        _register_entity_group(var, config[CONF_ENTITY_GROUP])
     icon_idx = 0
     if CONF_ICON in config:
         # Add USE_ENTITY_ICON define when icons are used
@@ -1269,6 +1319,11 @@ async def setup_entity_integrations(var: MockObj, config: ConfigType) -> MockObj
     """
     mqtt_ = None
     if (mqtt_id := config.get(CONF_MQTT_ID)) is not None:
+        from esphome.components.package_manager.build import core_has
+
+        if not core_has("mqtt"):
+            mqtt_id = None
+    if mqtt_id is not None:
         from esphome.components import mqtt
 
         mqtt_ = cg.new_Pvariable(mqtt_id, var)

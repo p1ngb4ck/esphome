@@ -8,21 +8,34 @@ import time
 from typing import Any
 import zlib
 
-from esphome.components.esp32 import MBEDTLS_TLS_ROLE_OPTIONS, MbedtlsSdkconfigData, get_esp32_variant
+from esphome.components.esp32 import (
+    MBEDTLS_TLS_ROLE_OPTIONS,
+    MbedtlsSdkconfigData,
+    get_esp32_variant,
+    get_excluded_builtin_components,
+    include_builtin_idf_component,
+    request_bluetooth,
+    require_certificate_bundle,
+    require_full_certificate_bundle,
+)
 from esphome.components.esp32.const import (
+    KEY_CERT_BUNDLE,
     KEY_COMPONENTS,
     KEY_ESP32,
+    KEY_FULL_CERT_BUNDLE,
     KEY_MBEDTLS_SDKCONFIG,
+    KEY_NETWORK_SDKCONFIG,
     KEY_SDKCONFIG_OPTIONS,
 )
 from esphome.const import KEY_CORE, KEY_FRAMEWORK_VERSION, __version__
-from esphome.core import CORE
+from esphome.core import CORE, Library
 from esphome.core.entity_helpers import _get_pool
 import esphome.codegen as cg
 
 from . import cpp
 
 CORE_FILE = "core.json"
+ABI_SOURCE = "component_as_lib_abi.c"
 NUMBERED = re.compile(r"_\d+$")
 KEY_COMPILE_STAMP = "package_manager_compile_stamp"
 
@@ -39,6 +52,9 @@ def module_abi_version() -> int:
 
 def define_lines() -> list[str]:
     return sorted(define.as_macro for define in CORE.defines)
+
+
+PACKAGE_DISABLED_OPTIONS = ("CONFIG_CAM_CTLR_", "CONFIG_ESP_VIDEO_", "CONFIG_LV_BUILD_", "CONFIG_ESP_HOSTED_")
 
 
 def sdkconfig_raw() -> dict[str, Any]:
@@ -72,12 +88,44 @@ def mbedtls_requirements() -> list[str]:
     return sorted(names)
 
 
+def bluetooth_requested() -> bool:
+    data = CORE.data[KEY_ESP32].get(KEY_NETWORK_SDKCONFIG)
+    return data is not None and data.bluetooth is True
+
+
+def cert_bundle_requirements() -> list[str]:
+    data = CORE.data[KEY_ESP32]
+    return [key for key in (KEY_CERT_BUNDLE, KEY_FULL_CERT_BUNDLE) if data.get(key) is True]
+
+
 def properties() -> dict[str, Any]:
     return {
-        "sdkconfig": {key: value for key, value in sdkconfig_raw().items() if value is not False},
+        "sdkconfig": {
+            key: value
+            for key, value in sdkconfig_raw().items()
+            if value is not False or key.startswith(PACKAGE_DISABLED_OPTIONS)
+        },
         "idf_components": idf_component_entries(),
+        "excluded_builtin": get_excluded_builtin_components(),
         "mbedtls": mbedtls_requirements(),
+        "cert_bundle": cert_bundle_requirements(),
+        "bluetooth": bluetooth_requested(),
+        "cxx_build_flags": sorted(CORE.cxx_build_flags),
+        "build_flags": sorted(CORE.build_flags),
+        "defines": sorted({define.name for define in CORE.defines}),
+        "libraries": sorted(list(library.as_tuple) for library in CORE.platformio_libraries.values()),
     }
+
+
+def _core_package_defines() -> set[str]:
+    from esphome import loader
+
+    names: set[str] = set()
+    for domain in CORE.loaded_integrations:
+        manifest = loader.get_component(domain)
+        if manifest is not None:
+            names.update(getattr(manifest.module, "PACKAGE_CORE_DEFINES", ()))
+    return names
 
 
 def apply_properties(wanted: dict[str, Any]) -> list[str]:
@@ -104,6 +152,28 @@ def apply_properties(wanted: dict[str, Any]) -> list[str]:
             override_path=entry.get("override_path"),
         )
         applied.append(name)
+    if wanted.get("excluded_builtin"):
+        package_excluded = set(wanted["excluded_builtin"])
+        for name in get_excluded_builtin_components():
+            if name not in package_excluded:
+                include_builtin_idf_component(name)
+                applied.append(name)
+    for flag in wanted.get("cxx_build_flags", []):
+        if flag not in CORE.cxx_build_flags:
+            CORE.cxx_build_flags.add(flag)
+            applied.append(flag)
+    for flag in wanted.get("build_flags", []):
+        if flag not in CORE.build_flags:
+            CORE.add_build_flag(flag)
+            applied.append(flag)
+    for name, version, repository in wanted.get("libraries", []):
+        if name.split("/")[-1] not in CORE.platformio_libraries:
+            CORE.add_library(Library(name, version, repository))
+            applied.append(name)
+    present ={define.name for define in CORE.defines}
+    for name in sorted(set(wanted.get("defines", [])) & _core_package_defines() - present):
+        cg.add_define(name)
+        applied.append(name)
     data = CORE.data[KEY_ESP32].setdefault(KEY_MBEDTLS_SDKCONFIG, MbedtlsSdkconfigData())
     for name in wanted.get("mbedtls", []):
         attribute, _, option = name.partition(":")
@@ -114,6 +184,16 @@ def apply_properties(wanted: dict[str, Any]) -> list[str]:
         elif value is False:
             setattr(data, attribute, True)
             applied.append(name)
+    bundle = wanted.get("cert_bundle", [])
+    if KEY_FULL_CERT_BUNDLE in bundle and CORE.data[KEY_ESP32].get(KEY_FULL_CERT_BUNDLE) is not True:
+        require_full_certificate_bundle()
+        applied.append(KEY_FULL_CERT_BUNDLE)
+    elif KEY_CERT_BUNDLE in bundle and CORE.data[KEY_ESP32].get(KEY_CERT_BUNDLE) is not True:
+        require_certificate_bundle()
+        applied.append(KEY_CERT_BUNDLE)
+    if wanted.get("bluetooth") and not bluetooth_requested():
+        request_bluetooth()
+        applied.append("bluetooth")
     return applied
 
 
@@ -189,17 +269,22 @@ def manifest(ids: dict[str, str]) -> dict[str, Any]:
     return info
 
 
-def emit(ids: dict[str, str]) -> int:
-    abi = abi_id(define_lines(), sdkconfig_options())
-    lines = [f'extern "C" __attribute__((used)) const uint32_t component_as_lib_abi_id = {abi}u;']
+def emit(ids: dict[str, str], counts: list[str] | None = None) -> int:
+    abi = abi_id([*define_lines(), *(counts or [])], sdkconfig_options())
+    directory = Path(CORE.relative_build_path("component_libs"))
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / ABI_SOURCE
+    text = f"#include <stdint.h>\n__attribute__((used)) const uint32_t component_as_lib_abi_id = {abi}u;\n"
+    if not source.is_file() or source.read_text(encoding="utf-8") != text:
+        source.write_text(text, encoding="utf-8")
     if ids:
         entries = ",\n".join(
             f'    {{"{name}", (void *) &{name}, {type_hash(text)}u}}' for name, text in sorted(ids.items())
         )
-        lines.append(f"static const esphome::package_manager::IdEntry ESPHOME_CORE_IDS[] = {{\n{entries}\n}};")
-        lines.append(
+        lines = [
+            f"static const esphome::package_manager::IdEntry ESPHOME_CORE_IDS[] = {{\n{entries}\n}};",
             "static const bool ESPHOME_CORE_IDS_SET = "
-            f"(esphome::package_manager::set_core_ids(ESPHOME_CORE_IDS, {len(ids)}), true);"
-        )
-    cg.add_global(cg.RawStatement("\n".join(lines)))
+            f"(esphome::package_manager::set_core_ids(ESPHOME_CORE_IDS, {len(ids)}), true);",
+        ]
+        cg.add_global(cg.RawStatement("\n".join(lines)))
     return abi

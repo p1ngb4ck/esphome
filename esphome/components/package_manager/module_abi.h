@@ -47,16 +47,22 @@ typedef uint32_t (*module_init_fn)(const module_host_api_t *host);
 typedef void (*module_loop_fn)(void);
 typedef void (*module_deinit_fn)(void);
 typedef uint32_t (*module_stop_fn)(void);
+typedef uint32_t (*module_ready_fn)(void);
+typedef uint32_t (*module_option_fn)(const char *key);
 typedef int (*module_add_fn)(int a, int b);
 typedef int (*module_ctor_ran_fn)(void);
+typedef uint32_t (*module_components_fn)(void ***list);
 
 // The canonical exported names, so host and module never disagree on the strings.
 #define MODULE_SYM_INIT "module_init"
 #define MODULE_SYM_LOOP "module_loop"
 #define MODULE_SYM_DEINIT "module_deinit"
 #define MODULE_SYM_STOP "module_stop"
+#define MODULE_SYM_READY "module_ready"
+#define MODULE_SYM_OPTION "module_option"
 #define MODULE_SYM_ADD "module_add"
 #define MODULE_SYM_CTOR_RAN "module_ctor_ran"
+#define MODULE_SYM_COMPONENTS "module_components"
 
 #ifdef __cplusplus
 }

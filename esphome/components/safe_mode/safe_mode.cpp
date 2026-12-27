@@ -8,6 +8,10 @@
 #endif
 #include "esphome/core/util.h"
 
+#ifdef USE_SAFE_MODE_WAIT_USB
+#include "esphome/components/storage/storage.h"
+#endif
+
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -28,7 +32,25 @@ namespace esphome::safe_mode {
 ESPHOME_LOG_TAG(TAG, "safe_mode");
 
 #ifdef USE_SAFE_MODE_SPLIT
+SafeModeComponent *global_safe_mode_component{nullptr};
 bool global_safe_mode_active{false};
+uint8_t global_safe_level{LEVEL_CORE};
+void (*recovery_setup)(){nullptr};
+void (*rescue_setup)(){nullptr};
+void (*normal_setup)(){nullptr};
+static const char *const LEVEL_NAMES[] = {"", "core", "recovery", "normal"};
+#endif
+#if defined(USE_SAFE_MODE_SPLIT) && defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
+}
+namespace esphome::package_manager {
+bool go_safe();
+void go_normal();
+void hold_kept();
+const char *safe_refusal();
+bool safe_after_load();
+bool core_ready();
+}
+namespace esphome::safe_mode {
 #endif
 
 #if defined(USE_ESP32) && defined(USE_OTA_ROLLBACK) && !defined(USE_OTA_PARTITIONS)
@@ -83,7 +105,11 @@ void SafeModeComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Bootloader rollback: %s", state_str);
 #endif
 
-  if (this->safe_mode_rtc_value_ > 1 && this->safe_mode_rtc_value_ != SafeModeComponent::ENTER_SAFE_MODE_MAGIC) {
+#ifdef USE_SAFE_MODE_SPLIT
+  ESP_LOGCONFIG(TAG, "  Tier: %s of %s", LEVEL_NAMES[global_safe_level], LEVEL_NAMES[this->target_level_]);
+#endif
+  if (this->safe_mode_rtc_value_ > 1 && this->safe_mode_rtc_value_ != SafeModeComponent::ENTER_SAFE_MODE_MAGIC &&
+      (this->safe_mode_rtc_value_ & 0xFF000000) != TIER_TAG) {
     auto remaining_restarts = this->safe_mode_num_attempts_ - this->safe_mode_rtc_value_;
     if (remaining_restarts) {
       ESP_LOGW(TAG, "Last reset too quick; invoke in %" PRIu32 " restarts", remaining_restarts);
@@ -143,7 +169,22 @@ void SafeModeComponent::confirm_app_image_() {
 #endif
 
 void SafeModeComponent::mark_successful() {
+#ifdef USE_SAFE_MODE_SPLIT
+  if (this->target_level_ == LEVEL_NORMAL && global_safe_level == LEVEL_NORMAL) {
+    this->clean_rtc();
+    Application::clear_setup_skips();
+  } else if (this->package_starts_ != 0 && !this->packages_held_) {
+    uint32_t val = this->read_rtc_();
+    if ((val & 0xFF000000) == TIER_TAG && (val & TIER_CAPPED) != 0) {
+      this->package_starts_ = 0;
+      val &= ~static_cast<uint32_t>(0xF0);
+      if (!this->rtc_.save(&val))
+        ESP_LOGE(TAG, "Failed to clear boot loop counter");
+    }
+  }
+#else
   this->clean_rtc();
+#endif
   this->boot_successful_ = true;
 #ifdef USE_OTA_ROLLBACK
   this->confirm_app_image_();
@@ -153,6 +194,34 @@ void SafeModeComponent::mark_successful() {
 }
 
 void SafeModeComponent::loop() {
+#ifdef USE_SAFE_MODE_SPLIT
+  if (this->suspending_) {
+    if (!this->suspend_pass_())
+      return;
+    this->suspending_ = false;
+    this->finish_stop_();
+    if (this->boot_successful_) {
+      this->disable_loop();
+      return;
+    }
+  }
+  if (global_safe_level < this->target_level_) {
+#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
+    if (!package_manager::core_ready())
+      return;
+#endif
+#ifdef USE_SAFE_MODE_WAIT_USB
+    if (global_safe_level + 1 == LEVEL_NORMAL && !this->wait_done_) {
+      if (!this->wait_armed_)
+        this->wait_arm_();
+      return;
+    }
+#endif
+    this->bring_up_(global_safe_level + 1);
+    this->safe_mode_start_time_ = App.get_loop_component_start_time();
+    return;
+  }
+#endif
   if (!this->boot_successful_ &&
       (App.get_loop_component_start_time() - this->safe_mode_start_time_) > this->safe_mode_boot_is_good_after_) {
     // successful boot, reset counter
@@ -180,12 +249,262 @@ bool SafeModeComponent::get_safe_mode_pending() {
 }
 
 void SafeModeComponent::leave_safe_mode() {
+#ifdef USE_SAFE_MODE_SPLIT
+  this->go_normal();
+  return;
+#endif
   ESP_LOGI(TAG, "Restarting without safe mode");
   this->clean_rtc();
   App.safe_reboot();
 }
 
+#ifdef USE_SAFE_MODE_SPLIT
+void SafeModeComponent::bring_up_(uint8_t level) {
+  const uint32_t failed = level == this->failed_tier_ ? this->failed_starts_ : 0;
+  this->write_rtc_(TIER_TAG | TIER_BRINGING | (failed << 4) | level);
+  ESP_LOGI(TAG, "Starting the %s tier", LEVEL_NAMES[level]);
+  const size_t first = App.component_count();
+  if (level == LEVEL_RECOVERY) {
+    App.set_setup_range(30, 50, first);
+  } else {
+    App.set_setup_range(55, 60, first);
+  }
+  if (level == LEVEL_RECOVERY) {
+    if (recovery_setup != nullptr)
+      recovery_setup();
+    if (this->target_level_ == LEVEL_RECOVERY && rescue_setup != nullptr)
+      rescue_setup();
+  } else if (level == LEVEL_NORMAL && normal_setup != nullptr) {
+    normal_setup();
+  }
+  this->bringing_up_ = true;
+  App.set_setup_skippable(level != LEVEL_NORMAL);
+  App.setup_added_components(first);
+  this->bringing_up_ = false;
+  global_safe_level = level;
+  global_safe_mode_active = level < LEVEL_NORMAL;
+  if (this->safe_requested_) {
+    this->safe_requested_ = false;
+    this->setup_cut_ = true;
+    if (level == LEVEL_NORMAL) {
+      this->switch_to_safe_mode();
+      return;
+    }
+    this->target_level_ = level;
+  }
+  bool capped = false;
+#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
+  if (level == this->target_level_ && level == LEVEL_RECOVERY) {
+    if (this->package_starts_ >= this->safe_mode_num_attempts_ || this->package_starts_ >= 0x0F) {
+      this->packages_held_ = true;
+      ESP_LOGE(TAG, "Safe mode did not stay up %u times with its packages: they are not started",
+               this->package_starts_);
+      package_manager::hold_kept();
+    } else {
+      this->package_starts_++;
+      this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | level);
+      capped = true;
+    }
+  }
+  if (level == LEVEL_NORMAL || (level == this->target_level_ && level == LEVEL_RECOVERY))
+    package_manager::go_normal();
+  if (level == this->target_level_ && level < LEVEL_NORMAL)
+    App.release_boot_dump();
+#else
+  if (level == this->target_level_)
+    App.release_boot_dump();
+#endif
+  if (level == this->target_level_ && level < LEVEL_NORMAL) {
+    if (!capped)
+      this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | level);
+    this->status_set_error();
+    ESP_LOGW(TAG, "SAFE MODE IS ACTIVE: %s tier", LEVEL_NAMES[level]);
+#ifdef USE_SAFE_MODE_CALLBACK
+    this->safe_mode_callback_.call();
+#endif
+  }
+}
+
+#ifdef USE_SAFE_MODE_WAIT_USB
+static constexpr uint32_t WAIT_TIMER_ID = 1;
+static constexpr uint8_t WAIT_PERCENT = 50;
+
+void SafeModeComponent::wait_arm_() {
+  this->wait_armed_ = true;
+  App.set_setup_range(WAIT_PERCENT, WAIT_PERCENT, App.component_count());
+  this->set_timeout(WAIT_TIMER_ID, this->wait_timeout_ms_, [this]() {
+    ESP_LOGW(TAG, "USB not settled in time, starting the normal tier");
+    this->wait_done_ = true;
+  });
+  if (storage::global_storage_registry != nullptr)
+    storage::global_storage_registry->add_on_scans_done_callback([this]() { this->wait_check_(); });
+  this->wait_check_();
+}
+
+void SafeModeComponent::wait_check_() {
+  if (!this->wait_armed_ || this->wait_done_)
+    return;
+  if (storage::global_storage_registry != nullptr && !storage::global_storage_registry->removable_scans_done())
+    return;
+  this->cancel_timeout(WAIT_TIMER_ID);
+  ESP_LOGI(TAG, "USB settled");
+  this->wait_done_ = true;
+}
+#endif
+
+void SafeModeComponent::enter_recovery() { this->switch_to_safe_mode(); }
+
+void SafeModeComponent::packages_stopped() {
+  this->packages_left_ = false;
+  this->finish_stop_();
+}
+
+void SafeModeComponent::finish_stop_() {
+  if (!this->stopping_ || this->packages_left_ || this->suspending_)
+    return;
+  this->stopping_ = false;
+  ESP_LOGI(TAG, "Safe mode reached");
+  this->safe_ready_callback_.call();
+}
+
+bool SafeModeComponent::suspend_pass_() {
+  bool done = true;
+  for (size_t i = this->normal_only_.size(); i > 0; i--) {
+    Component *component = this->normal_only_[i - 1];
+    if (component->safe_mode_suspend()) {
+      component->disable_loop();
+    } else {
+      done = false;
+    }
+  }
+  return done;
+}
+
+bool SafeModeComponent::switch_to_safe_mode() {
+  if (this->bringing_up_) {
+    this->safe_requested_ = true;
+    App.stop_setup();
+    return true;
+  }
+  if (this->target_level_ == LEVEL_RECOVERY && global_safe_level >= LEVEL_RECOVERY)
+    return true;
+#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
+  if (global_safe_level == LEVEL_NORMAL) {
+    this->refusal_ = package_manager::safe_refusal();
+    if (this->refusal_ != nullptr)
+      return false;
+    if (package_manager::safe_after_load())
+      return true;
+  }
+#endif
+  this->target_level_ = LEVEL_RECOVERY;
+  if (global_safe_level < LEVEL_RECOVERY) {
+    this->bring_up_(LEVEL_RECOVERY);
+    return true;
+  }
+  if (global_safe_level == LEVEL_RECOVERY) {
+#ifdef USE_SAFE_MODE_WAIT_USB
+    this->wait_done_ = true;
+#endif
+    this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | LEVEL_RECOVERY);
+    if (!this->rescue_up_) {
+      this->rescue_up_ = true;
+      const size_t first = App.component_count();
+      if (rescue_setup != nullptr)
+        rescue_setup();
+      App.setup_added_components(first);
+    }
+    this->status_set_error();
+    ESP_LOGW(TAG, "SAFE MODE IS ACTIVE: %s tier", LEVEL_NAMES[LEVEL_RECOVERY]);
+#ifdef USE_SAFE_MODE_CALLBACK
+    this->safe_mode_callback_.call();
+#endif
+    return true;
+  }
+  ESP_LOGI(TAG, "Safe mode: %u components paused", static_cast<unsigned>(this->normal_only_.size()));
+  this->stopping_ = true;
+  this->suspending_ = !this->suspend_pass_();
+  if (this->suspending_)
+    this->enable_loop();
+  this->paused_ = true;
+#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
+  this->packages_left_ = !package_manager::go_safe();
+#else
+  this->packages_left_ = false;
+#endif
+  global_safe_level = LEVEL_RECOVERY;
+  global_safe_mode_active = true;
+  if (!this->rescue_up_) {
+    this->rescue_up_ = true;
+    const size_t first = App.component_count();
+    if (rescue_setup != nullptr)
+      rescue_setup();
+    App.setup_added_components(first);
+  }
+  this->status_set_error();
+#ifdef USE_SAFE_MODE_CALLBACK
+  this->safe_mode_callback_.call();
+#endif
+  this->finish_stop_();
+  return true;
+}
+
+void SafeModeComponent::go_normal() {
+  if (global_safe_level == LEVEL_NORMAL)
+    return;
+  if (this->setup_cut_) {
+    ESP_LOGI(TAG, "Restarting without safe mode");
+    this->clean_rtc();
+    App.safe_reboot();
+    return;
+  }
+  if (this->target_level_ == LEVEL_RECOVERY && global_safe_level >= LEVEL_RECOVERY)
+    this->rescue_up_ = true;
+  this->target_level_ = LEVEL_NORMAL;
+  if (this->paused_) {
+    for (Component *c : this->normal_only_) {
+      c->enable_loop();
+      c->safe_mode_resume();
+    }
+    this->paused_ = false;
+    this->stopping_ = false;
+    this->packages_left_ = false;
+    this->suspending_ = false;
+    global_safe_level = LEVEL_NORMAL;
+    global_safe_mode_active = false;
+#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
+    package_manager::go_normal();
+#endif
+  } else {
+    while (global_safe_level < LEVEL_NORMAL)
+      this->bring_up_(global_safe_level + 1);
+  }
+  this->status_clear_error();
+  ESP_LOGI(TAG, "Normal mode");
+#ifdef USE_SAFE_MODE_CALLBACK
+  this->normal_mode_callback_.call();
+#endif
+}
+#endif
+
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+void SafeModeComponent::setup() {
+  if (!global_safe_mode_active)
+    ota::get_global_ota_callback()->add_global_state_listener(this);
+}
+
+void SafeModeComponent::on_ota_global_state(ota::OTAState state, float progress, uint8_t error,
+                                            ota::OTAComponent *component) {
+  if (state == ota::OTA_STARTED && global_safe_level == LEVEL_NORMAL)
+    this->switch_to_safe_mode();
+}
+#endif
+
 void SafeModeComponent::restart_in_safe_mode() {
+#ifdef USE_SAFE_MODE_SPLIT
+  this->switch_to_safe_mode();
+  return;
+#endif
   ESP_LOGI(TAG, "Restarting in safe mode");
   this->set_safe_mode_pending(true);
   App.safe_reboot();
@@ -193,6 +512,12 @@ void SafeModeComponent::restart_in_safe_mode() {
 
 bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t enable_time, uint32_t boot_is_good_after,
                                                bool in_flash) {
+#ifdef USE_SAFE_MODE_SPLIT
+  global_safe_mode_component = this;
+  Application::adopt_setup_crash();
+  App.set_setup_range(10, 30, 0);
+  App.hold_boot_dump();
+#endif
   this->safe_mode_start_time_ = millis();
   this->safe_mode_enable_time_ = enable_time;
   this->safe_mode_boot_is_good_after_ = boot_is_good_after;
@@ -217,6 +542,49 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
   this->safe_mode_rtc_value_ = rtc_val;
 
   bool is_manual = rtc_val == SafeModeComponent::ENTER_SAFE_MODE_MAGIC;
+
+#ifdef USE_SAFE_MODE_SPLIT
+  uint8_t target = LEVEL_NORMAL;
+  if (is_manual) {
+    target = LEVEL_RECOVERY;
+    this->clean_rtc();
+    ESP_LOGI(TAG, "Manual mode: up to the recovery tier");
+  } else if ((rtc_val & 0xFF000000) == TIER_TAG) {
+    const uint8_t tier = static_cast<uint8_t>(rtc_val & 0x0F);
+    if (rtc_val & TIER_BRINGING) {
+      const uint8_t failed = static_cast<uint8_t>(((rtc_val >> 4) & 0x0F) + 1);
+      if (failed >= num_attempts || failed > 0x0F) {
+        target = tier > LEVEL_CORE ? tier - 1 : LEVEL_CORE;
+        ESP_LOGE(TAG, "The %s tier failed to start %u times: staying at the %s tier", LEVEL_NAMES[tier < 4 ? tier : 0],
+                 failed, LEVEL_NAMES[target]);
+      } else {
+        this->failed_tier_ = tier;
+        this->failed_starts_ = failed;
+        if (tier == LEVEL_RECOVERY)
+          App.set_setup_skip(Application::last_setup_index());
+        ESP_LOGW(TAG, "The %s tier failed to start (%u of %u)", LEVEL_NAMES[tier < 4 ? tier : 0], failed,
+                 num_attempts);
+      }
+    } else {
+      target = tier >= LEVEL_CORE && tier < LEVEL_NORMAL ? tier : LEVEL_NORMAL;
+      if (target == LEVEL_RECOVERY)
+        this->package_starts_ = static_cast<uint8_t>((rtc_val >> 4) & 0x0F);
+    }
+    if (target < LEVEL_NORMAL)
+      this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | target);
+  }
+  this->target_level_ = target;
+  global_safe_level = LEVEL_CORE;
+  global_safe_mode_active = target < LEVEL_NORMAL;
+  if (target == LEVEL_CORE) {
+    this->status_set_error();
+    ESP_LOGW(TAG, "SAFE MODE IS ACTIVE: core tier");
+#ifdef USE_SAFE_MODE_CALLBACK
+    this->safe_mode_callback_.call();
+#endif
+  }
+  return global_safe_mode_active;
+#endif
 
   if (is_manual) {
     ESP_LOGI(TAG, "Manual mode");
@@ -313,6 +681,9 @@ void SafeModeComponent::clean_rtc() {
 }
 
 void SafeModeComponent::on_safe_shutdown() {
+#ifdef USE_SAFE_MODE_SPLIT
+  Application::clear_setup_skips();
+#endif
   if (this->read_rtc_() != SafeModeComponent::ENTER_SAFE_MODE_MAGIC)
     this->clean_rtc();
 #if defined(USE_OTA_ROLLBACK) && defined(USE_SAFE_MODE_BOOT_IS_GOOD_ON_SHUTDOWN)

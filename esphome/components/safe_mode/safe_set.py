@@ -8,7 +8,7 @@ from esphome.config_helpers import defined_in
 from esphome.const import CONF_API, CONF_ID, CONF_PLATFORM, CONF_TRIGGER_ID
 from esphome.core import ID, Lambda
 
-BASE_COMPONENTS = {
+CORE_COMPONENTS = {
     "esphome",
     "esp32",
     "psram",
@@ -20,15 +20,24 @@ BASE_COMPONENTS = {
     "api",
     "ota",
     "safe_mode",
-    "http_request",
     "preferences",
+    "external_components",
+    "improv_serial",
+    "mdns",
+    "package_manager",
+}
+RECOVERY_COMPONENTS = CORE_COMPONENTS | {
+    "http_request",
     "storage",
     "store_yaml",
-    "external_components",
     "display",
     "touchscreen",
     "lvgl",
 }
+CLASS_CORE = 0
+CLASS_NORMAL = 1
+CLASS_RESCUE = 2
+CLASS_RECOVERY = 3
 
 LVGL = "lvgl"
 LVGL_LISTS = ("pages", "msgboxes", "animations")
@@ -50,6 +59,8 @@ class SafeSet:
         self.includes = includes
         self.units: dict[Any, Any] = {}
         self.kept: set[Any] = set()
+        self.core: set[Any] = set()
+        self.core_automations: set[str] = set()
         self.automations: set[str] = set()
         self.rescue: set[Any] = set()
         self.rescue_automations: set[str] = set()
@@ -71,10 +82,6 @@ class SafeSet:
         elif isinstance(value, Lambda):
             referenced.update(str(i.id) for i in value.requires_ids)
         elif isinstance(value, dict):
-            if AUTOMATION_ID in value and nested and not automations:
-                if not self.in_include(value):
-                    return
-                automations = True
             for key, item in value.items():
                 if _automation_key(domain, key) and not automations:
                     for entry in item if isinstance(item, list) else [item]:
@@ -86,27 +93,29 @@ class SafeSet:
             for item in value:
                 self.walk(domain, item, declared, referenced, automations, nested)
 
-    def uses_safe_only(self, domain: str, value: Any) -> bool:
+    def uses_only(self, domain: str, value: Any, kept: set[Any]) -> bool:
         declared: set[str] = set()
         referenced: set[str] = set()
         self.walk(domain, value, declared, referenced, True)
-        return all(self.declares.get(name) in self.kept for name in referenced - declared if name in self.declares)
+        return all(self.declares.get(name) in kept for name in referenced - declared if name in self.declares)
 
-    def mark_automations(self, domain: str, value: Any, inside: bool, top: bool = True) -> None:
+    def mark_automations(self, domain: str, value: Any, inside: bool, kept: set[Any], into: set[str],
+                         rescue: bool, top: bool = True) -> None:
         if isinstance(value, dict):
             if AUTOMATION_ID in value:
-                if self.in_include(value):
+                if rescue and self.in_include(value):
                     inside = True
                     self.rescue_automations.add(str(value[AUTOMATION_ID]))
                 elif not top or not inside:
-                    inside = self.uses_safe_only(domain, value)
+                    inside = self.uses_only(domain, value, kept)
                 if inside:
-                    self.automations.add(str(value[AUTOMATION_ID]))
+                    into.add(str(value[AUTOMATION_ID]))
             for key, item in value.items():
-                self.mark_automations(domain, item, inside and not _automation_key(domain, key), False)
+                self.mark_automations(domain, item, inside and not _automation_key(domain, key), kept, into, rescue,
+                                      False)
         elif isinstance(value, (list, tuple)):
             for item in value:
-                self.mark_automations(domain, item, inside, top)
+                self.mark_automations(domain, item, inside, kept, into, rescue, top)
 
 
 def _lvgl_parts(conf: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, Any]]]:
@@ -165,7 +174,26 @@ def _per_item(domain: str) -> bool:
     )
 
 
-def compute(config: dict[str, Any], keep_components: list[str], keep_ids: list[str], includes: set[str]) -> SafeSet:
+def _closure(safe: SafeSet, seeds: set[Any], references: dict[Any, set[str]]) -> set[Any]:
+    units = safe.units
+    kept = set(seeds)
+    pending = list(kept)
+    while pending:
+        unit = pending.pop()
+        needed = set()
+        for domain in _dependencies(unit[0], units[unit]):
+            needed.update(u for u in units if u[0] == domain and not isinstance(u[1], str))
+        if unit[0] in safe.joined:
+            needed.update(u for u in units if u[0] == unit[0])
+        needed.update(safe.declares[name] for name in references[unit] if name in safe.declares)
+        for other in needed - kept:
+            kept.add(other)
+            pending.append(other)
+    return kept
+
+
+def compute(config: dict[str, Any], core_components: list[str], keep_components: list[str], keep_ids: list[str],
+            includes: set[str], core_ids: list[str] | tuple[str, ...] = ()) -> SafeSet:
     safe = SafeSet(includes)
     units = safe.units
     for domain, value in config.items():
@@ -192,24 +220,20 @@ def compute(config: dict[str, Any], keep_components: list[str], keep_ids: list[s
             declares.setdefault(name, unit)
         references[unit] = referenced - declared
 
-    wanted = BASE_COMPONENTS | set(keep_components)
-    kept = {u for u in units if (u[0] in wanted and not isinstance(u[1], str)) or safe.in_include(units[u])}
+    core_wanted = CORE_COMPONENTS | set(core_components)
+    core_seeds = {u for u in units if u[0] in core_wanted and not isinstance(u[1], str)}
+    for name in core_ids:
+        if name not in declares:
+            raise ValueError(name)
+        core_seeds.add(declares[name])
+    safe.core = _closure(safe, core_seeds, references)
+    wanted = RECOVERY_COMPONENTS | core_wanted | set(keep_components)
+    seeds = {u for u in units if (u[0] in wanted and not isinstance(u[1], str)) or safe.in_include(units[u])}
     for name in keep_ids:
         if name not in declares:
             raise ValueError(name)
-        kept.add(declares[name])
-    pending = list(kept)
-    while pending:
-        unit = pending.pop()
-        needed = set()
-        for domain in _dependencies(unit[0], units[unit]):
-            needed.update(u for u in units if u[0] == domain and not isinstance(u[1], str))
-        if unit[0] in safe.joined:
-            needed.update(u for u in units if u[0] == unit[0])
-        needed.update(declares[name] for name in references[unit] if name in declares)
-        for other in needed - kept:
-            kept.add(other)
-            pending.append(other)
+        seeds.add(declares[name])
+    kept = _closure(safe, seeds | safe.core, references)
     safe.kept = kept
     rescue = {u for u in kept if safe.only_include(units[u])}
     pending = [u for u in units if u not in rescue]
@@ -223,32 +247,40 @@ def compute(config: dict[str, Any], keep_components: list[str], keep_ids: list[s
         for other in needed & rescue:
             rescue.discard(other)
             pending.append(other)
-    safe.rescue = rescue
+    safe.rescue = rescue - safe.core
     for unit in kept:
-        safe.mark_automations(unit[0], units[unit], True)
+        safe.mark_automations(unit[0], units[unit], True, kept, safe.automations, True)
+    for unit in safe.core:
+        safe.mark_automations(unit[0], units[unit], True, safe.core, safe.core_automations, False)
     return safe
 
 
 def classify(safe: SafeSet, unit: Any) -> int:
     domain, key = unit
     if domain == "automation":
+        if key in safe.core_automations:
+            return CLASS_CORE
         if key in safe.rescue_automations:
-            return 2
-        return 0 if key in safe.automations else 1
+            return CLASS_RESCUE
+        return CLASS_RECOVERY if key in safe.automations else CLASS_NORMAL
     if unit in safe.rescue:
-        return 2
-    return 0 if is_safe(safe, unit) else 1
+        return CLASS_RESCUE
+    if _in(safe, unit, safe.core):
+        return CLASS_CORE
+    return CLASS_RECOVERY if _in(safe, unit, safe.kept) else CLASS_NORMAL
 
 
-def is_safe(safe: SafeSet, unit: Any) -> bool:
+def _in(safe: SafeSet, unit: Any, kept: set[Any]) -> bool:
     domain, key = unit
-    if domain == "automation":
-        return key in safe.automations
-    if unit in safe.kept:
+    if unit in kept:
         return True
     if key is None:
         if (domain, None) in safe.units:
             return False
         component = loader.get_component(domain)
-        return any(u[0] == domain for u in safe.kept) or (component is not None and component.is_platform_component)
+        return any(u[0] == domain for u in kept) or (component is not None and component.is_platform_component)
     return False
+
+
+def is_safe(safe: SafeSet, unit: Any) -> bool:
+    return classify(safe, unit) != CLASS_NORMAL

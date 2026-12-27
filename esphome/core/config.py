@@ -863,10 +863,10 @@ async def _add_controller_registry_dispatch() -> None:
     # calls on the controllers returned by esphome_controllers(), emitted as
     #   static auto esphome_controllers() { return std::tuple{a, b}; }
     controllers = CORE.data.get(KEY_CONTROLLER_REGISTRY_CONTROLLERS)
-    if not controllers:
+    if not controllers and "package_manager" not in CORE.config:
         return
     cg.add_define("USE_CONTROLLER_REGISTRY")
-    controllers = cg.ArrayInitializer(*controllers)
+    controllers = cg.ArrayInitializer(*(controllers or []))
     cg.add_global(cg.RawStatement("#include <tuple>"))
     cg.add_global(
         cg.RawStatement(

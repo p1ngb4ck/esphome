@@ -69,13 +69,14 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
     # final validation can merge ota blocks, and a merged block must not lack sha256
     if CONF_PASSWORD in config:
         base.append("sha256")
-    if CONF_ENCRYPTION in config:
+    if CONF_ENCRYPTION in config or _KEY_API_ENCRYPTION in config:
         base.append("noise")
     return base
 
 
 esphome = cg.esphome_ns.namespace("esphome")
 ESPHomeOTAComponent = esphome.class_("ESPHomeOTAComponent", OTAComponent)
+_KEY_API_ENCRYPTION = "_api_encryption"
 
 
 def _check_same_port_merge(merged: ConfigType, ota_conf: ConfigType) -> None:
@@ -141,6 +142,8 @@ def ota_esphome_final_validate(config: ConfigType) -> None:
 
     api_conf = full_conf.get(CONF_API) or {}
     for ota_conf in merged_ota_esphome_configs_by_port.values():
+        if CONF_ENCRYPTION in api_conf:
+            ota_conf[_KEY_API_ENCRYPTION] = dict(api_conf[CONF_ENCRYPTION])
         # Merging same-port blocks can combine a password from one block with
         # encryption from another; re-check the exclusion on the merged result.
         _validate_no_password_with_encryption(ota_conf)
@@ -388,6 +391,9 @@ async def to_code(config: ConfigType) -> None:
     # One key per device: an api encryption block supplies it (static or
     # runtime) and offers; the ota block only adds the requirement
     api_conf = CORE.config.get(CONF_API) or {}
+    api_outside = CONF_API not in CORE.config and _KEY_API_ENCRYPTION in config
+    if api_outside:
+        api_conf = {CONF_ENCRYPTION: config[_KEY_API_ENCRYPTION]}
     if key := static_encryption_key(config) or static_encryption_key(api_conf):
         # Build time key: the ota keeps its own pointer so safe mode, which
         # has no api server, still has it
@@ -397,6 +403,8 @@ async def to_code(config: ConfigType) -> None:
         # Runtime key: found in the api server, or in preferences in safe mode
         cg.add_define("USE_OTA_ENCRYPTION")
         cg.add_define("USE_OTA_ENCRYPTION_PROVISIONED")
+        if api_outside:
+            cg.add_define("USE_OTA_KEY_FROM_PREFERENCES")
     if CONF_ENCRYPTION in config:
         cg.add_define("USE_OTA_ENCRYPTION_REQUIRED")
 

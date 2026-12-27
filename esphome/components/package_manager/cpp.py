@@ -20,6 +20,11 @@ _DECL = re.compile(
 )
 _FUNCTION = re.compile(r"^\s*(?:static\s+)?(?:inline\s+)?[\w:<>,*&\s]+?\b(?P<name>[A-Za-z_]\w*)\s*\([^;]*\)\s*(?:const\s*)?\{", re.S)
 PSTORAGE = "__pstorage"
+_LAST_WORD = re.compile(r"[A-Za-z_]\w*$")
+_KEYWORDS = frozenset(
+    ("return", "co_return", "co_yield", "co_await", "throw", "case", "else", "do", "new", "delete",
+     "sizeof", "alignof", "typeid", "decltype", "not", "and", "or", "xor", "bitand", "bitor", "compl")
+)
 
 
 def segments(text: str) -> Iterator[tuple[str, bool]]:
@@ -62,7 +67,10 @@ def replace_identifiers(text: str, replace: Callable[[str], str | None]) -> str:
             start = match.start()
             if before.endswith("::"):
                 qualifier = before[:-2].rstrip()
-                if qualifier and (qualifier[-1].isalnum() or qualifier[-1] in "_>"):
+                word = _LAST_WORD.search(qualifier)
+                if qualifier and (qualifier[-1].isalnum() or qualifier[-1] in "_>") and not (
+                    word is not None and word.group(0) in _KEYWORDS
+                ):
                     continue
                 start = len(before) - 2
             if before.endswith((".", "->")) or after.startswith("::"):
@@ -75,6 +83,23 @@ def replace_identifiers(text: str, replace: Callable[[str], str | None]) -> str:
             pos = match.end()
         pieces.append(part[pos:])
         out.append("".join(pieces))
+    return "".join(out)
+
+
+def outside_braces(text: str) -> str:
+    out: list[str] = []
+    depth = 0
+    for part, code in segments(text):
+        if not code:
+            out.append(" ")
+            continue
+        for char in part:
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                out.append(char)
     return "".join(out)
 
 
@@ -98,3 +123,13 @@ def pointer_declaration(text: str, name: str, pointer: str) -> str | None:
         return None
     kind = decl.group("type").replace("PROGMEM", "").strip()
     return f"static {kind} (*{pointer}){decl.group('array')};"
+
+
+def null_declaration(text: str, name: str, target: str) -> str | None:
+    decl = declaration(text)
+    if decl is None or decl.group("name") != name or decl.group("array"):
+        return None
+    kind = decl.group("type").replace("PROGMEM", "").strip()
+    if not kind.replace("const", "").strip().endswith("*"):
+        return None
+    return f"static {kind} {target} = nullptr;"

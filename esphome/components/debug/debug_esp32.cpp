@@ -47,6 +47,8 @@ static const size_t REBOOT_MAX_LEN = 24;
 
 // on shutdown, store the source of the reboot request
 void DebugComponent::on_shutdown() {
+  if (package_stopping)
+    return;
   auto *component = App.get_current_component();
   char buffer[REBOOT_MAX_LEN]{};
   auto pref = global_preferences->make_preference(REBOOT_MAX_LEN,

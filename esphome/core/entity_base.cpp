@@ -13,6 +13,28 @@ namespace esphome {
 
 ESPHOME_LOG_TAG(TAG, "entity_base");
 
+const EntityPublishHooks *entity_publish_hooks = nullptr;
+const char *(*entity_owner_title)(const EntityBase *entity) = nullptr;
+const EntityGroupEntry *entity_group_table = nullptr;
+uint16_t entity_group_count = 0;
+EntityGroupList *entity_group_lists = nullptr;
+
+static void remove_entity_groups(void *target, void *, void *) {
+  for (EntityGroupList **link = &entity_group_lists; *link != nullptr; link = &(*link)->next) {
+    if (*link == target) {
+      *link = (*link)->next;
+      return;
+    }
+  }
+}
+
+void add_entity_groups(EntityGroupList *list) {
+  list->next = entity_group_lists;
+  entity_group_lists = list;
+  note_registration(&remove_entity_groups, list, nullptr, nullptr);
+}
+const CommandHooks *command_hooks = nullptr;
+
 #ifdef USE_ESP8266
 namespace {
 // RAM copies made by the deprecated get_name(), only for entities whose name is asked for. Remove before 2027.5.0

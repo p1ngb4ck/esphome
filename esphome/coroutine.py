@@ -315,6 +315,7 @@ class FakeEventLoop:
     def __init__(self):
         self._pending_tasks: list[_Task] = []
         self._task_counter = 0
+        self.max_steps = 1000000
 
     def add_job(self, func, *args, **kwargs):
         """Add a job to the task queue,
@@ -345,7 +346,7 @@ class FakeEventLoop:
         i = 0
         while self._pending_tasks:
             i += 1
-            if i > 1000000:
+            if i > self.max_steps:
                 # Detect deadlock/circular dependency by measuring how many times tasks have been
                 # executed. On the big tests/test1.yaml we only get to a fraction of this, so
                 # this shouldn't be a problem.

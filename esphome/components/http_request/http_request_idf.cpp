@@ -503,6 +503,34 @@ void HttpContainerIDF::end() {
   this->client_ = nullptr;
 }
 
+bool HttpContainerIDF::reopen(const char *url) {
+#ifdef HTTP_CLIENT_HAS_PERSISTENT_CHECK
+  if (this->client_ == nullptr || this->async_ || this->stage_ != Stage::STAGE_DONE || !this->is_read_complete() ||
+      this->secure_ != (ESPHOME_strncasecmp_P(url, ESPHOME_PSTR("https:"), 6) == 0) ||
+      !esp_http_client_is_persistent_connection(this->client_) || esp_http_client_set_url(this->client_, url) != ESP_OK)
+    return false;
+  this->status_code = -1;
+  this->content_length = 0;
+  this->bytes_read_ = 0;
+  this->is_chunked_ = false;
+  this->response_headers_.clear();
+  this->start_time_ = millis();
+  this->progress_time_ = this->start_time_;
+  this->redirects_left_ = this->idf_parent_()->follow_redirects_ ? this->idf_parent_()->redirect_limit_ : 0;
+  this->connecting_ = false;
+  this->stage_ = Stage::STAGE_CONNECT;
+  watchdog::WatchdogManager wdm(this->get_watchdog_timeout());
+  HttpRequestProgress progress;
+  while ((progress = this->poll()) == HttpRequestProgress::HTTP_REQUEST_PROGRESS_PENDING) {
+    this->feed_wdt();
+    delay(1);
+  }
+  return progress == HttpRequestProgress::HTTP_REQUEST_PROGRESS_DONE;
+#else
+  return false;
+#endif
+}
+
 void HttpContainerIDF::feed_wdt() { App.feed_wdt_if_watched(); }
 
 }  // namespace esphome::http_request

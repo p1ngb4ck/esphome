@@ -38,6 +38,7 @@ from esphome.const import (
     CONF_DISABLED_BY_DEFAULT,
     CONF_DISCOVERY,
     CONF_ENTITY_CATEGORY,
+    CONF_ENTITY_GROUP,
     CONF_HOUR,
     CONF_ICON,
     CONF_ID,
@@ -2864,6 +2865,9 @@ ENTITY_BASE_SCHEMA = Schema(
         ): boolean,
         Optional(CONF_ICON, visibility=Visibility.ADVANCED): icon,
         Optional(CONF_ENTITY_CATEGORY, visibility=Visibility.ADVANCED): entity_category,
+        Optional(CONF_ENTITY_GROUP, visibility=Visibility.ADVANCED): All(
+            string_strict, Length(min=1, max=22)
+        ),
         Optional(CONF_DEVICE_ID, visibility=Visibility.ADVANCED): sub_device_id,
     }
 )

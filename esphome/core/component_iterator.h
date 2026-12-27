@@ -10,10 +10,15 @@
 
 namespace esphome {
 
-#ifdef USE_API_USER_DEFINED_ACTIONS
+#ifdef USE_COMPONENT_ITERATOR_SERVICES
 namespace api {
 class UserServiceDescriptor;
 }  // namespace api
+#endif
+#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
+namespace camera {
+class Camera;
+}
 #endif
 
 #ifdef USE_INFRARED
@@ -59,11 +64,17 @@ class ComponentIterator {
 #undef ENTITY_CONTROLLER_TYPE_
 // NOLINTEND(bugprone-macro-parentheses)
 // Non-entity and non-pure-virtual callbacks (have default implementations)
-#ifdef USE_API_USER_DEFINED_ACTIONS
+#ifdef USE_COMPONENT_ITERATOR_SERVICES
   virtual bool on_service(api::UserServiceDescriptor *service);
+  static bool service_step(ComponentIterator *iterator);
+  static bool (*service_step_hook)(ComponentIterator *iterator);
 #endif
-#ifdef USE_CAMERA
+#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
   virtual bool on_camera(camera::Camera *camera);
+#endif
+#ifdef USE_COMPONENT_ITERATOR_CAMERA
+  static bool camera_step(ComponentIterator *iterator);
+  static bool (*camera_step_hook)(ComponentIterator *iterator);
 #endif
   virtual bool on_end();
 
@@ -81,10 +92,10 @@ class ComponentIterator {
 #undef ENTITY_TYPE_
 #undef ENTITY_CONTROLLER_TYPE_
 // NOLINTEND(bugprone-macro-parentheses)
-#ifdef USE_API_USER_DEFINED_ACTIONS
+#ifdef USE_COMPONENT_ITERATOR_SERVICES
     SERVICE,
 #endif
-#ifdef USE_CAMERA
+#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
     CAMERA,
 #endif
     MAX,

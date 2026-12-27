@@ -27,6 +27,7 @@ from esphome.const import (
     CONF_INCLUDES_C,
     CONF_PATH,
     CONF_SOURCE,
+    CONF_SUBSTITUTIONS,
     CONF_TYPE,
 )
 from esphome.core import CORE, EsphomeError, core_data_accessor
@@ -457,7 +458,7 @@ class ConfigBundleCreator:
         config = self._config
 
         # Generic walk: find all file paths in the validated config
-        self._walk_config_for_files(config)
+        self._walk_config_for_files({k: v for k, v in config.items() if k != CONF_SUBSTITUTIONS})
 
         # Files registered by components during validation
         for extra_file in _get_data().extra_files:

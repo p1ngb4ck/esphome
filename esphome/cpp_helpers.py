@@ -1,7 +1,9 @@
 from collections import Counter
 from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass, field
+import importlib
 import logging
+import sys
 from typing import TYPE_CHECKING, Any
 
 from esphome.const import (
@@ -284,7 +286,51 @@ def slot_counter(define: str) -> Callable[..., None]:
             )
         counts[key] = counts.get(key, 0) + 1
 
+    SLOT_REQUESTERS[define] = request_slot
+    SLOT_MODULES.setdefault(define, sys._getframe(1).f_globals.get("__name__", ""))
     return request_slot
+
+
+SLOT_REQUESTERS: dict[str, Callable[..., None]] = {}
+SLOT_MODULES: dict[str, str] = {}
+
+
+_SLOT_LIST_FORCED = "slot_list_forced"
+
+
+def pass_slot_counts() -> dict[str, dict[str, Any]]:
+    from esphome.config import iter_components
+
+    state = _get_slot_counter_state()
+    built = {name.rpartition(".")[2] for name, _ in iter_components(CORE.config)}
+    result: dict[str, dict[str, Any]] = {}
+    for define, counts in state.counts.items():
+        result[define] = {
+            "module": SLOT_MODULES.get(define, ""),
+            "counts": {"" if key is None else str(key): n for key, n in counts.items()},
+        }
+    for define, domain in _SLOT_LIST_DOMAINS.items():
+        if domain in built and define not in result:
+            result[define] = {"module": SLOT_MODULES.get(define, ""), "counts": {}}
+    return result
+
+
+def merge_slot_counts(define: str, entry: dict[str, Any] | int) -> None:
+    if isinstance(entry, int):
+        entry = {"module": "", "counts": {"": entry}}
+    if define not in SLOT_REQUESTERS and entry.get("module"):
+        importlib.import_module(entry["module"])
+    requester = SLOT_REQUESTERS.get(define) or slot_counter(define)
+    counts = entry.get("counts", {})
+    if not counts:
+        CORE.data.setdefault(_SLOT_LIST_FORCED, set()).add(define)
+        return
+    for key, n in counts.items():
+        for _ in range(n):
+            if key:
+                requester(key)
+            else:
+                requester()
 
 
 # Define of every cg.slot_list() -> its hub's domain. Filled at import time, so no per-run state.
@@ -303,6 +349,7 @@ def slot_list(define: str, register: str, domain: str) -> Callable[..., Expressi
         raise ValueError(
             f"cg.slot_list('{define}') already belongs to {_SLOT_LIST_DOMAINS[define]}"
         )
+    SLOT_MODULES[define] = sys._getframe(1).f_globals.get("__name__", "")
     request_slot = slot_counter(define)
 
     def register_item(hub: MockObj, *args: Any) -> Expression:
@@ -322,8 +369,9 @@ async def emit_empty_slot_lists() -> None:
     built = {name.rpartition(".")[2] for name, _ in iter_components(CORE.config)}
     # leave a define set by hand (a test manifest override) alone
     done = state.counts.keys() | {d.name for d in CORE.defines}
+    forced = CORE.data.get(_SLOT_LIST_FORCED, set())
     for define, domain in _SLOT_LIST_DOMAINS.items():
-        if domain in built and define not in done:
+        if (domain in built or define in forced) and define not in done:
             state.emitted.add(define)
             add_define(define, 0)
 
@@ -594,6 +642,8 @@ async def register_component(var, config):
         _LOGGER.warning(
             "Error while finding name of component, please report this", exc_info=e
         )
+    if name == "esphome.coroutine" and "::" in str(var.base.type):
+        name = str(var.base.type).removeprefix("esphome::").split("::")[0]
     if name is not None:
         idx = register_component_source(name)
         add(App.register_component_(var, idx))

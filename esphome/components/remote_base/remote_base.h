@@ -399,6 +399,9 @@ class RemoteReceiverBase : public RemoteComponentBase {
   }
 
  protected:
+#ifdef REMOTE_BASE_LISTENER_COUNT
+  static void undo_listener_(void *target, void *listener, void *unused);
+#endif
 #ifdef REMOTE_BASE_DUMPER_COUNT
   void warn_extra_secondaries_();
 #endif

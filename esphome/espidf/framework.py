@@ -909,6 +909,64 @@ def _preinstall_idf_tool_archives(
         _LOGGER.debug("Pre-extraction failure detail", exc_info=True)
 
 
+def _patch_periph_ctrl_literal_suffix(framework_path: Path) -> None:
+    """Fix missing space between string literal and CONFIG_IDF_TARGET macro in periph_ctrl.h.
+
+    IDF 5.5.x has a C++11 -Wliteral-suffix warning in periph_ctrl.h line 88:
+        deprecated("This function is not functional on "CONFIG_IDF_TARGET)
+    The space between the string literal and the macro is required by C++11.
+    Idempotent: already-patched files are a no-op.
+    """
+    periph_ctrl_h = (
+        framework_path
+        / "components"
+        / "esp_hw_support"
+        / "include"
+        / "esp_private"
+        / "periph_ctrl.h"
+    )
+    if not periph_ctrl_h.is_file():
+        return
+
+    old = '"This function is not functional on "CONFIG_IDF_TARGET'
+    new = '"This function is not functional on " CONFIG_IDF_TARGET'
+
+    try:
+        content = periph_ctrl_h.read_text(encoding="utf-8")
+    except OSError as e:
+        _LOGGER.warning("Could not read %s for literal-suffix patch (%s); skipping.", periph_ctrl_h, e)
+        return
+
+    if old not in content:
+        return  # already patched or not present
+
+    patched = content.replace(old, new)
+    write_file_if_changed(periph_ctrl_h, patched)
+    _LOGGER.info("Patched %s to fix -Wliteral-suffix (missing space before CONFIG_IDF_TARGET).", periph_ctrl_h)
+
+
+def _patch_esp_sleep_private_include(framework_path: Path) -> None:
+    components = framework_path / "components"
+    cmake = components / "esp_sleep" / "CMakeLists.txt"
+    header = components / "esp_hw_support" / "port" / "include" / "esp_hw_log.h"
+    if not cmake.is_file() or not header.is_file():
+        return
+    old = 'PRIV_INCLUDE_DIRS "${hw_support_dir}/port/include"'
+    new = 'PRIV_INCLUDE_DIRS "private_include"'
+    try:
+        content = cmake.read_text(encoding="utf-8")
+        if old not in content and new not in content:
+            return
+        write_file_if_changed(
+            components / "esp_sleep" / "private_include" / "esp_hw_log.h", header.read_text(encoding="utf-8")
+        )
+        if old in content:
+            write_file_if_changed(cmake, content.replace(old, new))
+            _LOGGER.info("Patched %s: esp_hw_log.h from its own private_include.", cmake)
+    except OSError as e:
+        _LOGGER.warning("Could not patch %s (%s); skipping.", cmake, e)
+
+
 def _check_esphome_idf_framework_install(
     version: str,
     targets: list[str],
@@ -1032,6 +1090,10 @@ def _check_esphome_idf_framework_install(
     # a pre-patch tools.json get fixed up without forcing a clean.
     _patch_tools_json_for_linux_arm64(framework_path)
 
+    # Fix -Wliteral-suffix in periph_ctrl.h (missing space before CONFIG_IDF_TARGET macro).
+    # Idempotent and cheap — safe to run on every invocation.
+    _patch_periph_ctrl_literal_suffix(framework_path)
+    _patch_esp_sleep_private_include(framework_path)
     # Drop tools ESPHome never runs from the required tool set on every
     # invocation, so an install that previously failed on the openocd libusb
     # check recovers on the next build.

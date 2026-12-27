@@ -1,5 +1,5 @@
 #include "ota_esphome.h"
-#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+#if defined(USE_OTA_ENCRYPTION_PROVISIONED) && !defined(USE_OTA_KEY_FROM_PREFERENCES)
 #include "esphome/components/api/api_server.h"
 #endif
 #ifdef USE_OTA
@@ -21,6 +21,9 @@
 #ifdef USE_LWIP_FAST_SELECT
 #include "esphome/core/lwip_fast_select.h"
 #endif
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+#include "esphome/components/safe_mode/safe_mode.h"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -34,13 +37,28 @@ ESPHOME_LOG_TAG(TAG, "esphome.ota");
 
 #ifdef USE_OTA_ENCRYPTION
 const noise::NoiseContext &ESPHomeOTAComponent::noise_context_() const {
-#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+#if defined(USE_OTA_ENCRYPTION_PROVISIONED) && !defined(USE_OTA_KEY_FROM_PREFERENCES)
   // The api server holds the live key; safe mode never constructs it, and then
   // noise_ctx_ holds the saved key setup() found, if any
   if (api::global_api_server != nullptr)
     return api::global_api_server->get_noise_ctx();
 #endif
   return this->noise_ctx_;
+}
+#endif
+#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+void ESPHomeOTAComponent::load_saved_psk_() {
+  noise::psk_t psk;
+  if (!noise::load_saved_noise_psk(psk)) {
+    this->noise_ctx_.set_psk(nullptr);
+    return;
+  }
+  if (this->saved_psk_ == nullptr) {
+    this->saved_psk_ = RAMAllocator<noise::psk_t>().make_unique(psk);
+  } else {
+    *this->saved_psk_ = psk;
+  }
+  this->noise_ctx_.set_psk(this->saved_psk_ != nullptr ? this->saved_psk_->data() : nullptr);
 }
 #endif
 static constexpr uint16_t OTA_BLOCK_SIZE = 8192;
@@ -67,15 +85,12 @@ extern "C" void esphome_wake_ota_component_any_context() {
 }
 
 void ESPHomeOTAComponent::setup() {
-#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+#ifdef USE_OTA_KEY_FROM_PREFERENCES
+  this->load_saved_psk_();
+#elif defined(USE_OTA_ENCRYPTION_PROVISIONED)
   // Safe mode never constructs the api server, so read the key it saved
-  noise::psk_t psk;
-  if (api::global_api_server == nullptr && api::load_saved_noise_psk(psk)) {
-    this->saved_psk_ = RAMAllocator<noise::psk_t>().make_unique(psk);
-    if (this->saved_psk_ != nullptr) {
-      this->noise_ctx_.set_psk(this->saved_psk_->data());
-    }
-  }
+  if (api::global_api_server == nullptr)
+    this->load_saved_psk_();
 #endif
   // monitored for incoming connections
   if (!this->server_.open(socket::IP_DOMAIN, SOCK_STREAM, 0, true)) {
@@ -121,10 +136,6 @@ void ESPHomeOTAComponent::setup() {
   // no wakes fire and loop() falls back to the self-disable safety net.
   esphome_fast_select_set_ota_listener_sock(esphome_lwip_get_sock(this->server_.get_fd()));
 #endif
-
-#ifdef USE_OTA_PARTITIONS
-  ota::get_running_app_position(this->running_app_offset_, this->running_app_size_);
-#endif
 }
 
 void ESPHomeOTAComponent::dump_config() {
@@ -157,14 +168,16 @@ void ESPHomeOTAComponent::dump_config() {
   }
 #endif
 #ifdef USE_OTA_PARTITIONS
-  ESP_LOGCONFIG(TAG,
-                "  Partition access allowed\n"
-                "  Running app:\n"
-                "    Partition address: 0x%" PRIX32 "\n"
-                "    Used size: %zu bytes (0x%zX)",
-                this->running_app_offset_, this->running_app_size_, this->running_app_size_);
-
+  ESP_LOGCONFIG(TAG, "  Partition access allowed");
 #ifdef USE_ESP32
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  if (running != nullptr) {
+    ESP_LOGCONFIG(TAG,
+                  "  Running app:\n"
+                  "    Partition address: 0x%" PRIX32 "\n"
+                  "    Partition size: %" PRIu32 " bytes (0x%" PRIX32 ")",
+                  running->address, running->size, running->size);
+  }
   ESP_LOGCONFIG(TAG,
                 "  Partition table:\n"
                 "    %-12s %-4s %-8s %-10s %-10s",
@@ -268,6 +281,9 @@ void ESPHomeOTAComponent::handle_handshake_() {
       return;
     }
     this->log_start_(LOG_STR("handshake"));
+#if defined(USE_OTA_KEY_FROM_PREFERENCES) && defined(USE_PREFERENCE_KEY_LOOKUP)
+    this->load_saved_psk_();
+#endif
     this->client_connect_time_ = App.get_loop_component_start_time();
     this->handshake_buf_pos_ = 0;  // Reset handshake buffer position
     this->ota_state_ = OTAState::MAGIC_READ;
@@ -428,6 +444,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
         // No password, move directly to data phase. Not a fallthrough: the next
         // case is AUTH_SEND, which would demand a password that is not set.
         this->transition_ota_state_(OTAState::DATA);
+        if (!this->safe_mode_ready_())
+          return;
         this->handle_data_();
         return;
       }
@@ -457,6 +475,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
 #endif
 
     case OTAState::DATA:
+      if (!this->safe_mode_ready_())
+        return;
       this->handle_data_();
       return;
 
@@ -466,6 +486,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
         return;
       }
       this->transition_ota_state_(OTAState::DATA);
+      if (!this->safe_mode_ready_())
+        return;
       this->handle_data_();
       return;
 #endif
@@ -473,6 +495,22 @@ void ESPHomeOTAComponent::handle_handshake_() {
     default:
       break;
   }
+}
+
+bool ESPHomeOTAComponent::safe_mode_ready_() {
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+  auto *safe = safe_mode::global_safe_mode_component;
+  if (safe == nullptr)
+    return true;
+  if (safe->get_level() == safe_mode::LEVEL_NORMAL && !safe->switch_to_safe_mode()) {
+    ESP_LOGW(TAG, "Update refused: %s", safe->get_refusal());
+    this->send_error_and_cleanup_(ota::OTA_RESPONSE_ERROR_UPDATE_BUSY);
+    return false;
+  }
+  return true;
+#else
+  return true;
+#endif
 }
 
 void ESPHomeOTAComponent::handle_data_() {

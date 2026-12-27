@@ -55,7 +55,7 @@ def _register_httpd_clients(config: ConfigType) -> ConfigType:
 
 
 def _require_plain_http(config: ConfigType) -> ConfigType:
-    # AsyncStreamResponse answers 501 on an HTTPS server
+    # AsyncStreamResponse answers 501 with set_ssl_credentials()
     web_server_idf.require_plain_http(DOMAIN)
     return config
 

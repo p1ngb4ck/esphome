@@ -2,14 +2,14 @@
 
 #include "esphome/core/application.h"
 
-#ifdef USE_API
-#include "esphome/components/api/api_server.h"
-#endif
-#ifdef USE_API_USER_DEFINED_ACTIONS
-#include "esphome/components/api/user_services.h"
-#endif
-
 namespace esphome {
+
+#ifdef USE_COMPONENT_ITERATOR_SERVICES
+bool (*ComponentIterator::service_step_hook)(ComponentIterator *iterator) = nullptr;
+#endif
+#ifdef USE_COMPONENT_ITERATOR_CAMERA
+bool (*ComponentIterator::camera_step_hook)(ComponentIterator *iterator) = nullptr;
+#endif
 
 void ComponentIterator::begin(bool include_internal) {
   this->state_ = IteratorState::BEGIN;
@@ -46,12 +46,23 @@ bool ComponentIterator::advance_step_() {
 #undef ENTITY_CONTROLLER_TYPE_
       // NOLINTEND(bugprone-macro-parentheses)
 
-#ifdef USE_API_USER_DEFINED_ACTIONS
+#ifdef USE_COMPONENT_ITERATOR_SERVICES
     case IteratorState::SERVICE:
-      return this->process_platform_item_(api::global_api_server->get_user_services(), &ComponentIterator::on_service);
+      if (ComponentIterator::service_step_hook == nullptr) {
+        advance_platform_();
+        return true;
+      }
+      return ComponentIterator::service_step_hook(this);
 #endif
 
-#ifdef USE_CAMERA
+#ifdef USE_COMPONENT_ITERATOR_CAMERA
+    case IteratorState::CAMERA:
+      if (ComponentIterator::camera_step_hook == nullptr) {
+        advance_platform_();
+        return true;
+      }
+      return ComponentIterator::camera_step_hook(this);
+#elif defined(USE_CAMERA)
     case IteratorState::CAMERA: {
       camera::Camera *camera_instance = camera::Camera::instance();
       if (camera_instance != nullptr && (!camera_instance->is_internal() || this->include_internal_) &&
@@ -75,10 +86,10 @@ bool ComponentIterator::advance_step_() {
 
 bool ComponentIterator::on_end() { return true; }
 bool ComponentIterator::on_begin() { return true; }
-#ifdef USE_API_USER_DEFINED_ACTIONS
+#ifdef USE_COMPONENT_ITERATOR_SERVICES
 bool ComponentIterator::on_service(api::UserServiceDescriptor *service) { return true; }
 #endif
-#ifdef USE_CAMERA
+#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
 bool ComponentIterator::on_camera(camera::Camera *camera) { return true; }
 #endif
 }  // namespace esphome

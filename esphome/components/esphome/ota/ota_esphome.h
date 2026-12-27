@@ -180,6 +180,9 @@ class ESPHomeOTAComponent final : public ota::OTAComponent {
   // The api server's live context when it exists, otherwise our own (a build
   // time key, or the saved key loaded in safe mode)
   const noise::NoiseContext &noise_context_() const;
+#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+  void load_saved_psk_();
+#endif
   // True once the feature ack offers noise and the client asked for it
   bool noise_offered_() const;
   void noise_reserve_session_();
@@ -251,6 +254,7 @@ class ESPHomeOTAComponent final : public ota::OTAComponent {
 
   bool try_read_(size_t to_read, const LogString *desc);
   bool try_write_(size_t to_write, const LogString *desc);
+  bool safe_mode_ready_();
 
   inline bool would_block_(int error_code) const { return error_code == EAGAIN || error_code == EWOULDBLOCK; }
   bool handle_read_error_(ssize_t read, const LogString *desc);
@@ -349,10 +353,6 @@ class ESPHomeOTAComponent final : public ota::OTAComponent {
   static constexpr uint8_t MAGIC_BYTES[5] PROGMEM = {0x6C, 0x26, 0xF7, 0x5C, 0x45};
   // Derived from the feature byte; storing it would pad the trailing bytes
   bool extended_proto_() const;
-#ifdef USE_OTA_PARTITIONS
-  uint32_t running_app_offset_{0};
-  size_t running_app_size_{0};
-#endif
   uint16_t port_;
   uint8_t handshake_buf_[HANDSHAKE_BUF_SIZE];
   OTAState ota_state_{OTAState::IDLE};

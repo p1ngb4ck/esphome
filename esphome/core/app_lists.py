@@ -8,6 +8,7 @@ from esphome.cpp_generator import (
     AFTER_ALL_JOBS,
     MockObj,
     RawExpression,
+    add_count_define,
     add_define,
     defined_values,
     extern_progmem_table,
@@ -117,11 +118,10 @@ async def _emit_entity_lists() -> None:
         add_define(use_define(platform))
         if platform in ("infrared", "radio_frequency"):
             add_define("USE_IR_RF")
-        _emit_list(
-            upper,
-            objs,
+        add_count_define(
             f"ESPHOME_ENTITY_{platform.upper()}_COUNT",
-            "entities cannot be added at run time",
+            max(len(objs), CORE.platform_counts.get(platform, 0)),
+            reason="entities cannot be added at run time",
         )
     for upper, direct_define, count_define, reason in _FIXED_LISTS:
         objs = state.lists.get(upper)

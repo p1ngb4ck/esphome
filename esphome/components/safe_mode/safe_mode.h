@@ -8,6 +8,9 @@
 #if defined(USE_ESP32) && defined(USE_OTA_ROLLBACK)
 #include <esp_ota_ops.h>
 #endif
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+#include "esphome/components/ota/ota_backend.h"
+#endif
 
 namespace esphome::safe_mode {
 
@@ -15,11 +18,25 @@ namespace esphome::safe_mode {
 constexpr uint32_t RTC_KEY = 233825507UL;
 
 #ifdef USE_SAFE_MODE_SPLIT
+static constexpr uint8_t LEVEL_CORE = 1;
+static constexpr uint8_t LEVEL_RECOVERY = 2;
+static constexpr uint8_t LEVEL_NORMAL = 3;
+class SafeModeComponent;
+extern SafeModeComponent *global_safe_mode_component;
 extern bool global_safe_mode_active;
+extern uint8_t global_safe_level;
+extern void (*recovery_setup)();
+extern void (*rescue_setup)();
+extern void (*normal_setup)();
 #endif
 
 /// SafeModeComponent provides a safe way to recover from repeated boot failures
-class SafeModeComponent final : public Component {
+class SafeModeComponent final : public Component
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+    ,
+                                 public ota::OTAGlobalStateListener
+#endif
+{
  public:
   // User provided, not "= default": `new(p) SafeModeComponent()` would zero-fill .bss that is already zero.
   SafeModeComponent() {}
@@ -47,9 +64,67 @@ class SafeModeComponent final : public Component {
   template<typename F> void add_on_safe_mode_callback(F &&callback) {
     this->safe_mode_callback_.add(std::forward<F>(callback));
   }
+  template<typename F> void add_on_normal_mode_callback(F &&callback) {
+    this->normal_mode_callback_.add(std::forward<F>(callback));
+  }
+#endif
+
+#ifdef USE_SAFE_MODE_SPLIT
+  bool switch_to_safe_mode();
+  void go_normal();
+  void enter_recovery();
+  uint8_t get_level() const { return global_safe_level; }
+  uint8_t get_target_level() const { return this->target_level_; }
+  bool is_safe_ready() const { return global_safe_level < LEVEL_NORMAL && !this->stopping_; }
+  const char *get_refusal() const { return this->refusal_ != nullptr ? this->refusal_ : ""; }
+  void packages_stopped();
+  template<typename F> void add_on_safe_ready_callback(F &&callback) {
+    this->safe_ready_callback_.add(std::forward<F>(callback));
+  }
+  bool tiers_ready() const { return global_safe_level >= this->target_level_; }
+#ifdef USE_SAFE_MODE_WAIT_USB
+  void set_wait_timeout(uint32_t ms) { this->wait_timeout_ms_ = ms; }
+#endif
+  void init_normal_only(size_t count) { this->normal_only_.init(count); }
+  void add_normal_only(Component *component) { this->normal_only_.push_back(component); }
+#endif
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+  void setup() override;
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *component) override;
 #endif
 
  protected:
+#ifdef USE_SAFE_MODE_SPLIT
+  void bring_up_(uint8_t level);
+  bool suspend_pass_();
+  void finish_stop_();
+#ifdef USE_SAFE_MODE_WAIT_USB
+  void wait_arm_();
+  void wait_check_();
+  uint32_t wait_timeout_ms_{30000};
+  bool wait_armed_{false};
+  bool wait_done_{false};
+#endif
+  FixedVector<Component *> normal_only_;
+  LazyCallbackManager<void()> safe_ready_callback_{};
+  const char *refusal_{nullptr};
+  uint8_t target_level_{LEVEL_NORMAL};
+  bool paused_{false};
+  bool stopping_{false};
+  bool packages_left_{false};
+  bool suspending_{false};
+  bool rescue_up_{false};
+  bool bringing_up_{false};
+  bool safe_requested_{false};
+  bool setup_cut_{false};
+  uint8_t failed_tier_{0};
+  uint8_t failed_starts_{0};
+  uint8_t package_starts_{0};
+  bool packages_held_{false};
+  static constexpr uint32_t TIER_TAG = 0x7E000000;
+  static constexpr uint32_t TIER_BRINGING = 0x100;
+  static constexpr uint32_t TIER_CAPPED = 0x200;
+#endif
   void write_rtc_(uint32_t val);
   uint32_t read_rtc_();
 #ifdef USE_OTA_ROLLBACK
@@ -74,6 +149,7 @@ class SafeModeComponent final : public Component {
   ESPPreferenceObject rtc_;
 #ifdef USE_SAFE_MODE_CALLBACK
   StaticCallbackManager<ESPHOME_SAFE_MODE_CALLBACK_COUNT, void()> safe_mode_callback_;
+  StaticCallbackManager<ESPHOME_SAFE_MODE_NORMAL_CALLBACK_COUNT, void()> normal_mode_callback_;
 #endif
 
   static const uint32_t ENTER_SAFE_MODE_MAGIC =

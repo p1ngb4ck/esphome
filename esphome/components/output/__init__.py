@@ -24,6 +24,7 @@ from esphome.types import ConfigType
 CODEOWNERS = ["@esphome/core"]
 IS_PLATFORM_COMPONENT = True
 DOMAIN = "output"
+PACKAGE_CORE_DEFINES = ("USE_OUTPUT", "USE_OUTPUT_FLOAT_POWER_SCALING")
 
 CONF_ZERO_MEANS_ZERO = "zero_means_zero"
 

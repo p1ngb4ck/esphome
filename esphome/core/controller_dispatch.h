@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #include "esphome/core/controller_registry.h"
+#include "esphome/core/helpers.h"
 
 namespace esphome {
 
@@ -40,6 +41,13 @@ static_assert(controllers_satisfy_contract(static_cast<decltype(esphome_controll
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   void ControllerRegistry::notify_##callback(type *obj) { \
     std::apply([obj](auto *...controller) { (controller->on_##callback(obj), ...); }, esphome_controllers()); \
+    if (runtime_count_ != 0) { \
+      const bool entered = callback_call_enter != nullptr && callback_call_enter(); \
+      for (uint8_t i = 0; i < runtime_count_; i++) \
+        runtime_[i]->on_##callback(obj); \
+      if (entered) \
+        callback_call_leave(); \
+    } \
   }
 #include "esphome/core/entity_types.h"
 #undef ENTITY_TYPE_

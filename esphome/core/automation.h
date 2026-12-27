@@ -592,7 +592,16 @@ template<typename... Ts> class Trigger {
       return;
     this->automation_parent_->trigger(x...);
   }
-  void set_automation_parent(Automation<Ts...> *automation_parent) { this->automation_parent_ = automation_parent; }
+  void set_automation_parent(Automation<Ts...> *automation_parent) {
+    this->automation_parent_ = automation_parent;
+    note_registration(
+        [](void *target, void *automation, void *) {
+          auto *trigger = static_cast<Trigger<Ts...> *>(target);
+          if (trigger->automation_parent_ == automation)
+            trigger->automation_parent_ = nullptr;
+        },
+        this, automation_parent, nullptr);
+  }
 
   /// Stop any action connected to this trigger.
   void stop_action() {

@@ -423,6 +423,8 @@ include($ENV{{IDF_PATH}}/tools/cmake/project.cmake)
 
 project({CORE.name})
 
+set_property(TARGET ${{CMAKE_PROJECT_NAME}}.elf PROPERTY JOB_POOL_LINK console)
+
 {ldgen_override_check}
 
 {_lwip_empty_sources_filter()}

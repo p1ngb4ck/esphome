@@ -61,7 +61,7 @@ struct PreferenceBackend {
 using ESPPreferenceBackend = PreferenceBackend;
 static_assert(PreferenceBackendContract<PreferenceBackend>,
               "The platform's preference backend is missing part of the PreferenceBackend surface");
-static_assert(sizeof(PreferenceBackend) <= 8, "Every preference user holds a copy of the backend; keep it small");
+static_assert(sizeof(PreferenceBackend) <= 12,"Every preference user holds a copy of the backend; keep it small");
 
 class ESPPreferenceObject {
  public:

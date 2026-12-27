@@ -1413,8 +1413,8 @@ def perform_ota(
         commit_start = time.perf_counter()
         try:
             receive_exactly(sock, 1, "update receive result", RESPONSE_RECEIVE_OK)
-            writing = None
             try:
+                writing = None
                 while (
                     receive_exactly(
                         sock,
@@ -1428,11 +1428,11 @@ def perform_ota(
                     if writing is None:
                         writing = ProgressBar("Writing at flash")
                     writing.update(min(percent, 100) / 100)
+                if writing is not None:
+                    writing.done()
             except OTAUnknownDeviceError as err:
                 # All data arrived, so this is the device failing, not the link
                 raise OTAError(str(err)) from err
-            if writing is not None:
-                writing.done()
         except OTANetworkError as err:
             raise _committed_error(err) from err
         commit_duration = time.perf_counter() - commit_start

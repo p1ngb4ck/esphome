@@ -42,6 +42,20 @@ static_assert(InternalGPIOPinContract<InternalGPIOPin>,
               "The platform's internal pin class is missing part of the InternalGPIOPin surface "
               "(esphome/core/gpio_pin.h)");
 
+inline InternalGPIOPin *internal_pin_from_number(int number, gpio::Flags flags, bool inverted = false) {
+#ifdef USE_ESP32
+  if (number < 0)
+    return nullptr;
+  auto *pin = new InternalGPIOPin();
+  pin->set_pin(static_cast<gpio_num_t>(number));
+  pin->set_flags(flags);
+  pin->set_inverted(inverted);
+  return pin;
+#else
+  return nullptr;
+#endif
+}
+
 class Component;
 
 namespace internal {

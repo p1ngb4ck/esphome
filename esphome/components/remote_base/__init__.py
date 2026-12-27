@@ -140,6 +140,15 @@ _request_listener_slot = cg.slot_counter(LISTENER_COUNT_DEFINE)
 _request_dumper_slot = cg.slot_counter(DUMPER_COUNT_DEFINE)
 
 
+PACKAGE_LISTENER_SLOTS = 8
+
+
+async def to_code(config: ConfigType) -> None:
+    if "package_manager" in CORE.config:
+        for _ in range(PACKAGE_LISTENER_SLOTS):
+            _request_listener_slot("packages")
+
+
 def add_listener(receiver: MockObj, listener: MockObj) -> None:
     _request_listener_slot(str(receiver))
     cg.add(receiver.register_listener(listener))
@@ -239,9 +248,15 @@ def _request_protocol_if_in_tree(name: str) -> None:
 
 
 # Only the protocol sources a configuration uses are compiled
-FILTER_SOURCE_FILES = filter_source_files_from_defines(
+_filter_protocol_sources = filter_source_files_from_defines(
     {f"{stem}_protocol.cpp": protocol_define(stem) for stem in _PROTOCOL_STEMS}
 )
+
+
+def FILTER_SOURCE_FILES() -> list[str]:
+    if "package_manager" in CORE.config:
+        return []
+    return _filter_protocol_sources()
 
 
 def register_binary_sensor(

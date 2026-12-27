@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#ifdef USE_OTA_COMPONENT_STATE_LISTENER
+#ifdef USE_OTA_STATE_LISTENER
 #include <vector>
 #endif
 
@@ -193,7 +193,20 @@ class OTAComponent : public Component {
   ESPDEPRECATED("Use get_global_ota_callback()->add_global_state_listener() (ota.request_ota_global_state_listener()) "
                 "instead. Removed in 2027.7.0",
                 "2027.1.0")
-  void add_state_listener(OTAStateListener *listener) { this->state_listeners_.push_back(listener); }
+  void add_state_listener(OTAStateListener *listener) {
+    this->state_listeners_.push_back(listener);
+    note_registration(
+        [](void *target, void *item, void *) {
+          auto &list = static_cast<OTAComponent *>(target)->state_listeners_;
+          for (auto it = list.begin(); it != list.end(); ++it) {
+            if (*it == item) {
+              list.erase(it);
+              break;
+            }
+          }
+        },
+        this, listener, nullptr);
+  }
 #endif
 #ifdef OTA_STATE_CALLBACK_COUNT
   /// For the generated on_* automations: codegen sizes the list, so other code should use
@@ -244,14 +257,24 @@ class OTAGlobalStateListener {
  */
 class OTAGlobalCallback {
  public:
-  // One slot per ota.request_ota_global_state_listener() or request_ota_state_listeners() call
-  SLOT_LIST(OTAGlobalStateListener, global_listeners_, add_global_state_listener, ESPHOME_OTA_GLOBAL_LISTENER_COUNT)
+  void add_global_state_listener(OTAGlobalStateListener *listener) {
+    this->global_listeners_.push_back(listener);
+    note_registration(&OTAGlobalCallback::listener_undo_, this, listener, nullptr);
+  }
 
   void notify_ota_state(OTAState state, float progress, uint8_t error, OTAComponent *component) {
     for (auto *listener : this->global_listeners_) {
       listener->on_ota_global_state(state, progress, error, component);
     }
   }
+
+ protected:
+  static void listener_undo_(void *target, void *listener, void *unused) {
+    std::erase(static_cast<OTAGlobalCallback *>(target)->global_listeners_,
+               static_cast<OTAGlobalStateListener *>(listener));
+  }
+
+  std::vector<OTAGlobalStateListener *> global_listeners_;
 };
 
 OTAGlobalCallback *get_global_ota_callback();

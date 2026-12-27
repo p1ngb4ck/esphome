@@ -21,12 +21,7 @@ void original_setup();  // NOLINT(readability-redundant-declaration) - used by c
 
 namespace esphome {
 
-// MQTT registers on every exposed entity, so the list is held inline instead of allocated on first add.
-#ifdef USE_MQTT
-template<typename Sig> using EntityCallbackManager = CallbackManager<Sig>;
-#else
 template<typename Sig> using EntityCallbackManager = LazyCallbackManager<Sig>;
-#endif
 
 // Extern lookup functions for entity string tables.
 // Generated code provides strong definitions; weak defaults return "".
@@ -79,7 +74,50 @@ static constexpr uint8_t ENTITY_MQTT_OFF = 1 << 1;
 static constexpr uint8_t ENTITY_WEB_OFF = 1 << 2;
 
 class EntityBase;
-void entity_settings_registered(EntityBase *entity);
+
+struct EntityPublishHooks {
+  void (*registered)(EntityBase *entity);
+  uint16_t (*count)();
+  EntityBase *(*at)(uint16_t index, const char **kind);
+  uint8_t (*off)(const EntityBase *entity);
+  void (*set_off)(EntityBase *entity, uint8_t off, bool save);
+  void (*save)();
+};
+extern const EntityPublishHooks *entity_publish_hooks;
+extern const char *(*entity_owner_title)(const EntityBase *entity);
+
+struct EntityGroupEntry {
+  const EntityBase *entity;
+  const char *group;
+};
+extern const EntityGroupEntry *entity_group_table;
+extern uint16_t entity_group_count;
+inline void set_entity_groups(const EntityGroupEntry *table, uint16_t count) {
+  entity_group_table = table;
+  entity_group_count = count;
+}
+struct EntityGroupList {
+  const EntityGroupEntry *table;
+  uint16_t count;
+  EntityGroupList *next;
+};
+extern EntityGroupList *entity_group_lists;
+void add_entity_groups(EntityGroupList *list);
+
+using CommandAnswer = void (*)(void *context, bool success, const char *error, const uint8_t *data, size_t length);
+
+struct CommandHooks {
+  uint16_t (*count)();
+  size_t (*name)(uint16_t index, char *buffer, size_t size);
+  void (*call)(const char *name, const char *args, size_t length, CommandAnswer answer, void *context);
+  void (*drop)(void *context);
+};
+extern const CommandHooks *command_hooks;
+
+inline void entity_settings_registered(EntityBase *entity) {
+  if (entity_publish_hooks != nullptr)
+    entity_publish_hooks->registered(entity);
+}
 
 // Bit layout for entity_fields parameter in configure_entity_().
 // Keep in sync with _*_SHIFT constants in esphome/core/entity_helpers.py

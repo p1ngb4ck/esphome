@@ -262,6 +262,7 @@ class HttpContainer : public Parented<HttpRequestComponent> {
   /// Like read(), but returns 0 at once when no data has arrived yet, where read() may wait for it.
   virtual int read_available(uint8_t *buf, size_t max_len) { return this->read(buf, max_len); }
   virtual void end() = 0;
+  virtual bool reopen(const char *url) { return false; }
 
   /// Advance a request started with HttpRequestComponent::begin(); call from the main loop until it is no
   /// longer pending. Containers from start() are already done. Most calls return quickly, but on ESP-IDF the

@@ -55,8 +55,17 @@ class PrometheusHandler final : public AsyncWebHandler, public Component {
 
   void setup() override {
     this->base_->init();
+    note_registration(
+        [](void *base, void *, void *) { static_cast<web_server_base::WebServerBase *>(base)->release(); }, this->base_,
+        this, nullptr);
     this->base_->add_handler(this);
   }
+#ifdef USE_ESP32
+  bool teardown() override {
+    this->base_->remove_handler(this);
+    return !this->base_->handler_busy(this);
+  }
+#endif
   float get_setup_priority() const override {
     // After WiFi
     return setup_priority::WIFI - 1.0f;
