@@ -18,23 +18,26 @@ def _new_sensor(name: str) -> cg.MockObj:
     )
 
 
-def test_entities_are_emitted_in_order() -> None:
+def test_entities_get_a_count_and_no_table() -> None:
     CORE.platform_counts["sensor"] = 2
     app_lists.add_entity("sensor", _new_sensor("s_b"))
     app_lists.add_entity("sensor", _new_sensor("s_a"))
     app_lists.schedule_emit()
     CORE.flush_tasks()
-    assert _global_lines() == [
-        (
-            "decltype(esphome::app_lists::APP_SENSOR_LIST) esphome::app_lists::APP_SENSOR_LIST PROGMEM = {"
-            "reinterpret_cast<Sensor *>(esphome__s_b__pstorage), "
-            "reinterpret_cast<Sensor *>(esphome__s_a__pstorage)};"
-        )
-    ]
+    assert _global_lines() == []
+    assert "APP_SENSOR_LIST" not in CORE.cpp_global_section
     assert get_define_value("ESPHOME_ENTITY_SENSOR_COUNT") == "2"
 
 
-def test_alias_resolves_to_its_static_object() -> None:
+def test_count_is_the_platform_count() -> None:
+    CORE.platform_counts["sensor"] = 3
+    app_lists.add_entity("sensor", _new_sensor("only_one"))
+    app_lists.schedule_emit()
+    CORE.flush_tasks()
+    assert get_define_value("ESPHOME_ENTITY_SENSOR_COUNT") == "3"
+
+
+def test_alias_of_a_static_object_is_accepted() -> None:
     target = _new_sensor("real_sensor")
     alias = cg.Pvariable(
         ID("alias_sensor", is_declaration=True, type=cg.esphome_ns.class_("Sensor")),
@@ -44,9 +47,8 @@ def test_alias_resolves_to_its_static_object() -> None:
     app_lists.add_entity("sensor", alias)
     app_lists.schedule_emit()
     CORE.flush_tasks()
-    assert _global_lines()[-1].endswith(
-        "PROGMEM = {reinterpret_cast<Sensor *>(esphome__real_sensor__pstorage)};"
-    )
+    assert get_define_value("ESPHOME_ENTITY_SENSOR_COUNT") == "1"
+    assert _global_lines() == []
 
 
 def test_runtime_pointer_is_rejected() -> None:
@@ -74,16 +76,13 @@ def test_use_define_adds_the_datetime_prefix() -> None:
     assert app_lists.use_define("media_source") == "USE_MEDIA_SOURCE"
 
 
-def test_directly_defined_use_gets_its_list() -> None:
+def test_directly_defined_use_gets_its_count() -> None:
     cg.add_define("USE_INFRARED")
     app_lists.schedule_emit()
     CORE.flush_tasks()
     assert get_define_value("ESPHOME_ENTITY_INFRARED_COUNT") == "0"
     assert get_define_value("USE_IR_RF") is not None
-    assert (
-        "esphome::app_lists::APP_INFRARED_LIST PROGMEM = {nullptr};"
-        in CORE.cpp_global_section
-    )
+    assert "APP_INFRARED_LIST" not in CORE.cpp_global_section
 
 
 @pytest.mark.parametrize(
@@ -120,9 +119,7 @@ def test_platform_list_emission(
     assert get_define_value(count_define) == "1"
     for define in use_defines:
         assert get_define_value(define) is not None
-    assert any(
-        f"app_lists::{list_name} PROGMEM = {{" in line for line in _global_lines()
-    )
+    assert list_name not in CORE.cpp_global_section
 
 
 @pytest.mark.parametrize(

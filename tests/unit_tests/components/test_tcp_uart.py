@@ -51,6 +51,7 @@ def test_turn_timeout_with_several_connections_is_accepted() -> None:
         },
         {"role": "client", "host": "10.0.0.1", "port": 502, "turn_timeout": "200ms"},
         {"role": "server", "port": 502, "turn_timeout": "200ms"},
+        {"role": "client", "host": "192.0.2.10", "port": 502, "max_connections": 2},
     ],
     ids=[
         "too_many_connections",
@@ -58,6 +59,7 @@ def test_turn_timeout_with_several_connections_is_accepted() -> None:
         "long_turn_timeout",
         "client",
         "single_connection",
+        "client_max_connections",
     ],
 )
 def test_invalid_config_is_rejected(config: dict[str, Any]) -> None:

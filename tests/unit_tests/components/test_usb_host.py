@@ -46,6 +46,16 @@ from esphome.types import ConfigType
             id="different_manufacturer",
         ),
         pytest.param(
+            {"id": "a", "vid": 0x303A, "pid": 0, "product": "ZBT-2"},
+            {"id": "b", "vid": 0x303A, "pid": 0x4001, "product": "ZWA-2"},
+            id="wildcard_pid_separated_by_product",
+        ),
+        pytest.param(
+            {"id": "a", "vid": 0, "pid": 0x4001},
+            {"id": "b", "vid": 0x303A, "pid": 0x4002},
+            id="wildcard_vid_different_pid",
+        ),
+        pytest.param(
             {
                 "id": "a",
                 "vid": 0x303A,
@@ -60,15 +70,16 @@ from esphome.types import ConfigType
             },
             id="different_interface_description",
         ),
+        # No vid/pid at all: routed by device class, which this check cannot see.
         pytest.param(
-            {"id": "a", "vid": 0x303A, "pid": 0, "product": "ZBT-2"},
-            {"id": "b", "vid": 0x303A, "pid": 0x4001, "product": "ZWA-2"},
-            id="wildcard_pid_separated_by_product",
+            {"id": "a", "vid": 0, "pid": 0},
+            {"id": "b", "vid": 0x303A, "pid": 0x4001, "product": "ZBT-2"},
+            id="class_routed_entry_is_not_compared",
         ),
         pytest.param(
-            {"id": "a", "vid": 0, "pid": 0x4001},
-            {"id": "b", "vid": 0x303A, "pid": 0x4002},
-            id="wildcard_vid_different_pid",
+            {"id": "a"},
+            {"id": "b", "vid": 0x303A, "pid": 0x4001},
+            id="entry_without_ids_is_not_compared",
         ),
     ],
 )
@@ -104,11 +115,6 @@ def test_disjoint_clients_are_accepted(first: ConfigType, second: ConfigType) ->
                 "interface_description": "Zigbee",
             },
             id="unfiltered_shadows_interface_filtered",
-        ),
-        pytest.param(
-            {"id": "a", "vid": 0, "pid": 0},
-            {"id": "b", "vid": 0x303A, "pid": 0x4001, "product": "ZBT-2"},
-            id="zero_ids_match_every_device",
         ),
         pytest.param(
             {"id": "a", "vid": 0x303A, "pid": 0},

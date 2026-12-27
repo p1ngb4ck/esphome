@@ -2,7 +2,11 @@
 
 import re
 
-from tests.component_tests.helpers import INTERNAL_BIT, extract_packed_value
+from tests.component_tests.helpers import (
+    INTERNAL_BIT,
+    extract_packed_value,
+    get_define_value,
+)
 
 
 def test_binary_sensor_is_setup(generate_main):
@@ -18,7 +22,9 @@ def test_binary_sensor_is_setup(generate_main):
 
     # Then
     assert "static gpio::GPIOBinarySensor *const" in main_cpp
-    assert "esphome::app_lists::APP_BINARY_SENSOR_LIST PROGMEM = {" in main_cpp
+    assert "App.register_binary_sensor(bs_1, " in main_cpp
+    assert "APP_BINARY_SENSOR_LIST" not in main_cpp
+    assert get_define_value("ESPHOME_ENTITY_BINARY_SENSOR_COUNT") == "4"
 
 
 def test_binary_sensor_sets_mandatory_fields(generate_main):
@@ -34,7 +40,7 @@ def test_binary_sensor_sets_mandatory_fields(generate_main):
 
     # Then
     assert (
-        'esphome::Application::configure_binary_sensor(bs_1, ESPHOME_PSTR("test bs1"),'
+        'App.register_binary_sensor(bs_1, ESPHOME_PSTR("test bs1"),'
         in main_cpp
     )
     assert "bs_1->set_pin(" in main_cpp
