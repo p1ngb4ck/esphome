@@ -1,3 +1,5 @@
+from esphome.components.mipi import delay
+
 from . import DsiDriverChip
 
 # Standalone display
@@ -19,6 +21,7 @@ DsiDriverChip(
     reset_pin={"xl9535": None, "number": 2},
     requires={"psram"},
     initsequence=(
+        delay(120),
         (0xE0, 0x00),
         (0xE1, 0x93),
         (0xE2, 0x65),

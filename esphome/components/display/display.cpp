@@ -1,5 +1,6 @@
 #include "display.h"
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 #include <numbers>
 #include "display_color_utils.h"
@@ -7,6 +8,14 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include <algorithm>
+#ifdef USE_OUTPUT
+#include "esphome/components/output/float_output.h"
+#endif
+#ifdef USE_ESP32
+#include <nvs.h>
+#include <nvs_flash.h>
+#endif
 
 namespace esphome::display {
 ESPHOME_LOG_TAG(TAG, "display");
@@ -974,4 +983,131 @@ const LogString *text_align_to_string(TextAlign textalign) {
       return LOG_STR("UNKNOWN");
   }
 }
+#ifdef USE_ESP32
+static const char *const CLIENT_NS = "pkg_core";
+
+bool DisplayClient::load_stored(char *model, size_t model_len, size_t *width, size_t *height, uint8_t *transforms,
+                                int *rotation) {
+  nvs_handle_t handle = 0;
+  if (nvs_open_from_partition(NVS_DEFAULT_PART_NAME, CLIENT_NS, NVS_READONLY, &handle) != ESP_OK)
+    return false;
+  uint16_t w = 0, h = 0, rot = 0;
+  uint8_t tf = 0;
+  bool ok = nvs_get_u16(handle, "disp_w", &w) == ESP_OK && nvs_get_u16(handle, "disp_h", &h) == ESP_OK &&
+            nvs_get_u8(handle, "disp_tf", &tf) == ESP_OK && nvs_get_u16(handle, "disp_rot", &rot) == ESP_OK;
+  if (ok && model != nullptr && model_len > 0) {
+    size_t len = model_len;
+    if (nvs_get_str(handle, "disp_model", model, &len) != ESP_OK)
+      model[0] = '\0';
+  }
+  nvs_close(handle);
+  if (!ok)
+    return false;
+  if (width != nullptr)
+    *width = w;
+  if (height != nullptr)
+    *height = h;
+  if (transforms != nullptr)
+    *transforms = tf;
+  if (rotation != nullptr)
+    *rotation = rot;
+  return true;
+}
+
+void DisplayClient::persist_once(const char *model) {
+  int rotation = 0;
+  if (load_stored(nullptr, 0, nullptr, nullptr, nullptr, &rotation)) {
+    this->view_rotation_ = rotation;
+    return;
+  }
+  nvs_handle_t handle = 0;
+  if (nvs_open_from_partition(NVS_DEFAULT_PART_NAME, CLIENT_NS, NVS_READWRITE, &handle) != ESP_OK)
+    return;
+  nvs_set_str(handle, "disp_model", model != nullptr ? model : "");
+  nvs_set_u16(handle, "disp_w", static_cast<uint16_t>(this->width_));
+  nvs_set_u16(handle, "disp_h", static_cast<uint16_t>(this->height_));
+  nvs_set_u8(handle, "disp_tf", this->hw_transforms_);
+  nvs_set_u16(handle, "disp_rot", static_cast<uint16_t>(this->view_rotation_));
+  nvs_commit(handle);
+  nvs_close(handle);
+}
+#else
+bool DisplayClient::load_stored(char *model, size_t model_len, size_t *width, size_t *height, uint8_t *transforms,
+                                int *rotation) {
+  return false;
+}
+void DisplayClient::persist_once(const char *model) {}
+#endif
+
+void DisplayClient::set_color_depth(const char *depth) {
+  const int bits = depth != nullptr ? std::atoi(depth) : 0;
+  if ((bits == 16 && (this->color_depths_ & DISPLAY_COLOR_DEPTH_16) != 0) ||
+      (bits == 24 && (this->color_depths_ & DISPLAY_COLOR_DEPTH_24) != 0))
+    this->color_bits_ = bits;
+}
+
+void DisplayClient::set_backlight(output::FloatOutput *backlight) {
+  this->backlight_ = backlight;
+  note_registration(&DisplayClient::clear_backlight_, this, backlight, nullptr);
+  this->backlight_pref_ = global_preferences->make_preference<float>(fnv1_hash("display_backlight"));
+  float level = 1.0f;
+  if (this->backlight_pref_.load(&level) && level >= 0.0f && level <= 1.0f)
+    this->backlight_level_ = level;
+  if (this->backlight_ready_ && this->backlight_set_ == nullptr)
+    this->write_backlight(this->backlight_level_);
+}
+
+void DisplayClient::clear_backlight_(void *target, void *backlight, void *) {
+  auto *self = static_cast<DisplayClient *>(target);
+  if (self->backlight_ == backlight)
+    self->backlight_ = nullptr;
+}
+
+void DisplayClient::set_backlight_control(void (*set)(void *context, float level), float (*get)(void *context),
+                                          void *context) {
+  this->backlight_set_ = set;
+  this->backlight_get_ = get;
+  this->backlight_context_ = context;
+  note_registration(&DisplayClient::clear_backlight_control_, this, context, nullptr);
+}
+
+void DisplayClient::clear_backlight_control_(void *target, void *context, void *) {
+  auto *self = static_cast<DisplayClient *>(target);
+  if (self->backlight_context_ != context)
+    return;
+  self->backlight_set_ = nullptr;
+  self->backlight_get_ = nullptr;
+  self->backlight_context_ = nullptr;
+}
+
+void DisplayClient::set_backlight_level(float level) {
+  level = std::clamp(level, 0.0f, 1.0f);
+  if (this->backlight_set_ != nullptr) {
+    this->backlight_set_(this->backlight_context_, level);
+    return;
+  }
+  this->backlight_level_ = level;
+  this->write_backlight(level);
+  this->backlight_pref_.save(&level);
+}
+
+float DisplayClient::get_backlight_level() const {
+  if (this->backlight_get_ != nullptr)
+    return this->backlight_get_(this->backlight_context_);
+  return this->backlight_level_;
+}
+
+void DisplayClient::write_backlight(float level) {
+#ifdef USE_OUTPUT
+  if (this->backlight_ != nullptr)
+    this->backlight_->set_level(level);
+#endif
+}
+
+void DisplayClient::restore_backlight() {
+  this->backlight_ready_ = true;
+  if (this->backlight_set_ == nullptr)
+    this->write_backlight(this->backlight_level_);
+}
+
 }  // namespace esphome::display

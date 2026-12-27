@@ -5,6 +5,9 @@
 #include "esphome/core/component.h"
 #include "i2c_bus.h"
 #include <driver/i2c_master.h>
+#if defined(USE_I2C_NVS_PINS) && defined(USE_PREFERENCES_BACKUP)
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
 
 namespace esphome::i2c {
 
@@ -36,6 +39,22 @@ class IDFI2CBus final : public InternalI2CBus, public Component {
   void set_scl_pullup_enabled(bool scl_pullup_enabled) { this->scl_pullup_enabled_ = scl_pullup_enabled; }
   void set_frequency(uint32_t frequency) { this->frequency_ = frequency; }
   void set_timeout(uint32_t timeout) { this->timeout_ = timeout; }
+#ifdef USE_I2C_NVS_PINS
+  void set_nvs_namespace(const char *ns);
+  const char *get_nvs_namespace() const { return this->nvs_namespace_; }
+  bool is_configured() const { return this->nvs_configured_; }
+  bool is_board_bus() const { return this->nvs_board_; }
+  bool slot_ready() const {
+    return (this->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION;
+  }
+  uint8_t used_pins(int8_t *out, uint8_t max) const;
+#ifdef USE_PREFERENCES_BACKUP
+  const char *bus_save(int sda, int scl, uint32_t frequency, bool pullup, preferences::NvsSlotsDone &&done,
+                       const void *owner = nullptr);
+  const char *bus_remove(preferences::NvsSlotsDone &&done, const void *owner = nullptr);
+  const char *bus_read(preferences::NvsSlotsDone &&done, const void *owner = nullptr);
+#endif
+#endif
 #if SOC_LP_I2C_SUPPORTED
   void set_lp_mode(bool lp_mode) { this->lp_mode_ = lp_mode; }
 #endif
@@ -66,6 +85,12 @@ class IDFI2CBus final : public InternalI2CBus, public Component {
     i2c_master_dev_handle_t dev;
   };
   StaticVector<FrequencyDevice, I2C_PORT_FREQUENCY_COUNT + 1> devices_;
+#endif
+#ifdef USE_I2C_NVS_PINS
+  bool apply_nvs_pins_();
+  const char *nvs_namespace_{nullptr};
+  bool nvs_configured_{true};
+  bool nvs_board_{false};
 #endif
   i2c_master_bus_handle_t bus_{};
   i2c_port_t port_{};

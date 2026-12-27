@@ -4,6 +4,10 @@
 #include "mipi_dsi.h"
 #include "esphome/core/helpers.h"
 #include "hal/mipi_dsi_hal.h"
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+#include <cmath>
+#include "esp_cache.h"
+#endif
 #include "hal/mipi_dsi_host_ll.h"
 
 #include <hal/axi_icm_ll.h>
@@ -52,8 +56,45 @@ void MipiDsi::smark_failed(const LogString *message, esp_err_t err) {
   this->mark_failed(message);
 }
 
+void MipiDsi::apply_model(const ModelData &d, GPIOPin *reset_pin, std::vector<GPIOPin *> enable_pins) {
+  this->model_ = d.name;
+    this->width_ = d.width;
+    this->height_ = d.height;
+    this->init_sequence_ = d.init_sequence;
+    this->init_sequence_len_ = d.init_sequence_len;
+    this->hsync_pulse_width_ = d.hsync_pulse_width;
+    this->hsync_back_porch_ = d.hsync_back_porch;
+    this->hsync_front_porch_ = d.hsync_front_porch;
+    this->vsync_pulse_width_ = d.vsync_pulse_width;
+    this->vsync_back_porch_ = d.vsync_back_porch;
+    this->vsync_front_porch_ = d.vsync_front_porch;
+    this->pclk_frequency_ = d.pclk_frequency;
+    this->lane_bit_rate_ = d.lane_bit_rate;
+    this->lanes_ = d.lanes;
+    this->video_mode_ = d.video_mode;
+    this->frame_ack_ = d.frame_ack;
+    this->continuous_clock_ = d.continuous_clock;
+    this->video_mode_only_ = d.video_mode_only;
+    this->eotp_ = d.eotp;
+    this->lp_horizontal_blanking_ = d.lp_horizontal_blanking;
+    this->lp_vertical_active_ = d.lp_vertical_active;
+    this->generic_commands_ = d.generic_commands;
+    this->invert_colors_ = d.invert_colors;
+    this->read_registers_ = d.read_registers;
+    this->read_registers_count_ = d.read_registers_count;
+  this->hw_transforms_ = d.transforms;
+  this->reset_pin_ = reset_pin;
+  this->enable_pins_ = std::move(enable_pins);
+}
+
 void MipiDsi::setup() {
   ESP_LOGCONFIG(TAG, "Running Setup");
+  if (this->width_ == 0 || this->height_ == 0) {
+    this->mark_failed(LOG_STR("No display model chosen"));
+    return;
+  }
+  this->persist_once(this->model_);
+  this->color_depth_ = this->color_bits_ == 24 ? display::COLOR_BITNESS_888 : display::COLOR_BITNESS_565;
 
   if (!this->enable_pins_.empty()) {
     for (auto *pin : this->enable_pins_) {
@@ -165,7 +206,7 @@ void MipiDsi::setup() {
   }
   if (!this->generic_commands_ && !this->send_init_sequence_(when))
     return;
-  if (!this->video_mode_only_ && this->brightness_.has_value()) {
+  if (this->brightness_.has_value() && !this->video_mode_only_) {
     const uint8_t brightness = this->brightness_.value();
     err = esp_lcd_panel_io_tx_param(this->io_handle_, BRIGHTNESS_CMD, &brightness, 1);
     if (err != ESP_OK) {
@@ -208,10 +249,209 @@ void MipiDsi::setup() {
   axi_icm_ll_set_dw_gdma_qos_arbiter_prio(0, 0, DSI_DMA_READ_PRIORITY);
   axi_icm_ll_set_dw_gdma_qos_arbiter_prio(1, 0, DSI_DMA_READ_PRIORITY);
 
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+  this->boot_start_();
+#endif
+  this->restore_backlight();
   ESP_LOGCONFIG(TAG, "MIPI DSI setup complete");
 }
 
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+static constexpr int BOOT_RING_RADIUS = 112;
+static constexpr float BOOT_RING_HALF_WIDTH = 2.5f;
+static constexpr float BOOT_HEAD_RADIUS = 6.0f;
+static constexpr int BOOT_HEAD_DOT = 8;
+static constexpr int BOOT_RING_POINTS = 180;
+static constexpr int BOOT_START_PERCENT = 10;
+static constexpr int BOOT_FILL_START = 60;
+
+static void boot_put_888(uint8_t *pixel, const Color &color) {
+  pixel[0] = color.b;
+  pixel[1] = color.g;
+  pixel[2] = color.r;
+}
+
+void MipiDsi::boot_rect_(int x, int y, int w, int h, Color color) {
+  auto *fb = static_cast<uint16_t *>(this->draw_fb_);
+  const int stride = static_cast<int>(this->width_);
+  if (this->get_bytes_per_pixel() == 3) {
+    auto *fb8 = static_cast<uint8_t *>(this->draw_fb_);
+    for (int row = 0; row < h; row++) {
+      for (int col = 0; col < w; col++)
+        boot_put_888(fb8 + (static_cast<size_t>(y + row) * stride + x + col) * 3, color);
+    }
+    return;
+  }
+  const uint16_t raw = display::ColorUtil::color_to_565(color);
+  const uint16_t value = this->big_endian_ ? convert_big_endian(raw) : raw;
+  for (int row = 0; row < h; row++)
+    std::fill_n(fb + (y + row) * stride + x, w, value);
+}
+
+void MipiDsi::boot_sync_(int top, int rows) {
+  auto *fb = static_cast<uint8_t *>(this->draw_fb_);
+  const size_t row_bytes = this->width_ * this->get_bytes_per_pixel();
+  esp_cache_msync(fb + static_cast<size_t>(top) * row_bytes, static_cast<size_t>(rows) * row_bytes,
+                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+}
+
+static Color boot_mix(const Color &from, const Color &to, int weight) {
+  const auto mix = [weight](uint8_t a, uint8_t b) { return static_cast<uint8_t>(a + (b - a) * weight / 255); };
+  return Color(mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b));
+}
+
+void MipiDsi::boot_ring_paint_(int head) {
+  const Color ring(0x2A, 0x2E, 0x3D);
+  const Color accent(0x7A, 0xA2, 0xF7);
+  auto *fb = static_cast<uint16_t *>(this->draw_fb_);
+  const int stride = static_cast<int>(this->width_);
+  const float outer = BOOT_RING_RADIUS + BOOT_RING_HALF_WIDTH + 1.0f;
+  const float inner = BOOT_RING_RADIUS - BOOT_RING_HALF_WIDTH - 1.0f;
+  const int rows = static_cast<int>(ceilf(outer));
+  const float turn = 2.0f * static_cast<float>(M_PI);
+  const bool wide = this->get_bytes_per_pixel() == 3;
+  const auto put = [&](int dx, int dy, float y2) {
+    const float distance = sqrtf(static_cast<float>(dx * dx) + y2);
+    const float cover = std::min(1.0f, BOOT_RING_HALF_WIDTH + 0.5f - fabsf(distance - BOOT_RING_RADIUS));
+    if (cover <= 0.0f)
+      return;
+    float angle = atan2f(static_cast<float>(dx), static_cast<float>(-dy));
+    if (angle < 0.0f)
+      angle += turn;
+    const float position = angle / turn * BOOT_RING_POINTS;
+    Color color = ring;
+    if (head > 0 && position <= static_cast<float>(head))
+      color = boot_mix(ring, accent, BOOT_FILL_START + static_cast<int>((255 - BOOT_FILL_START) * position / head));
+    const Color mixed = boot_mix(this->boot_background_, color, static_cast<int>(cover * 255.0f));
+    const size_t at = static_cast<size_t>(this->boot_cy_ + dy) * stride + this->boot_cx_ + dx;
+    if (wide) {
+      boot_put_888(static_cast<uint8_t *>(this->draw_fb_) + at * 3, mixed);
+      return;
+    }
+    const uint16_t raw = display::ColorUtil::color_to_565(mixed);
+    fb[at] = this->big_endian_ ? convert_big_endian(raw) : raw;
+  };
+  for (int dy = -rows; dy <= rows; dy++) {
+    const float y2 = static_cast<float>(dy * dy);
+    if (y2 > outer * outer)
+      continue;
+    const int from = y2 < inner * inner ? static_cast<int>(floorf(sqrtf(inner * inner - y2))) : 0;
+    const int to = static_cast<int>(ceilf(sqrtf(outer * outer - y2)));
+    for (int dx = from; dx <= to; dx++) {
+      put(dx, dy, y2);
+      if (dx != 0)
+        put(-dx, dy, y2);
+    }
+  }
+}
+
+void MipiDsi::boot_head_paint_(int head, Color color) {
+  auto *fb = static_cast<uint16_t *>(this->draw_fb_);
+  const int stride = static_cast<int>(this->width_);
+  const float angle = static_cast<float>(head) * 2.0f * static_cast<float>(M_PI) / BOOT_RING_POINTS;
+  const float cx = static_cast<float>(this->boot_cx_) + sinf(angle) * BOOT_RING_RADIUS;
+  const float cy = static_cast<float>(this->boot_cy_) - cosf(angle) * BOOT_RING_RADIUS;
+  const int reach = static_cast<int>(ceilf(BOOT_HEAD_RADIUS + 1.0f));
+  for (int y = static_cast<int>(cy) - reach; y <= static_cast<int>(cy) + reach; y++) {
+    for (int x = static_cast<int>(cx) - reach; x <= static_cast<int>(cx) + reach; x++) {
+      const float dx = static_cast<float>(x) - cx;
+      const float dy = static_cast<float>(y) - cy;
+      const float cover = std::min(1.0f, BOOT_HEAD_RADIUS + 0.5f - sqrtf(dx * dx + dy * dy));
+      if (cover <= 0.0f)
+        continue;
+      if (this->get_bytes_per_pixel() == 3) {
+        uint8_t *p = static_cast<uint8_t *>(this->draw_fb_) + (static_cast<size_t>(y) * stride + x) * 3;
+        boot_put_888(p, boot_mix(Color(p[2], p[1], p[0]), color, static_cast<int>(cover * 255.0f)));
+        continue;
+      }
+      uint16_t &pixel = fb[y * stride + x];
+      const uint16_t now = this->big_endian_ ? convert_big_endian(pixel) : pixel;
+      const Color under((now >> 11 & 0x1F) * 255 / 31, (now >> 5 & 0x3F) * 255 / 63, (now & 0x1F) * 255 / 31);
+      const uint16_t raw = display::ColorUtil::color_to_565(boot_mix(under, color, static_cast<int>(cover * 255.0f)));
+      pixel = this->big_endian_ ? convert_big_endian(raw) : raw;
+    }
+  }
+}
+
+void MipiDsi::boot_start_() {
+  const uint8_t bpp = this->get_bytes_per_pixel();
+  if (this->boot_image_ == nullptr || this->draw_fb_ == nullptr || (bpp != 2 && bpp != 3))
+    return;
+  const int image_w = this->boot_image_->get_width();
+  const int image_h = this->boot_image_->get_height();
+  const int fb_w = static_cast<int>(this->width_);
+  const int fb_h = static_cast<int>(this->height_);
+  if (image_w > fb_w || image_h > fb_h || fb_h / 2 < BOOT_RING_RADIUS + BOOT_HEAD_DOT)
+    return;
+  auto *fb = static_cast<uint16_t *>(this->draw_fb_);
+  const auto pixel = [this](int x, int y) {
+    const uint16_t value = display::ColorUtil::color_to_565(this->boot_image_->get_pixel(x, y));
+    return this->big_endian_ ? convert_big_endian(value) : value;
+  };
+  this->boot_background_ = this->boot_image_->get_pixel(0, 0);
+  const int left = (fb_w - image_w) / 2;
+  const int top = (fb_h - image_h) / 2;
+  if (bpp == 3) {
+    auto *fb8 = static_cast<uint8_t *>(this->draw_fb_);
+    for (size_t i = 0; i != static_cast<size_t>(fb_w) * fb_h; i++)
+      boot_put_888(fb8 + i * 3, this->boot_background_);
+    for (int y = 0; y < image_h; y++) {
+      for (int x = 0; x < image_w; x++)
+        boot_put_888(fb8 + (static_cast<size_t>(top + y) * fb_w + left + x) * 3, this->boot_image_->get_pixel(x, y));
+    }
+  } else {
+    std::fill_n(fb, fb_w * fb_h, pixel(0, 0));
+    for (int y = 0; y < image_h; y++) {
+      for (int x = 0; x < image_w; x++)
+        fb[(top + y) * fb_w + left + x] = pixel(x, y);
+    }
+  }
+  this->boot_cx_ = fb_w / 2;
+  this->boot_cy_ = fb_h / 2;
+  this->boot_base_ = std::min<uint8_t>(App.setup_percent(), 99);
+  this->boot_ring_paint_(0);
+  this->boot_sync_(0, fb_h);
+  this->boot_active_ = true;
+  App.set_setup_progress_callback([](void *arg) { static_cast<MipiDsi *>(arg)->boot_paint_(); }, this);
+  this->boot_paint_();
+}
+
+void MipiDsi::boot_paint_() {
+  if (!this->boot_active_)
+    return;
+  const Color accent(0x7A, 0xA2, 0xF7);
+  const int raw = std::max<int>(this->boot_base_, std::max<uint8_t>(App.setup_percent(), this->boot_percent_));
+  const int mapped = BOOT_START_PERCENT + (raw - this->boot_base_) * (100 - BOOT_START_PERCENT) / (100 - this->boot_base_);
+  this->boot_shown_ = std::max<uint8_t>(this->boot_shown_, static_cast<uint8_t>(std::min(mapped, 100)));
+  const int before = static_cast<int>(this->boot_step_);
+  const int head = BOOT_RING_POINTS * static_cast<int>(this->boot_shown_) / 100;
+  if (head == before)
+    return;
+  this->boot_step_ = static_cast<uint32_t>(head);
+  if (before != 0) {
+    const float angle = static_cast<float>(before) * 2.0f * static_cast<float>(M_PI) / BOOT_RING_POINTS;
+    const int reach = static_cast<int>(ceilf(BOOT_HEAD_RADIUS + 1.0f));
+    this->boot_rect_(this->boot_cx_ + static_cast<int>(sinf(angle) * BOOT_RING_RADIUS) - reach - 1,
+                     this->boot_cy_ - static_cast<int>(cosf(angle) * BOOT_RING_RADIUS) - reach - 1, 2 * reach + 3, 2 * reach + 3,
+                     this->boot_background_);
+  }
+  this->boot_ring_paint_(head);
+  this->boot_head_paint_(head, accent);
+  this->boot_sync_(this->boot_cy_ - BOOT_RING_RADIUS - BOOT_HEAD_DOT, 2 * (BOOT_RING_RADIUS + BOOT_HEAD_DOT));
+}
+
+void MipiDsi::boot_end_() {
+  if (!this->boot_active_)
+    return;
+  this->boot_active_ = false;
+  App.set_setup_progress_callback(nullptr, nullptr);
+}
+#endif
+
 void MipiDsi::present_dsi_frame_buffer(void *fb) {
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+  this->boot_end_();
+#endif
   esp_lcd_panel_draw_bitmap(this->handle_, 0, 0, this->width_, this->height_, fb);
   xSemaphoreTake(this->io_lock_, 0);
   this->draw_fb_ = fb;
@@ -228,6 +468,10 @@ uint8_t MipiDsi::get_scanout_buffers(void **out, uint8_t max, display::ColorBitn
 }
 
 void MipiDsi::present_scanout_buffer(void *buffer) {
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+  if (buffer != this->draw_fb_)
+    this->boot_end_();
+#endif
   esp_lcd_panel_draw_bitmap(this->handle_, 0, 0, 1, 1, buffer);
   xSemaphoreTake(this->io_lock_, 0);
   this->draw_fb_ = buffer;
@@ -350,6 +594,9 @@ void MipiDsi::draw_pixels_internal(int x_start, int y_start, int w, int h, const
 
 void MipiDsi::write_to_display_(int x_start, int y_start, int w, int h, const uint8_t *ptr, int x_offset, int y_offset,
                                 int x_pad) {
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+  this->boot_end_();
+#endif
   esp_err_t err = ESP_OK;
   auto bytes_per_pixel = 3 - this->color_depth_;
   auto stride = (x_offset + w + x_pad) * bytes_per_pixel;

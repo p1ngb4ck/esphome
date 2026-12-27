@@ -4,7 +4,7 @@ import re
 import sys
 from typing import Any
 
-from esphome import pins
+from esphome import automation, pins
 import esphome.codegen as cg
 from esphome.components import esp32
 from esphome.components.esp32 import (
@@ -40,8 +40,11 @@ from esphome.const import (
     CONF_DEVICE,
     CONF_FREQUENCY,
     CONF_I2C_ID,
+    CONF_ID,
     CONF_INVERTED,
     CONF_LOW_POWER_MODE,
+    CONF_ON_ERROR,
+    CONF_PULLUP,
     CONF_SCAN,
     CONF_SCL,
     CONF_SDA,
@@ -183,6 +186,10 @@ def validate_config(config: ConfigType) -> ConfigType:
                     f"'{CONF_INVERTED}' is not supported on the I2C pins",
                     [key, CONF_INVERTED],
                 )
+    if CORE.is_esp32 and CONF_NVS_NAMESPACE not in config:
+        for key in (CONF_SDA, CONF_SCL):
+            if key not in config:
+                config[key] = _i2c_pin_number(key.upper())
     if CORE.is_nrf52:
         _validate_pins_in_bus_domain(config)
     if CORE.is_rp2:
@@ -224,6 +231,7 @@ def validate_host_config(config: ConfigType) -> ConfigType:
 
 
 CONF_BUS_RECOVERY = "bus_recovery"
+CONF_NVS_NAMESPACE = "nvs_namespace"
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
@@ -231,7 +239,6 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(): _bus_declare_type,
             cv.SplitDefault(
                 CONF_SDA,
-                esp32="SDA",
                 esp8266="SDA",
                 rp2="SDA",
                 nrf52="SDA",
@@ -241,7 +248,6 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.SplitDefault(
                 CONF_SCL,
-                esp32="SCL",
                 esp8266="SCL",
                 rp2="SCL",
                 nrf52="SCL",
@@ -279,6 +285,9 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Optional(CONF_DEVICE): cv.All(
                 cv.only_on(PLATFORM_HOST), validate_device
+            ),
+            cv.Optional(CONF_NVS_NAMESPACE): cv.All(
+                cv.only_on_esp32, cv.string_strict, cv.Length(min=1, max=15)
             ),
         }
     ).extend(cv.COMPONENT_SCHEMA),
@@ -430,20 +439,118 @@ async def to_code(config: ConfigType) -> None:
     else:
         var = await cg.new_component(config)
 
-        cg.add(var.set_sda_pin(config[CONF_SDA]))
+        cg.add_optional(var.set_sda_pin, config.get(CONF_SDA))
         cg.add_optional(var.set_sda_pullup_enabled, config.get(CONF_SDA_PULLUP_ENABLED))
-        cg.add(var.set_scl_pin(config[CONF_SCL]))
+        cg.add_optional(var.set_scl_pin, config.get(CONF_SCL))
         cg.add_optional(var.set_scl_pullup_enabled, config.get(CONF_SCL_PULLUP_ENABLED))
 
         cg.add(var.set_frequency(int(config[CONF_FREQUENCY])))
         cg.add(var.set_scan(config[CONF_SCAN]))
-        if (timeout := config.get(CONF_TIMEOUT)) is not None:
-            cg.add(var.set_timeout(int(timeout.total_microseconds)))
-        if (bus_recovery := config.get(CONF_BUS_RECOVERY)) is not None:
-            cg.add(var.set_bus_recovery(bus_recovery))
+        if CONF_TIMEOUT in config:
+            cg.add(var.set_timeout(int(config[CONF_TIMEOUT].total_microseconds)))
+        if CONF_BUS_RECOVERY in config:
+            cg.add(var.set_bus_recovery(config[CONF_BUS_RECOVERY]))
         if CORE.using_arduino and not CORE.is_esp32:
             cg.add_library("Wire", None)
-        cg.add_optional(var.set_lp_mode, config.get(CONF_LOW_POWER_MODE))
+        if CONF_LOW_POWER_MODE in config:
+            cg.add(var.set_lp_mode(bool(config[CONF_LOW_POWER_MODE])))
+        if CORE.is_esp32 and (namespace := config.get(CONF_NVS_NAMESPACE)):
+            cg.add_define("USE_I2C_NVS_PINS")
+            cg.add(var.set_nvs_namespace(namespace))
+
+
+CONF_ON_SAVED = "on_saved"
+CONF_ON_REMOVED = "on_removed"
+CONF_ON_READ = "on_read"
+CONF_BUS = "bus"
+BusSaveAction = i2c_ns.class_("BusSaveAction", automation.Action)
+BusRemoveAction = i2c_ns.class_("BusRemoveAction", automation.Action)
+BusReadAction = i2c_ns.class_("BusReadAction", automation.Action)
+
+_BUS_ACTION_BASE = {
+    cv.Required(CONF_BUS): cv.valid_name,
+    cv.Optional(CONF_ON_ERROR): automation.validate_automation(single=True),
+}
+BUS_SAVE_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            **_BUS_ACTION_BASE,
+            cv.Required(CONF_SDA): cv.templatable(cv.int_range(min=0, max=63)),
+            cv.Required(CONF_SCL): cv.templatable(cv.int_range(min=0, max=63)),
+            cv.Optional(CONF_FREQUENCY, default=100000): cv.templatable(cv.int_range(min=1000, max=1000000)),
+            cv.Optional(CONF_PULLUP, default=True): cv.templatable(cv.boolean),
+            cv.Optional(CONF_ON_SAVED): automation.validate_automation(single=True),
+        }
+    ),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+BUS_REMOVE_SCHEMA = cv.All(
+    cv.Schema({**_BUS_ACTION_BASE, cv.Optional(CONF_ON_REMOVED): automation.validate_automation(single=True)}),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+BUS_READ_SCHEMA = cv.All(
+    cv.Schema({**_BUS_ACTION_BASE, cv.Optional(CONF_ON_READ): automation.validate_automation(single=True)}),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+
+
+def _bus_slot_config(bus_name: str) -> ConfigType:
+    for conf in CORE.config.get(DOMAIN, []):
+        if conf[CONF_ID].id == bus_name:
+            if CONF_NVS_NAMESPACE not in conf:
+                raise cv.Invalid(f"I2C bus '{bus_name}' has no nvs_namespace: it is no bus slot")
+            return conf
+    raise cv.Invalid(f"I2C bus '{bus_name}' not found")
+
+
+async def _bus_action(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments) -> MockObj:
+    bus_conf = _bus_slot_config(config[CONF_BUS])
+    var = cg.new_Pvariable(action_id, template_arg, bus_conf[CONF_NVS_NAMESPACE])
+    if error_conf := config.get(CONF_ON_ERROR):
+        await automation.build_automation(var.get_error_trigger(), [(cg.std_string, "error")], error_conf)
+    return var
+
+
+@automation.register_action("i2c.bus_save", BusSaveAction, BUS_SAVE_SCHEMA, synchronous=False)
+async def bus_save_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    cg.add(var.set_sda(await cg.templatable(config[CONF_SDA], args, cg.int_)))
+    cg.add(var.set_scl(await cg.templatable(config[CONF_SCL], args, cg.int_)))
+    cg.add(var.set_frequency(await cg.templatable(config[CONF_FREQUENCY], args, cg.uint32)))
+    cg.add(var.set_pullup(await cg.templatable(config[CONF_PULLUP], args, cg.bool_)))
+    if saved_conf := config.get(CONF_ON_SAVED):
+        await automation.build_automation(var.get_saved_trigger(), [], saved_conf)
+    return var
+
+
+@automation.register_action("i2c.bus_remove", BusRemoveAction, BUS_REMOVE_SCHEMA, synchronous=False)
+async def bus_remove_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    if removed_conf := config.get(CONF_ON_REMOVED):
+        await automation.build_automation(var.get_removed_trigger(), [], removed_conf)
+    return var
+
+
+@automation.register_action("i2c.bus_read", BusReadAction, BUS_READ_SCHEMA, synchronous=False)
+async def bus_read_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    if read_conf := config.get(CONF_ON_READ):
+        await automation.build_automation(
+            var.get_read_trigger(),
+            [
+                (cg.int_, "sda"),
+                (cg.int_, "scl"),
+                (cg.uint32, "frequency"),
+                (cg.bool_, "pullup"),
+                (cg.bool_, "board"),
+                (cg.bool_, "configured"),
+            ],
+            read_conf,
+        )
+    return var
 
 
 def i2c_device_schema(default_address: int | None) -> cv.Schema:

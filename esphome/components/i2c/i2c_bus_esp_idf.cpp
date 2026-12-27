@@ -10,6 +10,13 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/core/progmem.h"
+#ifdef USE_I2C_NVS_PINS
+#include <nvs.h>
+#include <cstdlib>
+#ifdef USE_PREFERENCES_BACKUP
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
+#endif
 
 #ifdef USE_I2C_ISR_GUARD
 #include <esp_intr_alloc.h>
@@ -86,10 +93,129 @@ PROGMEM_STRING_TABLE(RecoveryStrings, "failed, SCL is held low on the bus", "fai
 // Maximum bytes to log in hex format (truncates larger transfers)
 static constexpr size_t I2C_MAX_LOG_BYTES = 32;
 
+#ifdef USE_I2C_NVS_PINS
+#ifdef USE_PREFERENCES_BACKUP
+static constexpr const char *const NVS_BUS_KEYS[] = {"sda", "scl", "freq", "pullup", "board", "recovery"};
+
+static void nvs_bus_written(void *slot) {
+  auto *bus = static_cast<IDFI2CBus *>(slot);
+  if (!bus->is_configured())
+    bus->setup();
+}
+
+static uint8_t nvs_bus_pins(const void *slot, int8_t *out, uint8_t max) {
+  return static_cast<const IDFI2CBus *>(slot)->used_pins(out, max);
+}
+
+static preferences::NvsSlots nvs_buses{.name = "i2c_buses",
+                                       .keys = NVS_BUS_KEYS,
+                                       .key_count = 6,
+                                       .u32_key = "freq",
+                                       .written = nvs_bus_written,
+                                       .pins = nvs_bus_pins};
+
+const char *IDFI2CBus::bus_save(int sda, int scl, uint32_t frequency, bool pullup, preferences::NvsSlotsDone &&done,
+                                const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a bus slot";
+  if (!this->slot_ready())
+    return "bus not started";
+  if (this->nvs_board_)
+    return "board bus";
+  if (sda < 0 || scl < 0 || sda >= GPIO_NUM_MAX || scl >= GPIO_NUM_MAX || !GPIO_IS_VALID_OUTPUT_GPIO(sda) ||
+      !GPIO_IS_VALID_OUTPUT_GPIO(scl))
+    return "invalid pin";
+  if (sda == scl)
+    return "same pin";
+  if (preferences::nvs_slots_pin_in_use(sda, this) || preferences::nvs_slots_pin_in_use(scl, this))
+    return "pin in use";
+  if (frequency < 1000 || frequency > 1000000)
+    return "frequency out of range";
+  char sda_text[4];
+  char scl_text[4];
+  char freq_text[11];
+  snprintf(sda_text, sizeof(sda_text), "%d", sda);
+  snprintf(scl_text, sizeof(scl_text), "%d", scl);
+  snprintf(freq_text, sizeof(freq_text), "%lu", static_cast<unsigned long>(frequency));
+  const char *const values[6] = {sda_text, scl_text, freq_text, pullup ? "1" : "0", nullptr, nullptr};
+  return preferences::nvs_slots_save(&nvs_buses, this, values, std::move(done), owner);
+}
+
+const char *IDFI2CBus::bus_remove(preferences::NvsSlotsDone &&done, const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a bus slot";
+  if (!this->slot_ready())
+    return "bus not started";
+  if (this->nvs_board_)
+    return "board bus";
+  return preferences::nvs_slots_clear(&nvs_buses, this, std::move(done), owner);
+}
+
+const char *IDFI2CBus::bus_read(preferences::NvsSlotsDone &&done, const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a bus slot";
+  return preferences::nvs_slots_load(&nvs_buses, this, std::move(done), owner);
+}
+#endif
+
+uint8_t IDFI2CBus::used_pins(int8_t *out, uint8_t max) const {
+  if (this->nvs_namespace_ == nullptr || !this->slot_ready() || !this->nvs_configured_ || max < 2)
+    return 0;
+  out[0] = static_cast<int8_t>(this->sda_pin_);
+  out[1] = static_cast<int8_t>(this->scl_pin_);
+  return 2;
+}
+
+void IDFI2CBus::set_nvs_namespace(const char *ns) {
+  this->nvs_namespace_ = ns;
+#ifdef USE_PREFERENCES_BACKUP
+  preferences::nvs_slots_add(&nvs_buses, ns, this);
+#endif
+}
+
+bool IDFI2CBus::apply_nvs_pins_() {
+  nvs_handle_t handle;
+  if (nvs_open(this->nvs_namespace_, NVS_READONLY, &handle) != ESP_OK)
+    return false;
+  int8_t sda = -1;
+  int8_t scl = -1;
+  bool found = nvs_get_i8(handle, "sda", &sda) == ESP_OK && nvs_get_i8(handle, "scl", &scl) == ESP_OK && sda >= 0 &&
+               scl >= 0 && sda < GPIO_NUM_MAX && scl < GPIO_NUM_MAX;
+  if (found) {
+    this->sda_pin_ = static_cast<uint8_t>(sda);
+    this->scl_pin_ = static_cast<uint8_t>(scl);
+    uint32_t frequency = 0;
+    if (nvs_get_u32(handle, "freq", &frequency) == ESP_OK && frequency > 0)
+      this->frequency_ = frequency;
+    int8_t pullup = -1;
+    if (nvs_get_i8(handle, "pullup", &pullup) == ESP_OK && pullup >= 0) {
+      this->sda_pullup_enabled_ = pullup != 0;
+      this->scl_pullup_enabled_ = pullup != 0;
+    }
+    int8_t recovery = -1;
+    if (nvs_get_i8(handle, "recovery", &recovery) == ESP_OK && recovery >= 0)
+      this->bus_recovery_ = recovery != 0;
+  }
+  int8_t board = 0;
+  this->nvs_board_ = nvs_get_i8(handle, "board", &board) == ESP_OK && board > 0;
+  nvs_close(handle);
+  return found;
+}
+#endif
+
 void IDFI2CBus::setup() {
   static i2c_port_t next_hp_port = I2C_NUM_0;
 #if SOC_LP_I2C_SUPPORTED
   static i2c_port_t next_lp_port = LP_I2C_NUM_0;
+#endif
+#ifdef USE_I2C_NVS_PINS
+  if (this->nvs_namespace_ != nullptr) {
+    this->nvs_configured_ = this->apply_nvs_pins_();
+    if (!this->nvs_configured_) {
+      ESP_LOGD(TAG, "%s: no bus configured", this->nvs_namespace_);
+      return;
+    }
+  }
 #endif
 
   if (this->timeout_ > 13000) {
@@ -178,6 +304,12 @@ i2c_master_dev_handle_t IDFI2CBus::add_device_(uint32_t frequency) {
 }
 
 void IDFI2CBus::dump_config() {
+#ifdef USE_I2C_NVS_PINS
+  if (!this->nvs_configured_) {
+    ESP_LOGCONFIG(TAG, "I2C Bus %s: not configured", this->nvs_namespace_);
+    return;
+  }
+#endif
   ESP_LOGCONFIG(TAG, "I2C Bus:");
   ESP_LOGCONFIG(TAG,
                 "  SDA Pin: GPIO%u\n"
@@ -188,7 +320,6 @@ void IDFI2CBus::dump_config() {
     ESP_LOGCONFIG(TAG, "  Timeout: %" PRIu32 "us", this->timeout_);
   }
 #ifdef USE_I2C_ISR_GUARD
-  // Null when the IDF driver no longer allocates its interrupt through the wrapped call
   if (i2c_isr_guards[this->port_].handler == nullptr) {
     ESP_LOGW(TAG, "  Interrupt guard inactive");
   }

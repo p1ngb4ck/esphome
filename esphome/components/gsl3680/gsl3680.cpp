@@ -14,21 +14,18 @@ void GSL3680::setup() {
     this->reset_pin_->pin_mode(esphome::gpio::FLAG_OUTPUT);
     this->reset_pin_->setup();
 
-    this->reset_pin_->digital_write(false);
-    this->reset_pin_->digital_write(true);
-
-    auto err = this->init();
-    if (err != esphome::i2c::ERROR_OK) {
-        this->mark_failed(LOG_STR("I2C init error"));
-        return;
+    if (!this->start_task_.create(GSL3680::start_task_fn_, "gsl3680", 4096, this, 1, true)) {
+        this->state_.store(STATE_FAILED);
+        this->mark_failed(LOG_STR("Start task not created"));
     }
+}
 
-    this->interrupt_pin_->pin_mode(gpio::FLAG_INPUT | gpio::FLAG_PULLUP);
-    this->interrupt_pin_->setup();
-    this->attach_interrupt_(this->interrupt_pin_, gpio::INTERRUPT_FALLING_EDGE);
-
-    gsl_DataInit(gsl_config_data_id);
-    ESP_LOGI(TAG, "Setup complete");
+void GSL3680::start_task_fn_(void *arg) {
+    auto *self = static_cast<GSL3680 *>(arg);
+    self->reset_pin_->digital_write(false);
+    self->reset_pin_->digital_write(true);
+    self->state_.store(self->init() == esphome::i2c::ERROR_OK ? STATE_READY : STATE_FAILED);
+    vTaskSuspend(nullptr);
 }
 
 esphome::i2c::ErrorCode GSL3680::init() {
@@ -158,6 +155,23 @@ esphome::i2c::ErrorCode GSL3680::read_ram() {
 }
 
 void GSL3680::update_touches() {
+    uint8_t state = this->state_.load();
+    if (state != STATE_RUNNING) {
+        this->skip_update_ = true;
+        if (state == STATE_STARTING || !this->start_task_.deallocate())
+            return;
+        if (state == STATE_FAILED) {
+            this->mark_failed(LOG_STR("I2C init error"));
+            return;
+        }
+        this->interrupt_pin_->pin_mode(gpio::FLAG_INPUT | gpio::FLAG_PULLUP);
+        this->interrupt_pin_->setup();
+        this->attach_interrupt_(this->interrupt_pin_, gpio::INTERRUPT_FALLING_EDGE);
+        gsl_DataInit(gsl_config_data_id);
+        this->state_.store(STATE_RUNNING);
+        ESP_LOGI(TAG, "Setup complete");
+        return;
+    }
     uint16_t x[TOUCH_MAX_POINTS];
     uint16_t y[TOUCH_MAX_POINTS];
     uint16_t touch_strength[TOUCH_MAX_POINTS];

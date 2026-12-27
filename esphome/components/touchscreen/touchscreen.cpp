@@ -22,6 +22,7 @@ void Touchscreen::call_setup() {
     this->display_height_ = this->display_->get_height();
   }
   PollingComponent::call_setup();
+  hid::register_input(&this->hid_);
 }
 
 void Touchscreen::update() {
@@ -129,6 +130,16 @@ void Touchscreen::send_touches_() {
     for (auto *listener : this->touch_listeners_) {
       listener->update(touches);
     }
+    hid::TouchContact contacts[4];
+    uint8_t count = 0;
+    if (this->is_touched_) {
+      for (const auto &tp : touches) {
+        if (count == 4)
+          break;
+        contacts[count++] = {tp.id, tp.x, tp.y};
+      }
+    }
+    this->hid_.report_touch(contacts, count);
   }
   if (!this->is_touched_) {
     if (this->was_touched_) {

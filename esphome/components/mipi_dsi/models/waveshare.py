@@ -21,6 +21,7 @@ JD9365_10_1_DSI_TOUCH_A = DsiDriverChip(
     lane_bit_rate="1.5Gbps",
     color_order="RGB",
     initsequence=[
+        delay(120),
         (0xE0, 0x00),  # select userpage
         (0xE1, 0x93), (0xE2, 0x65), (0xE3, 0xF8),
         (0x80, 0x01),  # Select number of lanes (2)
@@ -80,6 +81,7 @@ DsiDriverChip(
     color_order="RGB",
     reset_pin=27,
     initsequence=[
+        delay(120),
         (0xB9, 0xF1, 0x12, 0x83),
         (0xB1, 0x00, 0x00, 0x00, 0xDA, 0x80),
         (0xB2, 0x3C, 0x12, 0x30),
@@ -124,6 +126,7 @@ DsiDriverChip(
     color_order="RGB",
     reset_pin=33,
     initsequence=[
+        delay(20),
         (0x80, 0x8B),
         (0x81, 0x78),
         (0x82, 0x84),
@@ -152,6 +155,7 @@ JD9365_3_4_DSI_TOUCH_C = DsiDriverChip(
     lane_bit_rate="1.5Gbps",
     color_order="RGB",
     initsequence=[
+        delay(120),
         (0xE0, 0x00),  # select userpage
         (0xE1, 0x93), (0xE2, 0x65), (0xE3, 0xF8),
         (0x80, 0x01),  # Select number of lanes (2)
@@ -209,6 +213,7 @@ JD9365_4_DSI_TOUCH_C = DsiDriverChip(
     lane_bit_rate="1.5Gbps",
     color_order="RGB",
     initsequence=[
+        delay(120),
         (0xE0, 0x00),  # select userpage
         (0xE1, 0x93), (0xE2, 0x65), (0xE3, 0xF8),
         (0x80, 0x01),  # Select number of lanes (2)
@@ -266,6 +271,7 @@ DsiDriverChip(
     lane_bit_rate="1.5Gbps",
     color_order="RGB",
     initsequence=[
+        delay(120),
         (0xE0, 0x00),  # select userpage
         (0xE1, 0x93), (0xE2, 0x65), (0xE3, 0xF8),
         (0x80, 0x01),  # Select number of lanes (2)
@@ -315,6 +321,7 @@ DsiDriverChip(
     no_transform=True,
     color_order="RGB",
     initsequence=[
+        delay(20),
         (0xFF, 0x98, 0x81, 0x03),
         (0x01, 0x00), (0x02, 0x00), (0x03, 0x73), (0x04, 0x00), (0x05, 0x00), (0x06, 0x0A), (0x07, 0x00), (0x08, 0x00),
         (0x09, 0x61), (0x0A, 0x00), (0x0B, 0x00), (0x0C, 0x01), (0x0D, 0x00), (0x0E, 0x00), (0x0F, 0x61), (0x10, 0x61),

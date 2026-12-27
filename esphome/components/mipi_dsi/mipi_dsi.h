@@ -13,6 +13,9 @@
 
 #include "esphome/components/display/display.h"
 #include "esphome/components/display/display_color_utils.h"
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+#include "esphome/components/image/image.h"
+#endif
 #ifdef USE_I2C
 #include "esphome/components/i2c/i2c.h"
 #endif
@@ -47,16 +50,46 @@ const uint8_t MADCTL_MV = 0x20;     // row/column swap
 const uint8_t MADCTL_XFLIP = 0x02;  // Mirror the display horizontally
 const uint8_t MADCTL_YFLIP = 0x01;  // Mirror the display vertically
 
-class MipiDsi final : public display::Display {
+struct ModelData {
+  const char *name;
+  uint16_t width;
+  uint16_t height;
+  const uint8_t *init_sequence;
+  uint16_t init_sequence_len;
+  uint16_t hsync_pulse_width;
+  uint16_t hsync_back_porch;
+  uint16_t hsync_front_porch;
+  uint16_t vsync_pulse_width;
+  uint16_t vsync_back_porch;
+  uint16_t vsync_front_porch;
+  float pclk_frequency;
+  float lane_bit_rate;
+  uint8_t lanes;
+  uint8_t video_mode;
+  bool frame_ack;
+  bool continuous_clock;
+  bool video_mode_only;
+  bool eotp;
+  bool lp_horizontal_blanking;
+  bool lp_vertical_active;
+  bool generic_commands;
+  bool invert_colors;
+  const uint16_t *read_registers;
+  uint8_t read_registers_count;
+  uint8_t transforms;
+};
+
+class MipiDsi final : public display::Display, public display::DisplayClient {
  public:
   MipiDsi(size_t width, size_t height, display::ColorBitness color_depth, uint8_t pixel_mode)
-      : width_(width), height_(height), color_depth_(color_depth), pixel_mode_(pixel_mode) {}
+      : display::DisplayClient(width, height), color_depth_(color_depth), pixel_mode_(pixel_mode) {}
+  display::DisplayClient *get_display_client() override { return this; }
   void set_big_endian(bool big_endian) { this->big_endian_ = big_endian; }
   void set_invert_colors(bool invert_colors) { this->invert_colors_ = invert_colors; }
   display::DisplayType get_display_type() override { return display::DisplayType::DISPLAY_TYPE_COLOR; }
 
   void set_reset_pin(GPIOPin *reset_pin) { this->reset_pin_ = reset_pin; }
-  SLOT_LIST(GPIOPin, enable_pins_, register_enable_pin, MIPI_DSI_ENABLE_PIN_COUNT)
+  void set_enable_pins(std::vector<GPIOPin *> enable_pins) { this->enable_pins_ = std::move(enable_pins); }
   void set_pclk_frequency(float pclk_frequency) { this->pclk_frequency_ = pclk_frequency; }
   int get_width_internal() override { return this->width_; }
   int get_height_internal() override { return this->height_; }
@@ -72,12 +105,20 @@ class MipiDsi final : public display::Display {
     this->init_sequence_len_ = len;
   }
   void set_model(const char *model) { this->model_ = model; }
+  void apply_model(const ModelData &data, GPIOPin *reset_pin, std::vector<GPIOPin *> enable_pins);
   void set_lane_bit_rate(float lane_bit_rate) { this->lane_bit_rate_ = lane_bit_rate; }
   void set_lanes(uint8_t lanes) { this->lanes_ = lanes; }
   /// Set the panel brightness with the MIPI DCS command; before setup the value is stored and sent after the init
   /// sequence.
   void set_brightness(uint8_t brightness);
   void set_frame_buffers(uint8_t n) { this->num_fbs_ = n; }
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+  void set_boot_image(image::Image *boot_image) { this->boot_image_ = boot_image; }
+  void set_boot_progress(uint8_t percent) override {
+    this->boot_percent_ = percent;
+    this->boot_paint_();
+  }
+#endif
   void set_video_mode(uint8_t mode) { this->video_mode_ = mode; }
   void set_frame_ack(bool frame_ack) { this->frame_ack_ = frame_ack; }
   void set_continuous_clock(bool continuous) { this->continuous_clock_ = continuous; }
@@ -163,8 +204,7 @@ class MipiDsi final : public display::Display {
     return this->big_endian_ ? convert_big_endian(rgb565) : rgb565;
   }
   GPIOPin *reset_pin_{nullptr};
-  size_t width_{};
-  size_t height_{};
+  std::vector<GPIOPin *> enable_pins_{};
   uint16_t hsync_pulse_width_ = 10;
   uint16_t hsync_back_porch_ = 10;
   uint16_t hsync_front_porch_ = 20;
@@ -202,6 +242,24 @@ class MipiDsi final : public display::Display {
 
   esp_lcd_panel_handle_t handle_{};
   void *dsi_fbs_[3]{};
+#ifdef USE_MIPI_DSI_BOOT_IMAGE
+  void boot_start_();
+  void boot_rect_(int x, int y, int w, int h, Color color);
+  void boot_sync_(int top, int rows);
+  void boot_ring_paint_(int head);
+  void boot_head_paint_(int head, Color color);
+  void boot_paint_();
+  void boot_end_();
+  image::Image *boot_image_{nullptr};
+  bool boot_active_{false};
+  Color boot_background_{};
+  int boot_cx_{0};
+  int boot_cy_{0};
+  uint32_t boot_step_{0};
+  uint8_t boot_percent_{0};
+  uint8_t boot_shown_{0};
+  uint8_t boot_base_{0};
+#endif
   void *draw_fb_{nullptr};
   esp_lcd_dsi_bus_handle_t bus_handle_{};
   esp_lcd_panel_io_handle_t io_handle_{};

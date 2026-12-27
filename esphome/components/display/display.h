@@ -12,6 +12,7 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/time.h"
 #include "esphome/core/log.h"
+#include "esphome/core/preferences.h"
 #include "display_color_utils.h"
 
 #ifdef USE_GRAPH
@@ -25,6 +26,10 @@
 #ifdef USE_GRAPHICAL_DISPLAY_MENU
 #include "esphome/components/graphical_display_menu/graphical_display_menu.h"
 #endif
+
+namespace esphome::output {
+class FloatOutput;
+}
 
 namespace esphome::display {
 
@@ -247,8 +252,72 @@ class BaseFont {
   virtual void measure(const char *str, int *width, int *x_offset, int *baseline, int *height) = 0;
 };
 
+static constexpr uint8_t DISPLAY_TRANSFORM_MIRROR_X = 0x01;
+static constexpr uint8_t DISPLAY_TRANSFORM_MIRROR_Y = 0x02;
+static constexpr uint8_t DISPLAY_TRANSFORM_SWAP_XY = 0x04;
+
+class DisplayClient {
+ public:
+  DisplayClient() = default;
+  DisplayClient(size_t width, size_t height) : width_(width), height_(height) {}
+  void set_resolution(size_t width, size_t height) {
+    this->width_ = width;
+    this->height_ = height;
+  }
+  size_t get_resolution_width() const { return this->width_; }
+  size_t get_resolution_height() const { return this->height_; }
+  void set_hw_transforms(uint8_t transforms) { this->hw_transforms_ = transforms; }
+  uint8_t get_hw_transforms() const { return this->hw_transforms_; }
+  void set_view_rotation(int degrees) { this->view_rotation_ = degrees; }
+  int get_view_rotation() const { return this->view_rotation_; }
+  size_t get_view_width() const {
+    return this->view_rotation_ == 90 || this->view_rotation_ == 270 ? this->height_ : this->width_;
+  }
+  size_t get_view_height() const {
+    return this->view_rotation_ == 90 || this->view_rotation_ == 270 ? this->width_ : this->height_;
+  }
+  void set_color_depths(uint8_t supported_mask, uint8_t default_bits) {
+    this->color_depths_ = supported_mask;
+    this->color_bits_ = default_bits;
+  }
+  uint8_t get_supported_color_depths() const { return this->color_depths_; }
+  uint8_t get_color_bits() const { return this->color_bits_; }
+  void set_color_depth(const char *depth);
+  void set_backlight(output::FloatOutput *backlight);
+  output::FloatOutput *get_backlight() const { return this->backlight_; }
+  void set_backlight_control(void (*set)(void *context, float level), float (*get)(void *context), void *context);
+  void set_backlight_level(float level);
+  float get_backlight_level() const;
+  void write_backlight(float level);
+  void restore_backlight();
+  void persist_once(const char *model);
+  static bool load_stored(char *model, size_t model_len, size_t *width, size_t *height, uint8_t *transforms,
+                          int *rotation);
+
+ protected:
+  static void clear_backlight_(void *target, void *backlight, void *unused);
+  static void clear_backlight_control_(void *target, void *context, void *unused);
+  size_t width_{};
+  size_t height_{};
+  uint8_t hw_transforms_{0};
+  int view_rotation_{0};
+  uint8_t color_depths_{0};
+  uint8_t color_bits_{16};
+  output::FloatOutput *backlight_{nullptr};
+  void (*backlight_set_)(void *context, float level){nullptr};
+  float (*backlight_get_)(void *context){nullptr};
+  void *backlight_context_{nullptr};
+  float backlight_level_{1.0f};
+  bool backlight_ready_{false};
+  ESPPreferenceObject backlight_pref_;
+};
+
+static constexpr uint8_t DISPLAY_COLOR_DEPTH_16 = 0x01;
+static constexpr uint8_t DISPLAY_COLOR_DEPTH_24 = 0x02;
+
 class Display : public PollingComponent {
  public:
+  virtual DisplayClient *get_display_client() { return nullptr; }
   /// Fill the entire screen with the given color.
   virtual void fill(Color color);
   /// Clear the entire screen by filling it with OFF pixels.
@@ -711,6 +780,8 @@ class Display : public PollingComponent {
    * returns the type the display is currently configured to.
    */
   virtual DisplayType get_display_type() = 0;
+
+  virtual void set_boot_progress(uint8_t percent) {}
 
   /** Set the clipping rectangle for further drawing
    *

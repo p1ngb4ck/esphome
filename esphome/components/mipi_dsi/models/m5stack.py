@@ -1,3 +1,5 @@
+from esphome.components.mipi import delay
+
 from . import DsiDriverChip
 
 # fmt: off
@@ -17,6 +19,7 @@ DsiDriverChip(
     requires={"psram"},
     reset_pin={"pi4ioe5v6408": {"address": 0x43}, "number": 4},
     initsequence=[
+        delay(20),
         (0xFF, 0x98, 0x81, 0x01),  # Select Page 1
         (0xB7, 0x03),  # Pad control - 2 lane
         (0xFF, 0x98, 0x81, 0x00),  # Select Page 0

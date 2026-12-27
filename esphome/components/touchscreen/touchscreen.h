@@ -2,9 +2,11 @@
 
 #include "esphome/core/defines.h"
 #include "esphome/components/display/display.h"
+#include "esphome/components/hid/hid_input.h"
 
 #include "esphome/core/hal.h"
 
+#include <algorithm>
 #include <vector>
 #include <map>
 
@@ -40,8 +42,14 @@ class TouchListener {
   virtual void release() {}
 };
 
+class TouchscreenHID final : public hid::HIDInput {
+ public:
+  uint8_t get_device_kinds() const override { return hid::HID_DEVICE_TOUCHSCREEN; }
+};
+
 class Touchscreen : public PollingComponent {
  public:
+  hid::HIDInput *get_hid_input() { return &this->hid_; }
   void set_display(display::Display *display) { this->display_ = display; }
   display::Display *get_display() const { return this->display_; }
 
@@ -67,7 +75,10 @@ class Touchscreen : public PollingComponent {
   void set_on_release(void (*callback)()) { this->on_release_ = callback; }
 #endif
 
-  void register_listener(TouchListener *listener) { this->touch_listeners_.push_back(listener); }
+  void register_listener(TouchListener *listener) {
+    this->touch_listeners_.push_back(listener);
+    note_registration(&Touchscreen::listener_undo_, this, listener, nullptr);
+  }
 
   optional<TouchPoint> get_touch() {
     if (this->touches_.empty()) {
@@ -99,6 +110,12 @@ class Touchscreen : public PollingComponent {
 
   void send_touches_();
 
+  static void listener_undo_(void *target, void *listener, void *unused) {
+    auto &listeners = static_cast<Touchscreen *>(target)->touch_listeners_;
+    listeners.erase(std::remove(listeners.begin(), listeners.end(), static_cast<TouchListener *>(listener)),
+                    listeners.end());
+  }
+
   int16_t normalize_(int16_t val, int16_t min_val, int16_t max_val, bool inverted = false);
 
   display::Display *display_{nullptr};
@@ -122,6 +139,7 @@ class Touchscreen : public PollingComponent {
 
   std::map<uint8_t, TouchPoint> touches_;
   TouchscreenInterrupt store_;
+  TouchscreenHID hid_;
 
   bool first_touch_{true};
   bool need_update_{false};
