@@ -124,3 +124,20 @@ bool gb_port_load_state(const uint8_t *buf, size_t len)
     emu_mem_arm(NULL, 0, 0);
     return ok;
 }
+
+static bool gb_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    return gb_port_load(rom, size, rate, channels);
+}
+
+const emu_port_api_t gb_port_api = {
+    .load = gb_api_load,
+    .frame = gb_port_frame,
+    .video = gb_port_video,
+    .audio = gb_port_audio,
+    .frame_us = gb_port_frame_us,
+    .fixed_rate = 0,
+    .sram = gb_port_sram,
+    .save_state = gb_port_save_state,
+    .load_state = gb_port_load_state,
+};

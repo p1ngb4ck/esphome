@@ -273,3 +273,19 @@ bool md_port_load_state(const uint8_t *buf, size_t len)
     gwenesis_load_state();
     return s_state_errors == 0;
 }
+
+static bool md_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    return md_port_load(rom, size, channels);
+}
+
+const emu_port_api_t md_port_api = {
+    .load = md_api_load,
+    .frame = md_port_frame,
+    .video = md_port_video,
+    .audio = md_port_audio,
+    .frame_us = md_port_frame_us,
+    .fixed_rate = 26633,
+    .save_state = md_port_save_state,
+    .load_state = md_port_load_state,
+};

@@ -142,3 +142,19 @@ bool pce_port_load_state(const uint8_t *buf, size_t len)
     emu_mem_arm(NULL, 0, 0);
     return ok;
 }
+
+static bool pce_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    return pce_port_load(rom, size, rate, channels);
+}
+
+const emu_port_api_t pce_port_api = {
+    .load = pce_api_load,
+    .frame = pce_port_frame,
+    .video = pce_port_video,
+    .audio = pce_port_audio,
+    .frame_us = pce_port_frame_us,
+    .fixed_rate = 0,
+    .save_state = pce_port_save_state,
+    .load_state = pce_port_load_state,
+};

@@ -406,3 +406,16 @@ bool msx_port_load_state(const uint8_t *buf, size_t len)
 {
     return LoadState((unsigned char *)buf, (unsigned int)len) != 0;
 }
+
+const emu_port_api_t msx_port_api = {
+    .load = msx_port_load,
+    .frame = msx_port_frame,
+    .video = msx_port_video,
+    .audio = msx_port_audio,
+    .frame_us = msx_port_frame_us,
+    .fixed_rate = 0,
+    .key = msx_port_key,
+    .add_file = msx_port_add_file,
+    .save_state = msx_port_save_state,
+    .load_state = msx_port_load_state,
+};

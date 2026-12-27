@@ -32,6 +32,30 @@ typedef struct {
     uint8_t buffers;
 } emu_port_video_t;
 
+typedef struct {
+    bool (*load)(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels);
+    void (*frame)(uint16_t pad1, uint16_t pad2);
+    void (*video)(emu_port_video_t *video);
+    const int16_t *(*audio)(size_t *frames);
+    uint32_t (*frame_us)(void);
+    uint32_t fixed_rate;
+    void (*key)(uint16_t usage, bool pressed);
+    void (*add_file)(const char *name, const uint8_t *data, size_t size);
+    uint8_t *(*sram)(size_t *size);
+    size_t (*save_state)(uint8_t *buf, size_t cap);
+    bool (*load_state)(const uint8_t *buf, size_t len);
+} emu_port_api_t;
+
+extern const emu_port_api_t nes_port_api;
+extern const emu_port_api_t gb_port_api;
+extern const emu_port_api_t sms_port_api;
+extern const emu_port_api_t pce_port_api;
+extern const emu_port_api_t lynx_port_api;
+extern const emu_port_api_t snes_port_api;
+extern const emu_port_api_t md_port_api;
+extern const emu_port_api_t gw_port_api;
+extern const emu_port_api_t msx_port_api;
+
 bool emu_host_frame(uint16_t *pad1, uint16_t *pad2);
 bool emu_link_active(void);
 bool emu_link_send(uint8_t type, uint8_t a, uint16_t b);

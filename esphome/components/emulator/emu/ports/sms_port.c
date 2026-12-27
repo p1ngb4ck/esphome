@@ -1,5 +1,8 @@
 #include "emu_ports.h"
 
+#include <string.h>
+#include <strings.h>
+
 #include "emu_mem.h"
 #include "shared.h"
 
@@ -188,3 +191,26 @@ bool sms_port_load_state(const uint8_t *buf, size_t len)
     emu_mem_arm(NULL, 0, 0);
     return true;
 }
+
+static bool sms_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    const char *dot = strrchr(path, '.');
+    int console = 0;
+    if (dot != NULL && strcasecmp(dot + 1, "sg") == 0)
+        console = 5;
+    else if (dot != NULL && strcasecmp(dot + 1, "col") == 0)
+        console = 6;
+    return sms_port_load(rom, size, rate, channels, console);
+}
+
+const emu_port_api_t sms_port_api = {
+    .load = sms_api_load,
+    .frame = sms_port_frame,
+    .video = sms_port_video,
+    .audio = sms_port_audio,
+    .frame_us = sms_port_frame_us,
+    .fixed_rate = 0,
+    .sram = sms_port_sram,
+    .save_state = sms_port_save_state,
+    .load_state = sms_port_load_state,
+};

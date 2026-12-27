@@ -68,9 +68,7 @@ int  VRAMPages   = 2;              /* Number of VRAM pages   */
 byte ExitNow     = 0;              /* 1 = Exit the emulator  */
 
 /** Main hardware: CPU, RAM, VRAM, mappers *******************/
-SPM_DRAM_ATTR Z80 msx_cpu;
-
-byte *VRAM,*VPAGE;                 /* Video RAM              */
+byte *VRAM,*VPAGE;                /* Video RAM              */
 
 byte *RAM[8];                      /* Main RAM (8x8kB pages) */
 byte *EmptyRAM;                    /* Empty RAM page (8kB)   */

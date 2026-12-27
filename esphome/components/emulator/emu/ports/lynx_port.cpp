@@ -189,3 +189,22 @@ bool lynx_port_load_state(const uint8_t *buf, size_t len)
     emu_mem_arm(nullptr, 0, 0);
     return ok;
 }
+
+static bool lynx_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    return lynx_port_load(rom, size, channels);
+}
+
+extern "C" const emu_port_api_t lynx_port_api = {
+    .load = lynx_api_load,
+    .frame = lynx_port_frame,
+    .video = lynx_port_video,
+    .audio = lynx_port_audio,
+    .frame_us = lynx_port_frame_us,
+    .fixed_rate = 32000,
+    .key = nullptr,
+    .add_file = nullptr,
+    .sram = nullptr,
+    .save_state = lynx_port_save_state,
+    .load_state = lynx_port_load_state,
+};

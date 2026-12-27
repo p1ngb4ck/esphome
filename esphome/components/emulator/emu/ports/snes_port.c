@@ -199,3 +199,20 @@ bool snes_port_load_state(const uint8_t *buf, size_t len)
     emu_mem_arm(NULL, 0, 0);
     return ok;
 }
+
+static bool snes_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    return snes_port_load(rom, size, rate, channels);
+}
+
+const emu_port_api_t snes_port_api = {
+    .load = snes_api_load,
+    .frame = snes_port_frame,
+    .video = snes_port_video,
+    .audio = snes_port_audio,
+    .frame_us = snes_port_frame_us,
+    .fixed_rate = 0,
+    .sram = snes_port_sram,
+    .save_state = snes_port_save_state,
+    .load_state = snes_port_load_state,
+};

@@ -157,3 +157,19 @@ bool gw_port_load_state(const uint8_t *buf, size_t len)
         return false;
     return gw_state_load((void *)buf);
 }
+
+static bool gw_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    return gw_port_load(rom, size, channels);
+}
+
+const emu_port_api_t gw_port_api = {
+    .load = gw_api_load,
+    .frame = gw_port_frame,
+    .video = gw_port_video,
+    .audio = gw_port_audio,
+    .frame_us = gw_port_frame_us,
+    .fixed_rate = 32768,
+    .save_state = gw_port_save_state,
+    .load_state = gw_port_load_state,
+};

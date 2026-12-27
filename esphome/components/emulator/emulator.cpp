@@ -13,6 +13,7 @@
 #include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/components/hid/usages.h"
 #ifdef USE_STORAGE_TRANSFER_BUFFER
 #include "esphome/components/storage/transfer_buffer.h"
 #endif
@@ -28,6 +29,9 @@ static constexpr size_t MSX_BIOS_COUNT = sizeof(MSX_BIOS) / sizeof(MSX_BIOS[0]);
 
 static const char *const SYSTEM_NAMES[] = {"NES", "Game Boy",     "Master System", "PC Engine",          "Lynx",
                                            "MSX", "Game & Watch", "Super Nintendo", "Mega Drive / Genesis"};
+static const char *const SYSTEM_KEYS[] = {"nes", "gb", "sms", "pce", "lynx", "msx", "gw", "snes", "md"};
+static const char *const AXIS_NAMES[] = {"Left stick", "Left stick", "L2 trigger", "Right stick", "Right stick",
+                                         "R2 trigger"};
 
 struct SystemExtension {
   const char *ext;
@@ -59,10 +63,6 @@ void Emulator::setup() {
     if (this->scale_pref_[system].load(&kept))
       this->scale_kept_[system] = kept;
   }
-#ifdef USE_EMULATOR_TOUCH
-  if (this->touchscreen_ != nullptr)
-    this->touchscreen_->register_listener(&this->touch_listener_);
-#endif
 #ifdef USE_EMULATOR_KEY_BINDINGS
   this->set_close_action(this->close_name_);
 #endif
@@ -83,6 +83,35 @@ void Emulator::add_system(EmuSystem system, const char *dir, uint16_t min_scale)
     this->systems_[this->system_count_++] = {system, dir, min_scale};
 }
 
+void Emulator::set_folder(uint8_t system, const char *dir) {
+  if (this->folders_ == nullptr)
+    this->folders_ = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate((MAX_SYSTEMS + 1) * FOLDER_LEN);
+  if (this->folders_ == nullptr) {
+    ESP_LOGE(TAG, "No PSRAM for the folders");
+    return;
+  }
+  if (system >= static_cast<uint8_t>(EmuSystem::COUNT)) {
+    char *bios = this->folders_ + MAX_SYSTEMS * FOLDER_LEN;
+    snprintf(bios, FOLDER_LEN, "%s", dir);
+    this->bios_dir_ = bios[0] == '\0' ? nullptr : bios;
+    return;
+  }
+  for (size_t i = 0; i < this->system_count_; i++) {
+    if (this->systems_[i].system == static_cast<EmuSystem>(system)) {
+      char *folder = this->folders_ + i * FOLDER_LEN;
+      snprintf(folder, FOLDER_LEN, "%s", dir);
+      this->systems_[i].dir = folder;
+    }
+  }
+}
+
+void Emulator::set_system_dir_(EmuSystem system, const char *dir) {
+  for (size_t i = 0; i < this->system_count_; i++) {
+    if (this->systems_[i].system == system)
+      this->systems_[i].dir = dir != nullptr ? dir : "";
+  }
+}
+
 void Emulator::add_key(uint16_t page, uint16_t usage, uint16_t buttons) {
   if (this->key_count_ < MAX_KEYS)
     this->keys_[this->key_count_++] = {page, usage, buttons};
@@ -97,6 +126,28 @@ const char *Emulator::system_name(size_t index) const {
   if (index >= this->system_count_)
     return "";
   return SYSTEM_NAMES[static_cast<size_t>(this->systems_[index].system)];
+}
+
+const char *Emulator::system_key(size_t index) const {
+  if (index >= this->system_count_)
+    return "";
+  return SYSTEM_KEYS[static_cast<size_t>(this->systems_[index].system)];
+}
+
+bool Emulator::system_installed(size_t index) {
+  if (index >= this->system_count_)
+    return false;
+#ifdef USE_EMULATOR_CORE_FILES
+  const char *key = this->system_key(index);
+  char package[16];
+  char file[16];
+  char path[storage::STORAGE_VFS_PATH_MAX];
+  snprintf(package, sizeof(package), "emu_%s", key);
+  snprintf(file, sizeof(file), "%s.core", key);
+  return this->packages_ != nullptr && this->packages_->installed_file(package, file, path, sizeof(path));
+#else
+  return true;
+#endif
 }
 
 const char *Emulator::state_name() const {
@@ -126,6 +177,30 @@ const char *Emulator::link_state_name() const {
 void Emulator::add_peer(const char *host) {
   if (this->peer_count_ < MAX_PEERS)
     this->peers_[this->peer_count_++] = host;
+}
+
+void Emulator::set_link_peers(const char *list) {
+#ifdef USE_EMULATOR_LINK
+  this->peer_count_ = 0;
+  size_t used = 0;
+  while (list != nullptr && *list != '\0' && this->peer_count_ < MAX_PEERS) {
+    while (*list == ',' || *list == ' ')
+      list++;
+    size_t length = 0;
+    while (list[length] != '\0' && list[length] != ',')
+      length++;
+    size_t keep = length;
+    while (keep > 0 && list[keep - 1] == ' ')
+      keep--;
+    if (keep > 0 && keep <= LINK_HOST_MAX && used + keep + 1 <= sizeof(this->peers_text_)) {
+      memcpy(this->peers_text_ + used, list, keep);
+      this->peers_text_[used + keep] = '\0';
+      this->peers_[this->peer_count_++] = this->peers_text_ + used;
+      used += keep + 1;
+    }
+    list += length;
+  }
+#endif
 }
 
 void Emulator::link_host() {
@@ -276,6 +351,12 @@ bool Emulator::start_(const std::string &path, bool assign) {
   this->link_cable_ = this->system_ == EmuSystem::GB || this->system_ == EmuSystem::LYNX ||
                       (this->system_ == EmuSystem::SMS && dot != nullptr && strcasecmp(dot + 1, "gg") == 0);
   this->link_state_.store(static_cast<uint8_t>(LinkState::OFF), std::memory_order_release);
+#ifdef USE_EMULATOR_CORE_FILES
+  this->core_loading_ = true;
+#endif
+  this->controls_close();
+  this->controls_free_();
+  this->controls_ = this->controls_load_(this->system_);
   this->state_ = State::LOADING;
   ESP_LOGI(TAG, "Starting %s (%s)", this->path_, SYSTEM_NAMES[static_cast<size_t>(this->system_)]);
   this->state_callbacks_.call();
@@ -363,6 +444,21 @@ void Emulator::next_file_() {
   while (true) {
     const char *path = this->path_;
     const char *bios = nullptr;
+#ifdef USE_EMULATOR_CORE_FILES
+    if (this->core_loading_) {
+      const char *key = SYSTEM_KEYS[static_cast<size_t>(this->system_)];
+      char package[16];
+      char file[16];
+      snprintf(package, sizeof(package), "emu_%s", key);
+      snprintf(file, sizeof(file), "%s.core", key);
+      if (this->packages_ == nullptr ||
+          !this->packages_->installed_file(package, file, this->file_path_, sizeof(this->file_path_))) {
+        this->fail_("this emulator is not installed");
+        return;
+      }
+      path = this->file_path_;
+    } else
+#endif
     if (this->load_step_ > 0) {
       const size_t index = this->load_step_ - 1;
       if (this->system_ != EmuSystem::MSX || this->bios_dir_ == nullptr || index >= MSX_BIOS_COUNT) {
@@ -388,37 +484,71 @@ void Emulator::next_file_() {
       this->load_step_++;
       continue;
     }
-    if (worker->has_active_task_io(ps))
-      return;
-    storage::FileStat st{};
-    if (ps->stat(rel, &st) != storage::StorageError::STORAGE_ERROR_OK || st.is_dir || st.size == 0) {
-      if (bios == nullptr) {
-        this->fail_("not readable");
-        return;
-      }
-      this->load_step_++;
-      continue;
-    }
-    this->file_size_ = static_cast<size_t>(st.size);
-    const size_t alloc = bios == nullptr ? this->rom_alloc_(this->system_, this->file_size_) : this->file_size_;
-    this->file_data_ = this->psram_(alloc);
-    if (this->file_data_ == nullptr) {
+    this->storage_ = ps;
+    this->stat_rel_ = rel;
+    this->stat_bios_ = bios;
+    this->stat_ = RAMAllocator<storage::FileStat>(RAMAllocator<storage::FileStat>::ALLOC_EXTERNAL).allocate(1);
+    if (this->stat_ == nullptr) {
       this->fail_("no PSRAM for the file");
       return;
     }
-    if (alloc > this->file_size_)
-      memset(this->file_data_ + this->file_size_, 0, alloc - this->file_size_);
-    if (bios == nullptr) {
-      this->rom_ = this->file_data_;
-      this->rom_size_ = this->file_size_;
-    } else {
-      for (auto &entry : this->bios_) {
-        if (entry.data == nullptr) {
-          entry = {bios, this->file_data_, this->file_size_};
-          break;
-        }
-      }
+    *this->stat_ = storage::FileStat{};
+    this->file_pending_ = false;
+    if (worker->async_stat(ps, rel, this->stat_, [this](storage::StorageError e) { this->stat_done_(e); }) !=
+        storage::StorageError::STORAGE_ERROR_OK) {
+      this->stat_done_(storage::StorageError::STORAGE_ERROR_NOT_READY);
     }
+    return;
+  }
+}
+
+void Emulator::stat_done_(storage::StorageError e) {
+  const bool is_dir = this->stat_->is_dir;
+  const uint64_t size = this->stat_->size;
+  RAMAllocator<storage::FileStat>(RAMAllocator<storage::FileStat>::ALLOC_EXTERNAL).deallocate(this->stat_, 1);
+  this->stat_ = nullptr;
+  if (this->task_stop_.load(std::memory_order_acquire)) {
+    this->end_();
+    return;
+  }
+  const char *bios = this->stat_bios_;
+  if (e == storage::StorageError::STORAGE_ERROR_NOT_READY && bios == nullptr) {
+    this->fail_("storage busy");
+    return;
+  }
+  if (e != storage::StorageError::STORAGE_ERROR_OK || is_dir || size == 0) {
+    if (bios == nullptr) {
+      this->fail_("not readable");
+      return;
+    }
+    this->load_step_++;
+    this->file_pending_ = true;
+    this->enable_loop();
+    return;
+  }
+  storage::StorageWorker *worker = storage::global_storage_worker;
+  storage::PathStorage *ps = this->storage_;
+  const char *rel = this->stat_rel_;
+  {
+    this->file_size_ = static_cast<size_t>(size);
+#ifdef USE_EMULATOR_CORE_FILES
+    if (this->core_loading_) {
+      this->core_capacity_ = (this->file_size_ + CORE_PAGE - 1) & ~(CORE_PAGE - 1);
+      this->core_block_ = static_cast<uint8_t *>(
+          heap_caps_aligned_alloc(CORE_PAGE, this->core_capacity_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (this->core_block_ == nullptr) {
+        this->fail_("no PSRAM for the emulator");
+        return;
+      }
+      this->core_bytes_ = this->file_size_;
+      this->file_data_ = this->core_block_;
+    } else if (!this->take_file_(bios)) {
+      return;
+    }
+#else
+    if (!this->take_file_(bios))
+      return;
+#endif
     this->read_bytes_ = 0;
     this->storage_ = ps;
     const storage::StorageError err = worker->begin_read(ps, rel, &this->stream_, [this](storage::StorageError e) {
@@ -436,6 +566,29 @@ void Emulator::next_file_() {
     this->file_pending_ = false;
     return;
   }
+}
+
+bool Emulator::take_file_(const char *bios) {
+  const size_t alloc = bios == nullptr ? this->rom_alloc_(this->system_, this->file_size_) : this->file_size_;
+  this->file_data_ = this->psram_(alloc);
+  if (this->file_data_ == nullptr) {
+    this->fail_("no PSRAM for the file");
+    return false;
+  }
+  if (alloc > this->file_size_)
+    memset(this->file_data_ + this->file_size_, 0, alloc - this->file_size_);
+  if (bios == nullptr) {
+    this->rom_ = this->file_data_;
+    this->rom_size_ = this->file_size_;
+    return true;
+  }
+  for (auto &entry : this->bios_) {
+    if (entry.data == nullptr) {
+      entry = {bios, this->file_data_, this->file_size_};
+      break;
+    }
+  }
+  return true;
 }
 
 void Emulator::read_next_() {
@@ -480,22 +633,54 @@ void Emulator::read_closed_() {
     this->fail_("read failed");
     return;
   }
-  this->load_step_++;
+#ifdef USE_EMULATOR_CORE_FILES
+  if (this->core_loading_) {
+    this->core_loading_ = false;
+  } else
+#endif
+    this->load_step_++;
   this->file_pending_ = true;
 }
 
 void Emulator::loaded_() {
+#ifndef USE_EMULATOR_CORE_FILES
   emu_bss_clear();
   emu_set_allocator(&Emulator::alloc_cb_, &Emulator::realloc_cb_, &Emulator::free_cb_, this);
   emu_set_host(&Emulator::host_frame_cb_, this);
+#endif
   this->internal_used_ = 0;
   this->internal_budget_now_ = this->internal_budget_(this->system_);
   this->hot_only_now_ = this->hot_only_(this->system_);
+#ifdef USE_EMULATOR_CORE_FILES
+  char symbol[24];
+  snprintf(symbol, sizeof(symbol), "%s_port_api", SYSTEM_KEYS[static_cast<size_t>(this->system_)]);
+  const emu_port_api_t *api = nullptr;
+  if (this->packages_ != nullptr &&
+      this->packages_->load_image(this->core_block_, this->core_bytes_, this->core_capacity_, this->core_pkg_)) {
+    api = static_cast<const emu_port_api_t *>(this->core_pkg_.symbol(symbol));
+    auto set_allocator = reinterpret_cast<void (*)(emu_alloc_fn_t, emu_realloc_fn_t, emu_free_fn_t, void *)>(
+        this->core_pkg_.symbol("emu_set_allocator"));
+    auto set_host = reinterpret_cast<void (*)(emu_host_frame_fn_t, void *)>(this->core_pkg_.symbol("emu_set_host"));
+    this->core_set_link_ = this->core_pkg_.symbol("emu_set_link");
+    if (set_allocator == nullptr || set_host == nullptr) {
+      api = nullptr;
+    } else {
+      set_allocator(&Emulator::alloc_cb_, &Emulator::realloc_cb_, &Emulator::free_cb_, this);
+      set_host(&Emulator::host_frame_cb_, this);
+    }
+  }
+  this->core_ = emu_make_core(api, this->core_store_);
+  if (this->core_ == nullptr) {
+    this->fail_("the emulator file does not load on this firmware");
+    return;
+  }
+#else
   this->core_ = emu_make_core(this->system_, this->core_store_);
   if (this->core_ == nullptr) {
     this->fail_("system not built in");
     return;
   }
+#endif
   for (const auto &entry : this->bios_) {
     if (entry.data != nullptr)
       this->core_->add_file(entry.name, entry.data, entry.size);
@@ -613,7 +798,7 @@ void Emulator::set_key_tap_(bool game) {
   this->tap_game_.store(game, std::memory_order_release);
 #ifdef USE_LVGL_HID
   if (this->lvgl_ != nullptr)
-    this->lvgl_->set_key_tap(game || this->players_open_ ? this : nullptr);
+    this->lvgl_->set_key_tap(game || this->players_open_ || this->assign_button_ != NO_BUTTON ? this : nullptr);
 #endif
 }
 
@@ -685,9 +870,23 @@ void Emulator::end_() {
   heap_caps_free(this->silence_);
   this->silence_ = nullptr;
   this->core_ = nullptr;
+#ifdef USE_EMULATOR_CORE_FILES
+  this->core_set_link_ = nullptr;
+  if (this->packages_ != nullptr)
+    this->packages_->unload_image(this->core_pkg_);
+  heap_caps_free(this->core_block_);
+  this->core_block_ = nullptr;
+  this->core_bytes_ = 0;
+  this->core_capacity_ = 0;
+  this->core_loading_ = false;
+#endif
+  if (!this->controls_editing_)
+    this->controls_free_();
   this->release_all_();
+#ifndef USE_EMULATOR_CORE_FILES
   emu_set_allocator(nullptr, nullptr, nullptr, nullptr);
   emu_set_host(nullptr, nullptr);
+#endif
   for (auto &entry : this->bios_) {
     heap_caps_free(entry.data);
     entry = {nullptr, nullptr, 0};
@@ -712,9 +911,53 @@ void Emulator::end_() {
   this->enable_loop();
 }
 
+bool Emulator::teardown() {
+  if (this->rebooting_)
+    return true;
+  if (this->state_ != State::IDLE || this->busy() || this->stat_ != nullptr) {
+    this->stop();
+    this->loop();
+    return false;
+  }
+  if (this->players_open_)
+    this->players_close_();
+  this->controls_close();
+  return true;
+}
+
 void Emulator::add_hid(hid::HIDInput *input) {
-  if (this->hid_count_ < MAX_HIDS)
-    this->hids_[this->hid_count_++] = input;
+  if (input == nullptr || this->hid_count_ >= MAX_HIDS)
+    return;
+  this->hids_[this->hid_count_++] = input;
+  input->add_on_control_callback([this, input](uint16_t page, uint16_t usage, int32_t value) {
+    this->control_(input->key_source(), page, usage, value);
+  });
+#ifdef USE_EMULATOR_TOUCH
+  input->add_on_touch_callback([this](const hid::TouchContact *, uint8_t count) { this->touch(count); });
+#endif
+}
+
+void Emulator::remove_hid(hid::HIDInput *input) {
+  for (size_t i = 0; i < this->hid_count_; i++) {
+    if (this->hids_[i] != input)
+      continue;
+    for (size_t j = i + 1; j < this->hid_count_; j++)
+      this->hids_[j - 1] = this->hids_[j];
+    this->hids_[--this->hid_count_] = nullptr;
+    return;
+  }
+}
+
+void Emulator::follow_hid_inputs() {
+  for (hid::HIDInput *input : hid::registered_inputs())
+    this->add_hid(input);
+  hid::add_on_inputs_callback([this](hid::HIDInput *input, bool added) {
+    if (added) {
+      this->add_hid(input);
+    } else {
+      this->remove_hid(input);
+    }
+  });
 }
 
 bool Emulator::players_wanted() {
@@ -1628,10 +1871,13 @@ void Emulator::play_audio_() {
 }
 
 uint16_t Emulator::buttons_of_(uint16_t page, uint16_t usage) const {
+  const bool own = this->controls_ != nullptr && !this->controls_editing_;
+  const KeyEntry *keys = own ? this->controls_->keys : this->keys_;
+  const size_t count = own ? this->controls_->key_count : this->key_count_;
   uint16_t buttons = 0;
-  for (size_t i = 0; i < this->key_count_; i++) {
-    if (this->keys_[i].page == page && this->keys_[i].usage == usage)
-      buttons |= this->keys_[i].buttons;
+  for (size_t i = 0; i < count; i++) {
+    if (keys[i].page == page && keys[i].usage == usage)
+      buttons |= keys[i].buttons;
   }
   return buttons;
 }
@@ -1651,25 +1897,214 @@ bool Emulator::game_key_(uint16_t page, uint16_t usage, bool pressed, uint32_t s
     return true;
   }
   const uint16_t buttons = this->buttons_of_(page, usage);
-  if (buttons == 0)
-    return true;
   uint8_t pad = 0;
-  if (this->assign_active_) {
-    uint8_t player = 0;
-    for (uint8_t i = 0; i < this->player_count_; i++) {
-      if (this->players_[i].source == source)
-        player = this->players_[i].player;
-    }
-    if (player == 0)
-      return true;
-    pad = player - 1;
-  }
+  if (buttons == 0 || !this->pad_of_(source, &pad))
+    return true;
   if (pressed) {
     this->pads_[pad].fetch_or(buttons, std::memory_order_relaxed);
   } else {
     this->pads_[pad].fetch_and(static_cast<uint16_t>(~buttons), std::memory_order_relaxed);
   }
   return true;
+}
+
+bool Emulator::pad_of_(uint32_t source, uint8_t *pad) const {
+  *pad = 0;
+  if (!this->assign_active_)
+    return true;
+  for (uint8_t i = 0; i < this->player_count_; i++) {
+    if (this->players_[i].source == source && this->players_[i].player != 0) {
+      *pad = this->players_[i].player - 1;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool axis_beyond(uint16_t usage, int16_t sign, int32_t value) {
+  if (usage == 0x32 || usage == 0x35)
+    return value > 32767;
+  return sign > 0 ? value > 16384 : value < -16384;
+}
+
+void Emulator::control_(uint32_t source, uint16_t page, uint16_t usage, int32_t value) {
+  if (page != 0x01 || usage < 0x30 || usage > 0x35)
+    return;
+  if (this->assign_button_ != NO_BUTTON) {
+    const bool trigger = usage == 0x32 || usage == 0x35;
+    const int16_t sign = trigger || value > 0 ? 1 : -1;
+    if (axis_beyond(usage, sign, value))
+      this->controls_take_(page, usage, sign);
+    return;
+  }
+  if (!this->tap_game_.load(std::memory_order_acquire) || this->controls_ == nullptr || this->controls_editing_)
+    return;
+  uint8_t pad = 0;
+  if (!this->pad_of_(source, &pad))
+    return;
+  for (uint8_t i = 0; i < this->controls_->axis_count; i++) {
+    const AxisEntry &axis = this->controls_->axes[i];
+    if (axis.usage != usage)
+      continue;
+    const bool held = axis_beyond(usage, axis.sign, value);
+    const uint16_t bit = static_cast<uint16_t>(1u << i);
+    if (held == ((this->axis_held_[pad] & bit) != 0))
+      continue;
+    this->axis_held_[pad] = held ? (this->axis_held_[pad] | bit) : (this->axis_held_[pad] & ~bit);
+    if (held) {
+      this->pads_[pad].fetch_or(axis.buttons, std::memory_order_relaxed);
+    } else {
+      this->pads_[pad].fetch_and(static_cast<uint16_t>(~axis.buttons), std::memory_order_relaxed);
+    }
+  }
+}
+
+Emulator::ControlsRecord *Emulator::controls_load_(EmuSystem system) {
+  RAMAllocator<ControlsRecord> allocator(RAMAllocator<ControlsRecord>::ALLOC_EXTERNAL);
+  ControlsRecord *record = allocator.allocate(1);
+  if (record == nullptr)
+    return nullptr;
+  ESPPreferenceObject pref = global_preferences->make_preference<ControlsRecord>(
+      fnv1_hash(std::string("emu_controls_") + SYSTEM_KEYS[static_cast<size_t>(system)]));
+  if (!pref.load(record) || record->key_count > CONTROL_KEYS || record->axis_count > CONTROL_AXES) {
+    allocator.deallocate(record, 1);
+    return nullptr;
+  }
+  return record;
+}
+
+void Emulator::controls_free_() {
+  if (this->controls_ != nullptr)
+    RAMAllocator<ControlsRecord>(RAMAllocator<ControlsRecord>::ALLOC_EXTERNAL).deallocate(this->controls_, 1);
+  this->controls_ = nullptr;
+  this->axis_held_[0] = this->axis_held_[1] = 0;
+}
+
+bool Emulator::controls_open(const std::string &system) {
+  if (this->state_ != State::IDLE)
+    return false;
+  EmuSystem found = EmuSystem::COUNT;
+  for (size_t i = 0; i < static_cast<size_t>(EmuSystem::COUNT); i++) {
+    if (system == SYSTEM_KEYS[i] || system == SYSTEM_NAMES[i])
+      found = static_cast<EmuSystem>(i);
+  }
+  if (found == EmuSystem::COUNT)
+    return false;
+  this->controls_close();
+  this->controls_ = this->controls_load_(found);
+  if (this->controls_ == nullptr) {
+    this->controls_ = RAMAllocator<ControlsRecord>(RAMAllocator<ControlsRecord>::ALLOC_EXTERNAL).allocate(1);
+    if (this->controls_ == nullptr)
+      return false;
+    memset(this->controls_, 0, sizeof(ControlsRecord));
+    for (size_t i = 0; i < this->key_count_ && this->controls_->key_count < CONTROL_KEYS; i++)
+      this->controls_->keys[this->controls_->key_count++] = this->keys_[i];
+  }
+  this->controls_system_ = found;
+  this->controls_editing_ = true;
+  this->set_key_tap_(false);
+  this->controls_changed_trigger_.trigger();
+  return true;
+}
+
+bool Emulator::controls_assign(uint8_t button) {
+  if (!this->controls_editing_ || button >= BUTTON_COUNT)
+    return false;
+  this->assign_button_ = button;
+  this->set_key_tap_(false);
+  this->controls_changed_trigger_.trigger();
+  return true;
+}
+
+void Emulator::controls_take_(uint16_t page, uint16_t usage, int16_t sign) {
+  ControlsRecord *rec = this->controls_;
+  const uint16_t bit = static_cast<uint16_t>(1u << this->assign_button_);
+  this->assign_button_ = NO_BUTTON;
+  this->set_key_tap_(false);
+  if (rec == nullptr)
+    return;
+  uint8_t keys = 0;
+  for (uint8_t i = 0; i < rec->key_count; i++) {
+    KeyEntry entry = rec->keys[i];
+    if (sign == 0 && entry.page == page && entry.usage == usage)
+      continue;
+    entry.buttons &= static_cast<uint16_t>(~bit);
+    if (entry.buttons != 0)
+      rec->keys[keys++] = entry;
+  }
+  rec->key_count = keys;
+  uint8_t axes = 0;
+  for (uint8_t i = 0; i < rec->axis_count; i++) {
+    AxisEntry entry = rec->axes[i];
+    if (sign != 0 && entry.usage == usage && entry.sign == sign)
+      continue;
+    entry.buttons &= static_cast<uint16_t>(~bit);
+    if (entry.buttons != 0)
+      rec->axes[axes++] = entry;
+  }
+  rec->axis_count = axes;
+  if (sign == 0 && rec->key_count < CONTROL_KEYS) {
+    rec->keys[rec->key_count++] = {page, usage, bit};
+  } else if (sign != 0 && rec->axis_count < CONTROL_AXES) {
+    rec->axes[rec->axis_count++] = {usage, sign, bit};
+  }
+  this->controls_changed_trigger_.trigger();
+}
+
+std::string Emulator::controls_label(uint8_t button) const {
+  std::string text;
+  if (button >= BUTTON_COUNT)
+    return text;
+  const uint16_t bit = static_cast<uint16_t>(1u << button);
+  auto add = [&text](const std::string &part) {
+    if (!text.empty())
+      text += ", ";
+    text += part;
+  };
+  const KeyEntry *keys = this->controls_ != nullptr ? this->controls_->keys : this->keys_;
+  const size_t key_count = this->controls_ != nullptr ? this->controls_->key_count : this->key_count_;
+  for (size_t i = 0; i < key_count; i++) {
+    if ((keys[i].buttons & bit) == 0)
+      continue;
+    const char *name = hid::lookup_usage_name(keys[i].page, keys[i].usage);
+    char fallback[16];
+    if (name == nullptr) {
+      snprintf(fallback, sizeof(fallback), "0x%02X:0x%02X", keys[i].page, keys[i].usage);
+      name = fallback;
+    }
+    add(name);
+  }
+  if (this->controls_ != nullptr) {
+    for (uint8_t i = 0; i < this->controls_->axis_count; i++) {
+      const AxisEntry &axis = this->controls_->axes[i];
+      if ((axis.buttons & bit) == 0)
+        continue;
+      std::string part = AXIS_NAMES[axis.usage - 0x30];
+      if (axis.usage == 0x30 || axis.usage == 0x33)
+        part += axis.sign > 0 ? " right" : " left";
+      else if (axis.usage == 0x31 || axis.usage == 0x34)
+        part += axis.sign > 0 ? " down" : " up";
+      add(part);
+    }
+  }
+  return text;
+}
+
+bool Emulator::controls_save() {
+  if (!this->controls_editing_ || this->controls_ == nullptr)
+    return false;
+  ESPPreferenceObject pref = global_preferences->make_preference<ControlsRecord>(
+      fnv1_hash(std::string("emu_controls_") + SYSTEM_KEYS[static_cast<size_t>(this->controls_system_)]));
+  return pref.save(this->controls_);
+}
+
+void Emulator::controls_close() {
+  if (!this->controls_editing_)
+    return;
+  this->controls_editing_ = false;
+  this->assign_button_ = NO_BUTTON;
+  this->controls_free_();
+  this->set_key_tap_(false);
 }
 
 bool Emulator::close_key_(uint16_t page, uint16_t usage, bool pressed, uint32_t source) {
@@ -1726,12 +2161,6 @@ void Emulator::close_check_() {
 }
 
 #ifdef USE_EMULATOR_TOUCH
-void EmulatorTouchListener::update(const touchscreen::TouchPoints_t &points) {
-  this->parent_->touch(static_cast<uint8_t>(points.size()));
-}
-
-void EmulatorTouchListener::release() { this->parent_->touch(0); }
-
 void Emulator::touch(uint8_t fingers) {
   if (this->state_ != State::RUNNING)
     return;
@@ -1750,6 +2179,11 @@ void Emulator::touch(uint8_t fingers) {
 
 #ifdef USE_LVGL_HID
 bool Emulator::key_tap(uint32_t source, const char *label, uint16_t page, uint16_t usage, bool pressed) {
+  if (this->assign_button_ != NO_BUTTON) {
+    if (pressed)
+      this->controls_take_(page, usage, 0);
+    return true;
+  }
   if (this->tap_game_.load(std::memory_order_acquire)) {
     if (this->close_key_(page, usage, pressed, source))
       return true;

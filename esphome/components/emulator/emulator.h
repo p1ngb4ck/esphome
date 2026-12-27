@@ -2,6 +2,11 @@
 
 #include "esphome/core/defines.h"
 
+#include "emu_ports.h"
+#ifdef USE_TEXT
+#include "esphome/components/text/text.h"
+#endif
+
 #ifdef USE_EMULATOR
 
 #include <atomic>
@@ -14,18 +19,18 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/preferences.h"
 #include "esphome/core/static_task.h"
-#include "esphome/components/display/video_output.h"
+#include "esphome/components/lvgl/video_output.h"
 #include "esphome/components/hid/hid_input.h"
 #include "esphome/components/lvgl/lvgl_esphome.h"
 #include "esphome/components/storage/storage_worker.h"
 #ifdef USE_EMULATOR_SPEAKER
 #include "esphome/components/speaker/speaker.h"
 #endif
+#ifdef USE_EMULATOR_CORE_FILES
+#include "esphome/components/package_manager/package_manager.h"
+#endif
 #ifdef USE_EMULATOR_KEY_BINDINGS
 #include "esphome/components/lvgl/key_bindings.h"
-#endif
-#ifdef USE_EMULATOR_TOUCH
-#include "esphome/components/touchscreen/touchscreen.h"
 #endif
 
 namespace esphome::emulator {
@@ -76,21 +81,13 @@ class EmuCore {
 };
 
 static constexpr size_t EMU_CORE_STORE = 768;
+EmuCore *emu_make_core(const emu_port_api_t *api, void *store);
+#ifndef USE_EMULATOR_CORE_FILES
 EmuCore *emu_make_core(EmuSystem system, void *store);
+#endif
 
 class Emulator;
 
-#ifdef USE_EMULATOR_TOUCH
-class EmulatorTouchListener : public touchscreen::TouchListener {
- public:
-  explicit EmulatorTouchListener(Emulator *parent) : parent_(parent) {}
-  void update(const touchscreen::TouchPoints_t &points) override;
-  void release() override;
-
- protected:
-  Emulator *parent_;
-};
-#endif
 
 class Emulator : public Component
 #ifdef USE_LVGL_HID
@@ -104,15 +101,21 @@ class Emulator : public Component
   enum class Job : uint8_t { NONE, SAV_LOAD, SAV_STORE, STATE_SAVE, STATE_LOAD };
   static constexpr uint8_t SLOTS = 4;
 
+  Emulator() = default;
   static Emulator *create();
 
   void setup() override;
+  void on_safe_shutdown() override { this->rebooting_ = true; }
+  bool teardown() override;
   void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
 
   void set_video_output(display::VideoOutput *output) { this->output_ = output; }
   void set_lvgl(lvgl::LvglComponent *lvgl) { this->lvgl_ = lvgl; }
+#ifdef USE_EMULATOR_CORE_FILES
+  void set_package_manager(package_manager::PackageManager *packages) { this->packages_ = packages; }
+#endif
 #ifdef USE_EMULATOR_SPEAKER
   void set_speaker(speaker::Speaker *speaker) { this->speaker_ = speaker; }
 #endif
@@ -123,8 +126,20 @@ class Emulator : public Component
   }
   void add_key(uint16_t page, uint16_t usage, uint16_t buttons);
   void add_menu_key(uint16_t page, uint16_t usage);
-  void set_bios_dir(const char *dir) { this->bios_dir_ = dir; }
+  void set_bios_dir(const char *dir) { this->bios_dir_ = dir != nullptr && dir[0] != '\0' ? dir : nullptr; }
+  void set_folder(uint8_t system, const char *dir);
+  void set_systems_nes(const char *dir) { this->set_system_dir_(EmuSystem::NES, dir); }
+  void set_systems_gb(const char *dir) { this->set_system_dir_(EmuSystem::GB, dir); }
+  void set_systems_sms(const char *dir) { this->set_system_dir_(EmuSystem::SMS, dir); }
+  void set_systems_pce(const char *dir) { this->set_system_dir_(EmuSystem::PCE, dir); }
+  void set_systems_lynx(const char *dir) { this->set_system_dir_(EmuSystem::LYNX, dir); }
+  void set_systems_snes(const char *dir) { this->set_system_dir_(EmuSystem::SNES, dir); }
+  void set_systems_md(const char *dir) { this->set_system_dir_(EmuSystem::MD, dir); }
+  void set_systems_gw(const char *dir) { this->set_system_dir_(EmuSystem::GW, dir); }
+  void set_systems_msx(const char *dir) { this->set_system_dir_(EmuSystem::MSX, dir); }
   void add_hid(hid::HIDInput *input);
+  void remove_hid(hid::HIDInput *input);
+  void follow_hid_inputs();
   void add_on_state_callback(std::function<void()> &&callback) { this->state_callbacks_.add(std::move(callback)); }
 #ifdef USE_EMULATOR_KEY_BINDINGS
   void set_key_bindings(lvgl::KeyBindings *bindings) { this->bindings_ = bindings; }
@@ -135,7 +150,6 @@ class Emulator : public Component
   void set_close_hold(float seconds) { this->close_hold_ms_ = static_cast<uint32_t>(seconds * 1000); }
 #endif
 #ifdef USE_EMULATOR_TOUCH
-  void set_touchscreen(touchscreen::Touchscreen *touchscreen) { this->touchscreen_ = touchscreen; }
   void touch(uint8_t fingers);
 #endif
   void set_touch_hold(float seconds) { this->touch_hold_ms_ = static_cast<uint32_t>(seconds * 1000); }
@@ -156,6 +170,7 @@ class Emulator : public Component
   uint8_t players_player(uint8_t index) const { return index < this->player_count_ ? this->players_[index].player : 0; }
   void set_link_port(uint16_t port) { this->link_port_ = port; }
   void add_peer(const char *host);
+  void set_link_peers(const char *list);
   size_t peer_count() const { return this->peer_count_; }
   const char *peer(size_t index) const { return index < this->peer_count_ ? this->peers_[index] : ""; }
   void link_host();
@@ -163,6 +178,13 @@ class Emulator : public Component
   void link_off();
   LinkMode link_wanted() const { return this->link_wanted_; }
   const char *link_state_name() const;
+  bool controls_open(const std::string &system);
+  bool controls_assign(uint8_t button);
+  std::string controls_label(uint8_t button) const;
+  bool controls_save();
+  void controls_close();
+  bool controls_waiting() const { return this->assign_button_ != NO_BUTTON; }
+  Trigger<> *get_controls_changed_trigger() { return &this->controls_changed_trigger_; }
   Trigger<> *get_started_trigger() { return &this->started_trigger_; }
   Trigger<> *get_paused_trigger() { return &this->paused_trigger_; }
   Trigger<> *get_ended_trigger() { return &this->ended_trigger_; }
@@ -181,6 +203,8 @@ class Emulator : public Component
   size_t system_count() const { return this->system_count_; }
   const char *system_dir(size_t index) const { return index < this->system_count_ ? this->systems_[index].dir : ""; }
   const char *system_name(size_t index) const;
+  const char *system_key(size_t index) const;
+  bool system_installed(size_t index);
   bool usable() const { return this->usable_; }
 
 #ifdef USE_LVGL_HID
@@ -188,8 +212,6 @@ class Emulator : public Component
 #endif
 
  protected:
-  Emulator() = default;
-
   static constexpr size_t MAX_SYSTEMS = static_cast<size_t>(EmuSystem::COUNT);
   static constexpr size_t MAX_KEYS = 48;
   static constexpr size_t MAX_MENU_KEYS = 4;
@@ -209,10 +231,26 @@ class Emulator : public Component
     const char *dir;
     uint16_t min_scale;
   };
+  void set_system_dir_(EmuSystem system, const char *dir);
   struct KeyEntry {
     uint16_t page;
     uint16_t usage;
     uint16_t buttons;
+  };
+  struct AxisEntry {
+    uint16_t usage;
+    int16_t sign;
+    uint16_t buttons;
+  };
+  static constexpr size_t CONTROL_KEYS = 24;
+  static constexpr size_t CONTROL_AXES = 8;
+  static constexpr uint8_t NO_BUTTON = 0xFF;
+  static constexpr uint8_t BUTTON_COUNT = 12;
+  struct ControlsRecord {
+    uint8_t key_count;
+    uint8_t axis_count;
+    KeyEntry keys[CONTROL_KEYS];
+    AxisEntry axes[CONTROL_AXES];
   };
   struct Piece {
     void *ptr;
@@ -263,6 +301,8 @@ class Emulator : public Component
   size_t rom_alloc_(EmuSystem system, size_t size) const;
   uint8_t *psram_(size_t size) const;
   void next_file_();
+  void stat_done_(storage::StorageError e);
+  bool take_file_(const char *bios);
   void read_next_();
   void read_done_(storage::StorageError err);
   void read_closed_();
@@ -291,6 +331,7 @@ class Emulator : public Component
   int net_pads_(uint16_t *pads);
   void link_note_(uint8_t type);
   void link_lost_(const char *why);
+  void link_hook_(bool on);
   void link_wake_();
   void link_close_();
   static bool link_send_cb_(void *ctx, uint8_t type, uint8_t a, uint16_t b);
@@ -323,6 +364,11 @@ class Emulator : public Component
   bool host_frame_(uint16_t *pad1, uint16_t *pad2);
   void draw_frame_(const EmuVideo &video);
   bool game_key_(uint16_t page, uint16_t usage, bool pressed, uint32_t source);
+  bool pad_of_(uint32_t source, uint8_t *pad) const;
+  void control_(uint32_t source, uint16_t page, uint16_t usage, int32_t value);
+  ControlsRecord *controls_load_(EmuSystem system);
+  void controls_free_();
+  void controls_take_(uint16_t page, uint16_t usage, int16_t sign);
   bool close_key_(uint16_t page, uint16_t usage, bool pressed, uint32_t source);
   void close_check_();
   bool draw_ppa_(const EmuVideo &video, const lvgl::LvglComponent::VideoCanvasTarget &target, bool straight);
@@ -334,6 +380,7 @@ class Emulator : public Component
   void play_audio_();
 
   bool usable_{true};
+  bool rebooting_{false};
   display::VideoOutput *output_{nullptr};
   display::VideoCanvas *canvas_{nullptr};
   lvgl::LvglComponent *lvgl_{nullptr};
@@ -352,10 +399,6 @@ class Emulator : public Component
   uint16_t key_usage_{0};
   uint32_t key_at_{0};
 #endif
-#ifdef USE_EMULATOR_TOUCH
-  touchscreen::Touchscreen *touchscreen_{nullptr};
-  EmulatorTouchListener touch_listener_{this};
-#endif
   uint32_t touch_hold_ms_{1000};
   bool fingers_{false};
   uint32_t fingers_at_{0};
@@ -363,6 +406,8 @@ class Emulator : public Component
   uint8_t audio_channels_{2};
   std::atomic<bool> pause_wanted_{false};
   SystemEntry systems_[MAX_SYSTEMS]{};
+  static constexpr size_t FOLDER_LEN = 256;
+  char *folders_{nullptr};
   size_t system_count_{0};
   ESPPreferenceObject scale_pref_[MAX_SYSTEMS];
   uint16_t scale_kept_[MAX_SYSTEMS]{};
@@ -375,6 +420,12 @@ class Emulator : public Component
   Trigger<> ended_trigger_;
   Trigger<> players_changed_trigger_;
   Trigger<> players_closed_trigger_;
+  Trigger<> controls_changed_trigger_;
+  ControlsRecord *controls_{nullptr};
+  EmuSystem controls_system_{EmuSystem::NES};
+  bool controls_editing_{false};
+  uint8_t assign_button_{NO_BUTTON};
+  uint16_t axis_held_[2]{};
   hid::HIDInput *hids_[MAX_HIDS]{};
   size_t hid_count_{0};
   PlayerDevice players_[MAX_PLAYER_DEVICES]{};
@@ -391,6 +442,9 @@ class Emulator : public Component
   EmuSystem system_{EmuSystem::NES};
   char path_[storage::STORAGE_VFS_PATH_MAX + 1]{};
   storage::PathStorage *storage_{nullptr};
+  storage::FileStat *stat_{nullptr};
+  const char *stat_rel_{nullptr};
+  const char *stat_bios_{nullptr};
   storage::StreamHandle stream_{};
   bool stream_open_{false};
   size_t read_bytes_{0};
@@ -406,6 +460,16 @@ class Emulator : public Component
   char file_path_[storage::STORAGE_VFS_PATH_MAX + 1]{};
   uint8_t *file_data_{nullptr};
   size_t file_size_{0};
+#ifdef USE_EMULATOR_CORE_FILES
+  static constexpr size_t CORE_PAGE = 0x10000;
+  package_manager::PackageManager *packages_{nullptr};
+  package_manager::LoadedPackage core_pkg_{};
+  void *core_set_link_{nullptr};
+  uint8_t *core_block_{nullptr};
+  size_t core_bytes_{0};
+  size_t core_capacity_{0};
+  bool core_loading_{false};
+#endif
   alignas(8) uint8_t core_store_[EMU_CORE_STORE]{};
   EmuCore *core_{nullptr};
   Piece pieces_[MAX_PIECES]{};
@@ -470,6 +534,9 @@ class Emulator : public Component
   bool pace_anchored_{false};
 
   const char *peers_[MAX_PEERS]{};
+#ifdef USE_EMULATOR_LINK
+  char peers_text_[MAX_PEERS * (LINK_HOST_MAX + 1)]{};
+#endif
   size_t peer_count_{0};
   uint16_t link_port_{6666};
   LinkMode link_wanted_{LinkMode::OFF};
@@ -489,6 +556,22 @@ class Emulator : public Component
   uint8_t link_buf_[LINK_BUF]{};
   size_t link_buf_len_{0};
 };
+
+#ifdef USE_TEXT
+template<typename... Ts> class FolderAction : public Action<Ts...>, public Parented<Emulator> {
+ public:
+  void set_system(uint8_t system) { this->system_ = system; }
+  void set_text(text::Text *text) { this->text_ = text; }
+  void play(const Ts &...x) override {
+    if (this->text_ != nullptr)
+      this->parent_->set_folder(this->system_, this->text_->state.c_str());
+  }
+
+ protected:
+  uint8_t system_{0};
+  text::Text *text_{nullptr};
+};
+#endif
 
 template<typename... Ts> class StartAction : public Action<Ts...>, public Parented<Emulator> {
  public:

@@ -99,3 +99,20 @@ bool nes_port_load_state(const uint8_t *buf, size_t len)
     emu_mem_arm(NULL, 0, 0);
     return ok;
 }
+
+static bool nes_api_load(uint8_t *rom, size_t size, const char *path, uint32_t rate, uint8_t channels)
+{
+    return nes_port_load(rom, size, rate, channels);
+}
+
+const emu_port_api_t nes_port_api = {
+    .load = nes_api_load,
+    .frame = nes_port_frame,
+    .video = nes_port_video,
+    .audio = nes_port_audio,
+    .frame_us = nes_port_frame_us,
+    .fixed_rate = 0,
+    .sram = nes_port_sram,
+    .save_state = nes_port_save_state,
+    .load_state = nes_port_load_state,
+};

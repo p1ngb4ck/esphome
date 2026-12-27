@@ -41,7 +41,7 @@ void Emulator::link_wake_() {
 void Emulator::link_close_() {
 #ifdef USE_EMULATOR_LINK
   if (this->link_fd_ >= 0) {
-    emu_set_link(nullptr, nullptr, nullptr);
+    this->link_hook_(false);
     ::close(this->link_fd_);
     this->link_fd_ = -1;
   }
@@ -117,7 +117,7 @@ void Emulator::link_connect_() {
     return;
   }
   if (this->link_cable_)
-    emu_set_link(&Emulator::link_send_cb_, &Emulator::link_recv_cb_, this);
+    this->link_hook_(true);
   this->link_state_.store(static_cast<uint8_t>(LinkState::CONNECTED), std::memory_order_release);
   this->link_changed_.store(true, std::memory_order_release);
   this->enable_loop_soon_any_context();
@@ -297,11 +297,24 @@ int Emulator::net_pads_(uint16_t *pads) {
   return 1;
 }
 
+void Emulator::link_hook_(bool on) {
+  const emu_link_send_fn_t send = on ? &Emulator::link_send_cb_ : nullptr;
+  const emu_link_recv_fn_t recv = on ? &Emulator::link_recv_cb_ : nullptr;
+  void *const ctx = on ? this : nullptr;
+#ifdef USE_EMULATOR_CORE_FILES
+  auto set = reinterpret_cast<void (*)(emu_link_send_fn_t, emu_link_recv_fn_t, void *)>(this->core_set_link_);
+  if (set != nullptr)
+    set(send, recv, ctx);
+#else
+  emu_set_link(send, recv, ctx);
+#endif
+}
+
 void Emulator::link_lost_(const char *why) {
   if (this->link_fd_ < 0)
     return;
   ESP_LOGW(TAG, "Link ended: %s", why);
-  emu_set_link(nullptr, nullptr, nullptr);
+  this->link_hook_(false);
   ::close(this->link_fd_);
   this->link_fd_ = -1;
   this->link_buf_len_ = 0;
