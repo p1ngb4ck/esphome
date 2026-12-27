@@ -172,3 +172,9 @@ automation.register_apply_action(
     automation.ApplyField(CONF_VALUE, "set_value", cg.std_string),
     call="make_call",
 )
+
+automation.register_apply_condition(
+    "text.is_empty",
+    automation.maybe_simple_id(OPERATION_BASE_SCHEMA),
+    "state.empty()",
+)

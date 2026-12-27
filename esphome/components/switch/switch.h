@@ -148,7 +148,7 @@ class Switch : public EntityBase {
   ESPPreferenceObject rtc_;
 #endif
 
-  // 4 bytes on 32-bit (8 bytes with MQTT)
+  // LazyCallbackManager (4 bytes on 32-bit - nullptr when empty)
   EntityCallbackManager<void(bool)> state_callback_{};
 
   // Small types grouped together

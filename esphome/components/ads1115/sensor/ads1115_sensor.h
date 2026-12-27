@@ -17,11 +17,9 @@ class ADS1115Sensor final : public sensor::Sensor,
  public:
   ADS1115Sensor(uint16_t config_bits, uint8_t conversion_delay_ms)
       : config_bits_(config_bits), conversion_delay_ms_(conversion_delay_ms) {}
-#ifdef USE_ESP32
   void setup() override;
-  void loop() override;
-#endif
   void update() override;
+  void loop() override;
   ADS1115Multiplexer get_multiplexer() const {
     return static_cast<ADS1115Multiplexer>((this->config_bits_ >> 12) & 0b111);
   }

@@ -24,6 +24,8 @@ class InternalTemperatureSensor final : public sensor::Sensor, public PollingCom
   void update() override;
 
 #if defined(USE_ESP32) && !defined(USE_ESP32_VARIANT_ESP32)
+  bool teardown() override;
+
  protected:
   temperature_sensor_handle_t tsens_{nullptr};
 #endif

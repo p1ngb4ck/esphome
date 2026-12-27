@@ -3,8 +3,6 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
-#include <cmath>
-
 namespace esphome::ads1115 {
 
 ESPHOME_LOG_TAG(TAG, "ads1115");
@@ -36,7 +34,9 @@ float ADS1115Component::request_measurement(uint16_t config_bits, uint8_t conver
 #ifdef USE_ESP32
   // Acquire burst lock (blocking - safe because called from background task)
   // Will wait if RMS measurement is in progress
-  if (this->burst_mutex_ == nullptr || xSemaphoreTake(this->burst_mutex_, portMAX_DELAY) != pdTRUE) {
+  if (this->burst_mutex_ == nullptr)
+    return NAN;
+  if (xSemaphoreTake(this->burst_mutex_, portMAX_DELAY) != pdTRUE) {
     ESP_LOGE(TAG, "Failed to acquire burst lock");
     return NAN;
   }
@@ -54,19 +54,21 @@ float ADS1115Component::request_measurement(uint16_t config_bits, uint8_t conver
 }
 
 #ifdef USE_ESP32
-static constexpr uint16_t SPS_16_BITS[8] = {8, 16, 32, 64, 128, 250, 475, 860};
-static constexpr uint16_t SPS_12_BITS[8] = {128, 250, 490, 920, 1600, 2400, 3300, 3300};
+static constexpr uint8_t CONVERSION_DELAY_16_BITS_MS[8] = {126, 63, 32, 17, 9, 5, 3, 2};
+static constexpr uint8_t CONVERSION_DELAY_12_BITS_MS[8] = {9, 5, 3, 2, 2, 1, 1, 1};
 
 bool ADS1115Component::do_burst_measurement(ADS1115Multiplexer multiplexer, ADS1115Gain gain,
                                             ADS1115Resolution resolution, ADS1115Samplerate samplerate,
                                             std::function<void(float)> sample_callback, uint16_t num_samples) {
   const uint16_t config_bits = ((multiplexer & 0b111) << 12) | ((gain & 0b111) << 9) | ((samplerate & 0b111) << 5);
-  const uint16_t sps = resolution == ADS1015_12_BITS ? SPS_12_BITS[samplerate & 0b111] : SPS_16_BITS[samplerate & 0b111];
-  const auto conversion_delay_ms = static_cast<uint8_t>(std::ceil(1000.0f / sps + 0.5f));
+  const uint8_t conversion_delay_ms = resolution == ADS1015_12_BITS ? CONVERSION_DELAY_12_BITS_MS[samplerate & 0b111]
+                                                                    : CONVERSION_DELAY_16_BITS_MS[samplerate & 0b111];
 
   // Acquire lock (blocking - safe because called from background task)
   // Will wait if another measurement is in progress
-  if (this->burst_mutex_ == nullptr || xSemaphoreTake(this->burst_mutex_, portMAX_DELAY) != pdTRUE) {
+  if (this->burst_mutex_ == nullptr)
+    return false;
+  if (xSemaphoreTake(this->burst_mutex_, portMAX_DELAY) != pdTRUE) {
     ESP_LOGE(TAG, "Failed to acquire burst lock");
     return false;
   }

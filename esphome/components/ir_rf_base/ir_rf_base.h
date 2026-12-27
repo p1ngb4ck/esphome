@@ -12,7 +12,11 @@
 #include <string>
 #include <vector>
 
-#if defined(USE_API) && defined(USE_IR_RF)
+#if defined(USE_IR_RF) && (defined(USE_API) || defined(USE_PACKAGE_MANAGER))
+#define USE_IR_RF_API_REPLY
+#endif
+
+#ifdef USE_IR_RF_API_REPLY
 namespace esphome::api {
 class APIConnection;
 }  // namespace esphome::api
@@ -48,14 +52,14 @@ class IrRfCallData {
   /// Get the repeat count
   uint32_t get_repeat_count() const { return this->repeat_count_; }
 
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
   /// True for a frame an API client is waiting on
   bool wants_api_reply() const { return this->api_connection_ != nullptr; }
 #endif
 
  protected:
   uint32_t repeat_count_{1};
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
   api::APIConnection *api_connection_{nullptr};
 #endif
   // Pointer to vector-based timings (caller-owned, must outlive perform())
@@ -112,10 +116,12 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
   void on_transmit_complete(remote_base::RemoteTransmitterBase *transmitter, uint16_t seq, bool sent);
 #endif
 
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
   void loop() override;
   /// The API server calls this when a client disconnects, so no reply goes to a stale pointer
   void on_api_connection_closed(api::APIConnection *conn);
+  static void (*receive_hook)(uint32_t device_id, uint32_t key, remote_base::RawTimingsView timings);
+  static bool (*reply_hook)(api::APIConnection *conn, uint32_t device_id, uint32_t key, bool sent);
 #endif
 
  protected:
@@ -123,7 +129,7 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
 
   /// Hands the call's timings to the transmitter; the default transmit path of both entity types
   bool transmit_raw_(const IrRfCallData &call, uint32_t carrier_frequency_hz);
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
   // One reply slot: a pacing client has at most one transmit outstanding, and a second request
   // from an unpaced client displaces the first. Retried and expired from loop(), which only
   // runs while a reply is pending; polling the expiry there costs nothing while idle, where a
@@ -167,7 +173,7 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
 
   remote_base::RemoteReceiverBase *receiver_{nullptr};
   remote_base::RemoteTransmitterBase *transmitter_{nullptr};
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
   // 16 ms ticks: 30 s for completion (plus capped air time) or for delivering an owed reply
   uint16_t api_reply_deadline_{0};
 #endif
@@ -177,7 +183,7 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
   // short members last, so the derived traits start on the next word without a gap
   bool supports_transmitter_{false};
   bool supports_receiver_{false};
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
   ApiReply api_reply_{ApiReply::API_REPLY_NONE};
 #endif
 };
@@ -235,7 +241,7 @@ template<typename Call, typename Entity> class IrRfCall : public IrRfCallData {
     return this->self_();
   }
 
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
   /// Reply to this API client once the frame has left the transmitter (API 1.18+)
   Call &set_api_connection(api::APIConnection *conn) {
     this->api_connection_ = conn;
@@ -250,14 +256,14 @@ template<typename Call, typename Entity> class IrRfCall : public IrRfCallData {
     if (parent == nullptr)
       return false;
     parent->on_call_(this->self_());
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
     // Before control(): blocking transmitters report completion from inside it, and the
     // non-blocking RMT path flushes the previous frame's completion there
     if (this->api_connection_ != nullptr && !parent->expect_api_reply_(this->api_connection_))
       return false;
 #endif
     const bool started = parent->control(this->self_());
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
     if (this->api_connection_ != nullptr)
       parent->settle_api_reply_(started);
 #endif

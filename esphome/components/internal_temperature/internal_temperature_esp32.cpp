@@ -64,6 +64,19 @@ void InternalTemperatureSensor::setup() {
 #endif  // USE_ESP32_VARIANT
 }
 
+#if !defined(USE_ESP32_VARIANT_ESP32)
+bool InternalTemperatureSensor::teardown() {
+#if SOC_TEMP_SENSOR_SUPPORTED
+  if (this->tsens_ != nullptr) {
+    temperature_sensor_disable(this->tsens_);
+    temperature_sensor_uninstall(this->tsens_);
+    this->tsens_ = nullptr;
+  }
+#endif
+  return true;
+}
+#endif
+
 }  // namespace esphome::internal_temperature
 
 #endif  // USE_ESP32

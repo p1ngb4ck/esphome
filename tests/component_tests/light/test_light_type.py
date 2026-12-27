@@ -1,4 +1,4 @@
-"""Tests for the light type that decides whether color modes and transitions are compiled in."""
+"""Tests for the light type schemas."""
 
 from __future__ import annotations
 
@@ -13,24 +13,20 @@ from esphome.core import CORE
 
 
 @pytest.mark.parametrize(
-    ("config_file", "brightness"),
-    [
-        ("binary_only.yaml", False),
-        ("binary_and_monochromatic.yaml", True),
-        # A light without a type keeps everything compiled in
-        ("binary_and_untyped.yaml", True),
-    ],
+    "config_file",
+    ["binary_only.yaml", "binary_and_monochromatic.yaml", "binary_and_untyped.yaml"],
 )
-def test_brightness_define(
+def test_no_light_layout_defines(
     generate_main: Callable[[str | Path], str],
     component_config_path: Callable[[str], Path],
     config_file: str,
-    brightness: bool,
 ) -> None:
-    """Only a build where every light is on/off only leaves the brightness code out."""
+    """The light code compiles the same whatever lights the build has."""
     generate_main(component_config_path(config_file))
 
-    assert any(d.name == "USE_LIGHT_BRIGHTNESS" for d in CORE.defines) is brightness
+    names = {d.name for d in CORE.defines}
+    assert "USE_LIGHT_BRIGHTNESS" not in names
+    assert "USE_LIGHT_GAMMA_LUT" not in names
 
 
 @pytest.mark.parametrize(

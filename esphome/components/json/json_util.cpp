@@ -144,8 +144,7 @@ SerializationBuffer<> JsonBuilder::serialize() {
   // Payload exceeded stack buffer. Double the buffer and retry until it fits.
   // In practice, one iteration (1024 bytes) covers all known entity types.
   // Payloads exceeding 1024 bytes are not known to exist in real configurations.
-  // Cap at 5120 as a safety limit to prevent runaway allocation.
-  constexpr size_t max_heap_size = 5120;
+  constexpr size_t max_heap_size = 81920;
   size_t heap_size = buf_size * 2;
   while (heap_size <= max_heap_size) {
     result.reallocate_heap_(heap_size - 1);
@@ -156,7 +155,6 @@ SerializationBuffer<> JsonBuilder::serialize() {
     }
     heap_size *= 2;
   }
-  // Payload exceeds 5120 bytes - return truncated result
   // heap_size was doubled after the last iteration, so the actual allocated
   // buffer capacity is heap_size/2. Clamp to avoid writing past the buffer.
   size_t max_content = heap_size / 2 - 1;

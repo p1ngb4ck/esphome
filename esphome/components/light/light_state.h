@@ -222,7 +222,6 @@ class LightState : public EntityBase, public Component {
   uint32_t get_transition_state_publish_interval() const { return this->transition_state_publish_interval_; }
 #endif
 
-#ifdef USE_LIGHT_GAMMA_LUT
   /// Set the pre-computed PROGMEM gamma curve
   void set_gamma_table(const GammaTable *table) { this->gamma_table_ = table; }
 
@@ -233,11 +232,6 @@ class LightState : public EntityBase, public Component {
   float gamma_correct_lut(float value) const;
   /// Reverse gamma correction by binary-searching the forward LUT
   float gamma_uncorrect_lut(float value) const;
-#else
-  /// No gamma LUT — passthrough
-  float gamma_correct_lut(float value) const { return value; }
-  float gamma_uncorrect_lut(float value) const { return value; }
-#endif  // USE_LIGHT_GAMMA_LUT
 
   /// Set the callback that resolves the boot-time state, called once during setup then
   /// cleared. `restored` is true only when a persisted state actually loaded, in which
@@ -423,7 +417,7 @@ class LightState : public EntityBase, public Component {
    * color value may change continuously, but the remote values will be reported as the target values
    * starting with the beginning of the transition.
    *
-   * Held inline on MQTT builds, which always register here, and lazily allocated otherwise.
+   * Lazily allocated - only created when a listener is actually registered.
    * Holds the listeners and the on_turn_on and on_state callbacks in registration order.
    */
   EntityCallbackManager<void()> remote_values_callback_;
@@ -451,9 +445,7 @@ class LightState : public EntityBase, public Component {
   uint32_t transition_state_publish_interval_{0};
   uint32_t last_transition_state_publish_{0};
 #endif
-#ifdef USE_LIGHT_GAMMA_LUT
   const GammaTable *gamma_table_{nullptr};
-#endif  // USE_LIGHT_GAMMA_LUT
 
 #ifdef USE_LIGHT_EFFECTS
   /// 1-based index of the active effect, 0 if none; codegen caps effects at MAX_EFFECTS in effects.py

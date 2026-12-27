@@ -1,7 +1,7 @@
 """Radio Frequency platform implementation using remote_base (remote_transmitter/receiver)."""
 
 import esphome.codegen as cg
-from esphome.components import ir_rf_base, radio_frequency, remote_base, remote_receiver
+from esphome.components import ir_rf_base, radio_frequency, remote_base
 import esphome.config_validation as cv
 from esphome.const import CONF_CARRIER_DUTY_PERCENT, CONF_FREQUENCY
 import esphome.final_validate as fv
@@ -19,7 +19,7 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.Optional(CONF_FREQUENCY): cv.frequency,
             cv.Optional(CONF_REMOTE_RECEIVER_ID): cv.use_id(
-                remote_receiver.RemoteReceiverComponent
+                remote_base.RemoteReceiverBase
             ),
             cv.Optional(CONF_REMOTE_TRANSMITTER_ID): cv.use_id(
                 remote_base.RemoteTransmitterBase

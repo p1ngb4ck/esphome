@@ -19,6 +19,7 @@ from esphome.const import (
     CONF_RMT_SYMBOLS,
     CONF_USE_DMA,
 )
+from esphome.core import CORE
 from esphome.types import ConfigType
 
 CODEOWNERS = ["@jesserockz"]
@@ -136,16 +137,16 @@ async def to_code(config: ConfigType) -> None:
     # Re-enable ESP-IDF's RMT driver (excluded by default to save compile time)
     include_builtin_idf_component("esp_driver_rmt")
 
-    num_leds = config[CONF_NUM_LEDS]
     var = cg.new_Pvariable(
         config[CONF_OUTPUT_ID],
-        num_leds,
+        config[CONF_NUM_LEDS],
         light.channel_colors_struct(config[CONF_CHANNEL_COLORS]),
     )
     await light.register_light(var, config)
     await cg.register_component(var, config)
     esp32_rmt.register_rmt_channel(config)
 
+    cg.add(var.set_num_leds(config[CONF_NUM_LEDS]))
     cg.add(var.set_pin(config[CONF_PIN][CONF_NUMBER]))
     if config[CONF_PIN][CONF_INVERTED]:
         cg.add(var.set_inverted(True))
@@ -176,18 +177,9 @@ async def to_code(config: ConfigType) -> None:
             )
         )
 
-    psram = config[CONF_USE_PSRAM]
-    bytes_per_led = len(config[CONF_CHANNEL_COLORS])
-    led_data = light.static_led_buffer(
-        config[CONF_OUTPUT_ID], num_leds, bytes_per_led, psram=psram
-    )
-    color_bytes = num_leds * bytes_per_led
-    rmt_buf = cg.static_buffer(
-        config[CONF_OUTPUT_ID],
-        cg.uint8,
-        color_bytes,
-        psram=psram,
-    )
-    cg.add(var.set_buffers(led_data, rmt_buf))
+    if config[CONF_USE_PSRAM] and not CORE.config.get("psram", {"disabled": True}).get(
+        "disabled"
+    ):
+        cg.add(var.set_use_psram(True))
     cg.add(var.set_rmt_symbols(config[CONF_RMT_SYMBOLS]))
     cg.add_optional(var.set_use_dma, config.get(CONF_USE_DMA))

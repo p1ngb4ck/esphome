@@ -4,9 +4,10 @@
 #include "esphome/core/component.h"
 
 #ifdef USE_ESP32
+#include <functional>
+
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
-#include <functional>
 #endif
 
 namespace esphome::ads1115 {

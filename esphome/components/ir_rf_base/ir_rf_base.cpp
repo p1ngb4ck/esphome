@@ -8,6 +8,8 @@
 #ifdef USE_API
 #include "esphome/components/api/api_connection.h"
 #include "esphome/components/api/api_server.h"
+#endif
+#ifdef USE_IR_RF_API_REPLY
 #include "esphome/core/application.h"
 #endif
 
@@ -15,7 +17,18 @@ namespace esphome::ir_rf_base {
 
 ESPHOME_LOG_TAG(TAG, "ir_rf");
 
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
+void (*IrRfEntity::receive_hook)(uint32_t device_id, uint32_t key, remote_base::RawTimingsView timings) = nullptr;
+bool (*IrRfEntity::reply_hook)(api::APIConnection *conn, uint32_t device_id, uint32_t key, bool sent) = nullptr;
+
+static bool send_transmit_complete(api::APIConnection *conn, uint32_t device_id, uint32_t key, bool sent) {
+#ifdef USE_API
+  return conn->send_infrared_rf_transmit_complete(device_id, key, sent);
+#else
+  return IrRfEntity::reply_hook != nullptr && IrRfEntity::reply_hook(conn, device_id, key, sent);
+#endif
+}
+
 // A missing completion is answered as failed this long after the frame should have left the
 // wire, and an owed reply the client never reads is dropped this long after the first refusal
 static constexpr uint32_t API_REPLY_TIMEOUT_MS = 30000;
@@ -26,7 +39,7 @@ static constexpr uint32_t API_REPLY_TIMEOUT_MS = 30000;
 static constexpr uint16_t API_REPLY_MAX_AIR_TICKS = 30000;
 #endif
 
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
 static uint16_t api_reply_ticks_from_now() {
   return static_cast<uint16_t>((App.get_loop_component_start_time() >> 4) + (API_REPLY_TIMEOUT_MS >> 4));
 }
@@ -122,11 +135,20 @@ bool IrRfEntity::on_receive(remote_base::RemoteReceiveData data) {
 #endif
     api::global_api_server->send_infrared_rf_receive_event(device_id, this->get_entity_key(), data.get_raw_data());
   }
+#elif defined(USE_IR_RF_API_REPLY)
+  if (IrRfEntity::receive_hook != nullptr && !this->is_internal()) {
+#ifdef USE_DEVICES
+    uint32_t device_id = this->get_device_id();
+#else
+    uint32_t device_id = 0;
+#endif
+    IrRfEntity::receive_hook(device_id, this->get_entity_key(), data.get_raw_data());
+  }
 #endif
   return false;  // Don't consume the event, allow other listeners to process it
 }
 
-#if defined(USE_API) && defined(USE_IR_RF)
+#ifdef USE_IR_RF_API_REPLY
 
 #ifdef USE_IR_RF_TRANSMIT_COMPLETE
 void IrRfEntity::on_transmit_complete(remote_base::RemoteTransmitterBase *transmitter, uint16_t seq, bool sent) {
@@ -160,8 +182,10 @@ void IrRfEntity::refuse_api_call_(api::APIConnection *conn) {
   device_id = this->get_device_id();
 #endif
   // no slot to retry from; a drop here is covered by the client's own timeout
-  if (!conn->send_infrared_rf_transmit_complete(device_id, this->get_entity_key(), false)) {
+  if (!send_transmit_complete(conn, device_id, this->get_entity_key(), false)) {
+#ifdef USE_API
     API_LOG_MSG_DROPPED(TAG, "IR/RF reply");
+#endif
   }
 }
 
@@ -180,8 +204,8 @@ bool IrRfEntity::send_api_reply_() {
 #endif
   // Refused by a full TCP buffer: the reply stays owed and loop() retries it, since a lost
   // reply would stall the client's pacing for good (same shape as bluetooth_proxy)
-  if (!this->api_reply_connection_->send_infrared_rf_transmit_complete(device_id, this->get_entity_key(),
-                                                                       this->api_reply_ == ApiReply::API_REPLY_OWED_OK))
+  if (!send_transmit_complete(this->api_reply_connection_, device_id, this->get_entity_key(),
+                              this->api_reply_ == ApiReply::API_REPLY_OWED_OK))
     return false;
   this->clear_api_reply_();
   return true;

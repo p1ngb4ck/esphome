@@ -418,6 +418,7 @@ def _emit_parsed_timezone_fields(parsed):
     _emit_dst_rule_fields("tz.dst_start", parsed.dst_start)
     _emit_dst_rule_fields("tz.dst_end", parsed.dst_end)
     cg.add(time_ns.set_global_tz(cg.RawExpression("tz")))
+    cg.add(time_ns.nvs_timezone_apply())
     cg.add(cg.RawStatement("}"))
 
 
@@ -498,5 +499,6 @@ automation.register_apply_condition(
 FILTER_SOURCE_FILES = filter_source_files_from_defines(
     {
         "posix_tz.cpp": "USE_TIME_TIMEZONE",
+        "nvs_timezone.cpp": "USE_TIME_TIMEZONE",
     }
 )

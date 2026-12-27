@@ -35,8 +35,8 @@ class ESP32RMTLEDStripLightOutput final : public light::BufferedAddressableLight
   void set_pin(uint8_t pin) { this->pin_ = pin; }
   void set_inverted(bool inverted) { this->invert_out_ = inverted; }
   void set_use_dma(bool use_dma) { this->use_dma_ = use_dma; }
-  /// Buffers from cg.static_buffer(..., psram=...), nullptr if a PSRAM allocation failed.
-  void set_buffers(uint8_t *led_data, uint8_t *rmt_buf);
+  void set_num_leds(uint16_t num_leds) { this->num_leds_ = num_leds; }
+  void set_use_psram(bool use_psram) { this->use_psram_ = use_psram; }
 
   /// Set a maximum refresh rate in µs as some lights do not like being updated too often.
   void set_max_refresh_rate(uint32_t interval_us) { this->max_refresh_rate_ = interval_us; }
@@ -51,6 +51,7 @@ class ESP32RMTLEDStripLightOutput final : public light::BufferedAddressableLight
  protected:
   uint8_t pin_;
   bool use_dma_{false};
+  bool use_psram_{false};
   bool invert_out_{false};
   // An enabled channel holds a power management lock, so it is disabled while the strip is idle
   bool channel_enabled_{false};

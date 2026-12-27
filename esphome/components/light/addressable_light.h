@@ -111,9 +111,7 @@ class AddressableLight : public LightOutput, public Component {
   float get_estimated_current_ma() const;
 #endif
   void setup_state(LightState *state) override {
-#ifdef USE_LIGHT_GAMMA_LUT
     this->correction_.set_gamma_table(state->get_gamma_table());
-#endif
     this->state_parent_ = state;
   }
   void update_state(LightState *state) override;

@@ -49,6 +49,9 @@ ApplySelect = select_ns.class_("ApplySelect", Select)
 
 # Conditions
 SelectIsCondition = select_ns.class_("SelectIsCondition", automation.Condition)
+SelectOptionReadAction = select_ns.class_("SelectOptionReadAction", automation.Action)
+CONF_ON_READ = "on_read"
+CONF_ON_MISSING = "on_missing"
 
 # Enums
 SelectOperation = select_ns.enum("SelectOperation")
@@ -275,6 +278,33 @@ async def select_is_to_code(config, condition_id, template_arg, args):
         )
         template_arg = TemplateArguments(0, *template_arg)
     return cg.new_Pvariable(condition_id, template_arg, paren, arg)
+
+
+@automation.register_action(
+    "select.option_read",
+    SelectOptionReadAction,
+    OPERATION_BASE_SCHEMA.extend(
+        {
+            cv.Required(CONF_INDEX): cv.templatable(cv.int_),
+            cv.Optional(CONF_ON_READ): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_MISSING): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def select_option_read_to_code(config, action_id, template_arg, args):
+    paren = await cg.get_variable(config[CONF_ID])
+    var = cg.new_Pvariable(action_id, template_arg, paren)
+    cg.add(var.set_index(await cg.templatable(config[CONF_INDEX], args, cg.int_)))
+    if conf := config.get(CONF_ON_READ):
+        await automation.build_automation(
+            var.get_read_trigger(),
+            [(cg.int_, "index"), (cg.std_string, "option"), (cg.bool_, "selected")],
+            conf,
+        )
+    if conf := config.get(CONF_ON_MISSING):
+        await automation.build_automation(var.get_missing_trigger(), [(cg.int_, "index")], conf)
+    return var
 
 
 automation.register_apply_action(

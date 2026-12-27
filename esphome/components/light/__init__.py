@@ -763,7 +763,6 @@ async def setup_light_core_(light_var, config, output_var):
     if (gamma_correct := config.get(CONF_GAMMA_CORRECT)) is not None:
         fwd_arr = _get_or_create_gamma_table(gamma_correct, config[CONF_GAMMA_TABLE_ID])
         cg.add(light_var.set_gamma_table(fwd_arr))
-        cg.add_define("USE_LIGHT_GAMMA_LUT")
     effects = await cg.build_registry_list(
         EFFECTS_REGISTRY, config.get(CONF_EFFECTS, [])
     )
@@ -809,9 +808,6 @@ def _light_component_config(config: ConfigType) -> ConfigType:
 
 
 async def register_light(output_var, config):
-    if _light_type(config) != LightType.BINARY:
-        # Compiles in color modes and transitions; a build with only on/off lights leaves them out
-        cg.add_define("USE_LIGHT_BRIGHTNESS")
     light_var = cg.new_Pvariable(config[CONF_ID], output_var)
     queue_entity_register("light", config)
     CORE.register_platform_component("light", light_var)
@@ -833,5 +829,5 @@ async def to_code(config):
 # light_json_schema.cpp is only used by mqtt and web_server, which both
 # auto load json; USE_JSON alone is too broad since other components load it.
 FILTER_SOURCE_FILES = filter_source_files_from_defines(
-    {"light_json_schema.cpp": ("USE_MQTT", "USE_WEBSERVER")}
+    {"light_json_schema.cpp": ("USE_MQTT", "USE_WEBSERVER", "USE_PACKAGE_MANAGER")}
 )

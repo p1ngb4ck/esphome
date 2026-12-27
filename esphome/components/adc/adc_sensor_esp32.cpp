@@ -2,8 +2,8 @@
 
 #include "adc_sensor.h"
 #include "esphome/core/log.h"
-#include "esphome/core/progmem.h"
 #include <algorithm>
+#include "esphome/core/progmem.h"
 #include <cinttypes>
 #include <cmath>
 
@@ -20,6 +20,15 @@ PROGMEM_STRING_TABLE(AttenuationStrings, "0 dB", "2.5 dB", "6 dB", "12 dB", "Unk
 PROGMEM_STRING_TABLE(AdcUnitStrings, "ADC1", "ADC2", "Unknown ADC Unit");
 
 void ADCSensor::setup() {
+  adc_unit_t unit = this->adc_unit_;
+  adc_channel_t channel = this->channel_;
+  if (adc_oneshot_io_to_channel(this->pin_->get_pin(), &unit, &channel) != ESP_OK) {
+    ESP_LOGE(TAG, "GPIO%u is no ADC pin", this->pin_->get_pin());
+    this->mark_failed();
+    return;
+  }
+  this->adc_unit_ = unit;
+  this->channel_ = channel;
   // Check if another sensor already initialized this ADC unit
   if (ADCSensor::shared_adc_handles[this->adc_unit_] == nullptr) {
     adc_oneshot_unit_init_cfg_t init_config = {};  // Zero initialize

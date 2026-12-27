@@ -3,7 +3,7 @@
 from typing import Any
 
 import esphome.codegen as cg
-from esphome.components import infrared, ir_rf_base, remote_base, remote_receiver
+from esphome.components import infrared, ir_rf_base, remote_base
 from esphome.components.const import CONF_RECEIVER_FREQUENCY
 import esphome.config_validation as cv
 from esphome.const import CONF_CARRIER_DUTY_PERCENT, CONF_FREQUENCY
@@ -22,7 +22,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_FREQUENCY, default=0): cv.frequency,
             cv.Optional(CONF_RECEIVER_FREQUENCY): cv.frequency,
             cv.Optional(CONF_REMOTE_RECEIVER_ID): cv.use_id(
-                remote_receiver.RemoteReceiverComponent
+                remote_base.RemoteReceiverBase
             ),
             cv.Optional(CONF_REMOTE_TRANSMITTER_ID): cv.use_id(
                 remote_base.RemoteTransmitterBase

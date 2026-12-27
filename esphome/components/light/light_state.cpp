@@ -107,20 +107,10 @@ void LightState::setup() {
 void LightState::dump_config() {
   ESP_LOGCONFIG(TAG, "Light '%s'", LOG_STR_ARG(this->get_log_name()));
   auto traits = this->get_traits();
-#ifndef USE_LIGHT_BRIGHTNESS
-  // Every light in this build is declared on/off only, so brightness and color requests are dropped
   if (traits.supports_color_capability(ColorCapability::BRIGHTNESS)) {
-    ESP_LOGE(TAG, "  Has brightness but is LightType.BINARY");
-  }
-#else
-  if (traits.supports_color_capability(ColorCapability::BRIGHTNESS)) {
-#ifdef USE_LIGHT_GAMMA_LUT
     // Read the stored gamma * 100 directly so dump_config does not pull in get_gamma_correct()
     const unsigned gamma_x100 =
         this->gamma_table_ != nullptr ? progmem_read_uint16(&this->gamma_table_->gamma_x100) : 0;
-#else
-    const unsigned gamma_x100 = 0;
-#endif
     ESP_LOGCONFIG(TAG,
                   "  Default Transition Length: %.1fs\n"
                   "  Gamma Correct: %u.%02u",
@@ -139,7 +129,6 @@ void LightState::dump_config() {
                   "  Max Mireds: %.1f",
                   traits.get_min_mireds(), traits.get_max_mireds());
   }
-#endif
 }
 void LightState::loop() {
   this->apply_effect_and_transformer_();
@@ -330,14 +319,11 @@ void LightState::current_values_as_ct(float *color_temperature, float *white_bri
 }
 
 float LightState::get_gamma_correct() const {
-#ifdef USE_LIGHT_GAMMA_LUT
   if (this->gamma_table_ != nullptr)
     return progmem_read_uint16(&this->gamma_table_->gamma_x100) * 0.01f;
-#endif  // USE_LIGHT_GAMMA_LUT
   return 0.0f;
 }
 
-#ifdef USE_LIGHT_GAMMA_LUT
 float LightState::gamma_correct_lut(float value) const {
   if (value <= 0.0f)
     return 0.0f;
@@ -373,7 +359,6 @@ float LightState::gamma_uncorrect_lut(float value) const {
   float frac = static_cast<float>(target - a) / static_cast<float>(b - a);
   return (lo + frac) / 255.0f;
 }
-#endif  // USE_LIGHT_GAMMA_LUT
 
 void LightState::start_effect_(uint32_t effect_index) {
   this->stop_effect_();
