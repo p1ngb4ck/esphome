@@ -30,7 +30,6 @@ void RelayLink::set_url(const char *url) {
 
 void RelayLink::set_token(const char *token) { std::snprintf(this->token_, sizeof(this->token_), "%s", token); }
 
-#ifdef USE_RELAY_LINK_API
 void RelayLink::on_set(std::string url, std::string token, int32_t port) {
   if (this->url_from_config_)
     return;
@@ -53,8 +52,11 @@ void RelayLink::on_set(std::string url, std::string token, int32_t port) {
     this->unlock();
   this->pref_.save(&stored);
   ESP_LOGI(TAG, "Relay %s (port %u)", this->url_, this->stream_port_);
+  if (stored.url[0] != '\0') {
+    this->channel_requested_once_ = true;
+    this->channel_list_refresh();
+  }
 }
-#endif
 
 RelayLink *RelayLink::create() {
   void *mem = RAMAllocator<RelayLink>(RAMAllocator<RelayLink>::ALLOC_EXTERNAL).allocate(1);
@@ -78,7 +80,6 @@ bool RelayLink::reserve_lists_() {
 
 void RelayLink::setup() {
   global_relay_link = this;
-#ifdef USE_RELAY_LINK_CHANNELS
   void *texts = heap_caps_malloc(sizeof(HaTexts), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (texts != nullptr)
     this->ha_texts_ = new (texts) HaTexts();
@@ -87,7 +88,6 @@ void RelayLink::setup() {
     this->mark_failed();
     return;
   }
-#endif
   this->pref_ = global_preferences->make_preference<Stored>(fnv1_hash("relay_link"));
   if (!this->url_from_config_) {
     Stored stored{};
@@ -100,9 +100,6 @@ void RelayLink::setup() {
         this->stream_port_ = stored.port;
     }
   }
-#ifdef USE_RELAY_LINK_API
-  this->register_service(&RelayLink::on_set, "relay_link_set", {"url", "token", "port"});
-#endif
   this->lock_ = xSemaphoreCreateMutexStatic(&this->lock_store_);
   this->queue_ =
       xQueueCreateStatic(JOBS, sizeof(Job), reinterpret_cast<uint8_t *>(this->queue_slots_), &this->queue_store_);
@@ -277,6 +274,7 @@ void RelayLink::ha_play(const std::string &id) {
   this->lock();
   this->ha_texts_->play_id.assign(id.c_str());
   this->unlock();
+  this->last_play_ = PLAYED_HA;
   this->submit(&RelayLink::ha_play_job_, this, 0);
 }
 
@@ -296,19 +294,53 @@ std::string RelayLink::relay_choices(const std::string &key) const {
   return "";
 }
 
-void RelayLink::relay_option_set(const std::string &key, const std::string &value) {
+std::string RelayLink::relay_choice_list(const std::string &key, bool as_switch) const {
+  std::string values = this->relay_choices(key);
+  if (values.empty() && as_switch)
+    values = "false\ntrue";
+  return values;
+}
+
+bool RelayLink::relay_option_choose(const std::string &key, int index, bool as_switch) {
+  if (index < 0)
+    return false;
+  const std::string values = this->relay_choice_list(key, as_switch);
+  size_t start = 0;
+  while (index-- > 0 && start != std::string::npos) {
+    start = values.find('\n', start);
+    start = start == std::string::npos ? start : start + 1;
+  }
+  if (start == std::string::npos)
+    return false;
+  const size_t end = values.find('\n', start);
+  const std::string value = values.substr(start, end == std::string::npos ? std::string::npos : end - start);
+  if (value == this->relay_option(key))
+    return false;
+  return this->relay_option_set(key, value);
+}
+
+bool RelayLink::relay_option_set_once(const std::string &key, const std::string &value) {
+  if (this->relay_option_pending(key) || !decltype(this->opt_pending_)::fits(key.size()))
+    return false;
+  if (!this->relay_option_set(key, value))
+    return false;
+  this->opt_pending_.assign(key.c_str(), key.size());
+  return true;
+}
+
+bool RelayLink::relay_option_set(const std::string &key, const std::string &value) {
   if (this->lock_ == nullptr)
-    return;
+    return false;
   if (!OptPair::first_type::fits(key.size()) || !OptPair::second_type::fits(value.size())) {
     ESP_LOGW(TAG, "Relay setting %s: too long", key.c_str());
-    return;
+    return false;
   }
   this->lock();
   const bool queued = this->opt_sets_.emplace_back(key.c_str(), value.c_str()) != nullptr;
   this->unlock();
   if (!queued) {
     ESP_LOGW(TAG, "Relay setting %s not sent: too many waiting", key.c_str());
-    return;
+    return false;
   }
   bool known = false;
   for (auto &option : this->opt_values_) {
@@ -320,36 +352,51 @@ void RelayLink::relay_option_set(const std::string &key, const std::string &valu
   if (!known)
     this->opt_values_.emplace_back(key.c_str(), value.c_str());
   this->submit(&RelayLink::options_set_job_, this, 0);
+  return true;
 }
 
-void RelayLink::channel_play() {
-#ifdef USE_RELAY_LINK_WIDGET
-  if (this->channel_widget_ != nullptr) {
-    this->channel_play(static_cast<int>(this->channel_widget_->get_selected_index()));
-    return;
-  }
-#endif
-  this->channel_play(this->channel_index_);
-}
+void RelayLink::channel_play() { this->channel_play(this->channel_index_); }
 
 void RelayLink::channel_play(int index) {
   if (index < 0 || static_cast<size_t>(index) >= this->channel_names_.size())
     return;
   this->channel_index_ = index;
+  this->last_play_ = PLAYED_CHANNEL;
   this->submit(&RelayLink::play_job_, this, static_cast<uint16_t>(index));
 }
 
+void RelayLink::set_stream_format(StreamFormatFn fn) {
+  this->stream_format_fn_.store(fn);
+  if (fn != nullptr)
+    note_registration(&RelayLink::undo_format_, this, reinterpret_cast<void *>(fn), nullptr);
+}
+
+void RelayLink::undo_format_(void *target, void *given, void *unused) {
+  auto *self = static_cast<RelayLink *>(target);
+  StreamFormatFn fn = reinterpret_cast<StreamFormatFn>(given);
+  self->stream_format_fn_.compare_exchange_strong(fn, nullptr);
+}
+
+bool RelayLink::stream_format_(uint32_t *width, uint32_t *height, uint8_t *turns) const {
+  StreamFormatFn fn = this->stream_format_fn_.load();
+  return fn != nullptr && fn(width, height, turns) && *width != 0 && *height != 0;
+}
+
+void RelayLink::replay() {
+  if (this->last_play_ == PLAYED_CHANNEL) {
+    this->channel_play();
+  } else if (this->last_play_ == PLAYED_HA) {
+    this->submit(&RelayLink::ha_play_job_, this, 0);
+  }
+}
+
 void RelayLink::loop() {
-#ifdef USE_RELAY_LINK_CHANNELS
   this->channel_loop_();
   this->ha_loop_();
   if (this->channel_requested_once_ && this->ha_browse_waiting_ == 0 &&
       !this->channel_new_.load(std::memory_order_acquire) && !this->ha_new_src_.load(std::memory_order_acquire) &&
       !this->ha_new_.load(std::memory_order_acquire) && !this->opt_new_.load(std::memory_order_acquire))
     this->disable_loop();
-#else
-  this->disable_loop();
-#endif
 }
 
 void RelayLink::channel_loop_() {
@@ -360,10 +407,6 @@ void RelayLink::channel_loop_() {
   while (this->ha_browse_waiting_ != 0 && network::is_connected() &&
          this->submit(&RelayLink::browse_job_, this, 0))
     this->ha_browse_waiting_--;
-#ifdef USE_RELAY_LINK_WIDGET
-  if (this->channel_widget_ != nullptr && this->lvgl_ != nullptr && this->lvgl_->is_paused())
-    return;
-#endif
   if (!this->channel_new_.load(std::memory_order_acquire))
     return;
   this->lock();
@@ -374,17 +417,6 @@ void RelayLink::channel_loop_() {
   this->channel_new_.store(false, std::memory_order_relaxed);
   this->channel_names_.swap(this->channel_new_names_);
   this->channel_refs_.swap(this->channel_new_refs_);
-#ifdef USE_RELAY_LINK_WIDGET
-  if (this->channel_widget_ != nullptr) {
-    FixedVector<const char *> options;
-    options.init(this->channel_names_.empty() ? 1 : this->channel_names_.size());
-    if (this->channel_names_.empty())
-      options.push_back("(no channels)");
-    for (const auto &name : this->channel_names_)
-      options.push_back(name.c_str());
-    this->channel_widget_->set_options(std::move(options));
-  }
-#endif
   this->unlock();
   if (static_cast<size_t>(this->channel_index_ + 1) > this->channel_names_.size())
     this->channel_index_ = -1;
@@ -439,8 +471,13 @@ void RelayLink::ha_loop_() {
       this->opt_ok_ = this->opt_new_ok_;
     }
     this->unlock();
-    if (listed)
+    if (listed) {
+      this->opt_answered_ = true;
+      this->opt_pending_.clear();
       this->opt_callbacks_.call();
+      for (Trigger<> *trigger : this->opt_triggers_)
+        trigger->trigger();
+    }
   }
 }
 
@@ -448,10 +485,59 @@ void RelayLink::task_entry_(void *param) { static_cast<RelayLink *>(param)->task
 
 void RelayLink::task_loop_() {
   Job job;
-  while (true) {
-    if (xQueueReceive(this->queue_, &job, portMAX_DELAY) == pdTRUE)
+  while (!this->stopping_.load()) {
+    if (xQueueReceive(this->queue_, &job, portMAX_DELAY) == pdTRUE && job.fn != nullptr) {
+      this->running_ctx_.store(job.ctx);
       job.fn(job.ctx, job.index);
+      this->running_ctx_.store(nullptr);
+    }
   }
+  this->parked_.store(true);
+  vTaskSuspend(nullptr);
+}
+
+bool RelayLink::teardown() {
+  if (this->task_.is_created()) {
+    if (!this->stopping_.exchange(true)) {
+      const Job wake{nullptr, nullptr, 0};
+      xQueueSend(this->queue_, &wake, 0);
+    }
+    if (!this->parked_.load() || !this->task_.deallocate())
+      return false;
+  }
+  if (global_relay_link == this)
+    global_relay_link = nullptr;
+  if (this->queue_ != nullptr) {
+    Job job;
+    while (xQueueReceive(this->queue_, &job, 0) == pdTRUE) {
+      if (job.fn != nullptr && job.ctx != this && global_relay_link == nullptr)
+        job.fn(job.ctx, job.index);
+    }
+    vQueueDelete(this->queue_);
+    this->queue_ = nullptr;
+  }
+  this->channel_names_.release();
+  this->channel_new_names_.release();
+  this->channel_refs_.release();
+  this->channel_new_refs_.release();
+  this->ha_reqs_.release();
+  this->ha_src_items_.release();
+  this->ha_items_.release();
+  this->ha_new_items_.release();
+  this->opt_values_.release();
+  this->opt_new_values_.release();
+  this->opt_choices_.release();
+  this->opt_new_choices_.release();
+  this->opt_sets_.release();
+  std::vector<Trigger<> *>().swap(this->opt_triggers_);
+  for (HaSources &sources : this->ha_new_srcs_)
+    sources.items.release();
+  if (this->ha_texts_ != nullptr) {
+    this->ha_texts_->~HaTexts();
+    heap_caps_free(this->ha_texts_);
+    this->ha_texts_ = nullptr;
+  }
+  return true;
 }
 
 void RelayLink::refresh_job_(void *ctx, uint16_t index) { static_cast<RelayLink *>(ctx)->refresh_(); }
@@ -468,9 +554,17 @@ void RelayLink::ha_play_job_(void *ctx, uint16_t index) {
   relay->lock();
   const std::string id = relay->ha_texts_->play_id.c_str();
   relay->unlock();
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint8_t turns = 0;
+  if (!relay->stream_format_(&width, &height, &turns))
+    return;
   const std::string payload = json::build_json([&](JsonObject root) {
     root["ref"] = id;
     root["port"] = relay->stream_port_;
+    root["width"] = width;
+    root["height"] = height;
+    root["turns"] = turns;
   });
   relay->http("/play", payload.c_str(), nullptr, nullptr);
 }
@@ -525,9 +619,17 @@ void RelayLink::play_(uint16_t index) {
   this->unlock();
   if (ref.empty())
     return;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint8_t turns = 0;
+  if (!this->stream_format_(&width, &height, &turns))
+    return;
   const std::string payload = json::build_json([&](JsonObject root) {
     root["ref"] = ref;
     root["port"] = this->stream_port_;
+    root["width"] = width;
+    root["height"] = height;
+    root["turns"] = turns;
   });
   ESP_LOGI(TAG, "Requesting %s", ref.c_str());
   this->http("/play", payload.c_str(), nullptr, nullptr);

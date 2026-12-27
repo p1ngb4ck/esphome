@@ -4,24 +4,21 @@
 #ifdef USE_ESP32
 
 #include "esphome/components/http_request/http_request.h"
-#ifdef USE_RELAY_LINK_API
-#include "esphome/components/api/custom_api_device.h"
-#endif
+#include "esphome/core/automation.h"
 #include "esphome/core/preferences.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/static_task.h"
-#ifdef USE_RELAY_LINK_WIDGET
-#include "esphome/components/lvgl/lvgl_esphome.h"
-#endif
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "esphome/components/fixed_containers/fixed_containers.h"
 
@@ -42,30 +39,24 @@ struct HaItem {
   bool dir{false};
 };
 
-class RelayLink : public Component
-#ifdef USE_RELAY_LINK_API
-    , public api::CustomAPIDevice
-#endif
-{
+class RelayLink : public Component {
  public:
   static RelayLink *create();
 
   void setup() override;
   void loop() override;
   void dump_config() override;
+  bool teardown() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
   void set_url(const char *url);
   void set_token(const char *token);
-#ifdef USE_RELAY_LINK_API
   void on_set(std::string url, std::string token, int32_t port);
-#endif
   void set_http_request(http_request::HttpRequestComponent *http) { this->http_ = http; }
   void set_stream_port(uint16_t port) { this->stream_port_ = port; }
-#ifdef USE_RELAY_LINK_WIDGET
-  void set_channel_widget(lvgl::LvDropdownType *widget) { this->channel_widget_ = widget; }
-  void set_lvgl(lvgl::LvglComponent *lvgl) { this->lvgl_ = lvgl; }
-#endif
+  using StreamFormatFn = bool (*)(uint32_t *width, uint32_t *height, uint8_t *turns);
+  void set_stream_format(StreamFormatFn fn);
+  void replay();
 
   const char *get_url() const { return this->url_; }
   const char *get_token() const { return this->token_; }
@@ -74,6 +65,7 @@ class RelayLink : public Component
 
   using JobFn = void (*)(void *ctx, uint16_t index);
   bool submit(JobFn fn, void *ctx, uint16_t index);
+  bool runs_job_of(const void *ctx) const { return this->running_ctx_.load() == ctx; }
   void lock() { xSemaphoreTake(this->lock_, portMAX_DELAY); }
   void unlock() { xSemaphoreGive(this->lock_); }
 
@@ -106,7 +98,10 @@ class RelayLink : public Component
   void channel_list_refresh() { this->submit(&RelayLink::refresh_job_, this, 0); }
   void channel_play();
   void channel_play(int index);
-  void channel_stop() { this->submit(&RelayLink::stop_job_, this, 0); }
+  void channel_stop() {
+    this->last_play_ = PLAYED_NONE;
+    this->submit(&RelayLink::stop_job_, this, 0);
+  }
   const FixedList<FixedString<64>> &get_channel_names() const { return this->channel_names_; }
   uint32_t get_channel_list_version() const { return this->channel_version_; }
   int get_channel_index() const { return this->channel_index_; }
@@ -131,11 +126,31 @@ class RelayLink : public Component
   void ha_play(const std::string &id);
   void add_on_ha_browse_callback(std::function<void()> &&callback) { this->ha_callbacks_.add(std::move(callback)); }
 
-  void relay_options_fetch() { this->submit(&RelayLink::options_get_job_, this, 0); }
+  void relay_options_fetch() {
+    this->opt_answered_ = false;
+    this->submit(&RelayLink::options_get_job_, this, 0);
+  }
+  void relay_options_refresh() {
+    if (this->opt_answered_) {
+      this->opt_answered_ = false;
+      return;
+    }
+    this->relay_options_fetch();
+  }
   bool relay_options_ok() const { return this->opt_ok_; }
   std::string relay_option(const std::string &key) const;
   std::string relay_choices(const std::string &key) const;
-  void relay_option_set(const std::string &key, const std::string &value);
+  std::string relay_choice_list(const std::string &key, bool as_switch) const;
+  bool relay_option_set(const std::string &key, const std::string &value);
+  bool relay_option_set_once(const std::string &key, const std::string &value);
+  bool relay_option_choose(const std::string &key, int index, bool as_switch);
+  void add_options_trigger(Trigger<> *trigger) {
+    this->opt_triggers_.push_back(trigger);
+    note_registration(&RelayLink::options_trigger_undo_, this, trigger, nullptr);
+  }
+  bool relay_option_pending(const std::string &key) const {
+    return !this->opt_pending_.empty() && key == this->opt_pending_.c_str();
+  }
   void add_on_relay_options_callback(std::function<void()> &&callback) {
     this->opt_callbacks_.add(std::move(callback));
   }
@@ -178,6 +193,10 @@ class RelayLink : public Component
   };
   using OptPair = std::pair<FixedString<32>, FixedString<256>>;
 
+  static void options_trigger_undo_(void *target, void *trigger, void *unused) {
+    auto &triggers = static_cast<RelayLink *>(target)->opt_triggers_;
+    triggers.erase(std::remove(triggers.begin(), triggers.end(), static_cast<Trigger<> *>(trigger)), triggers.end());
+  }
   bool reserve_lists_();
   void channel_loop_();
   void ha_loop_();
@@ -190,6 +209,8 @@ class RelayLink : public Component
   static void ha_play_job_(void *ctx, uint16_t index);
   static void options_get_job_(void *ctx, uint16_t index);
   static void options_set_job_(void *ctx, uint16_t index);
+  static void undo_format_(void *target, void *given, void *unused);
+  bool stream_format_(uint32_t *width, uint32_t *height, uint8_t *turns) const;
   void refresh_();
   void play_(uint16_t index);
   void ha_browse_();
@@ -207,16 +228,18 @@ class RelayLink : public Component
   ESPPreferenceObject pref_;
   http_request::HttpRequestComponent *http_{nullptr};
   uint16_t stream_port_{0};
-#ifdef USE_RELAY_LINK_WIDGET
-  lvgl::LvDropdownType *channel_widget_{nullptr};
-  lvgl::LvglComponent *lvgl_{nullptr};
-#endif
+  enum : uint8_t { PLAYED_NONE, PLAYED_CHANNEL, PLAYED_HA };
+  uint8_t last_play_{PLAYED_NONE};
+  std::atomic<StreamFormatFn> stream_format_fn_{nullptr};
   QueueHandle_t queue_{nullptr};
   StaticQueue_t queue_store_{};
   Job queue_slots_[JOBS]{};
   SemaphoreHandle_t lock_{nullptr};
   StaticSemaphore_t lock_store_{};
   StaticTask task_;
+  std::atomic<bool> stopping_{false};
+  std::atomic<bool> parked_{false};
+  std::atomic<void *> running_ctx_{nullptr};
 
   FixedList<FixedString<64>> channel_names_, channel_new_names_;
   FixedList<FixedString<256>> channel_refs_, channel_new_refs_;
@@ -240,12 +263,175 @@ class RelayLink : public Component
   CallbackManager<void()> ha_callbacks_;
 
   FixedList<OptPair> opt_values_, opt_new_values_, opt_choices_, opt_new_choices_, opt_sets_;
-  bool opt_ok_{false}, opt_new_ok_{false};
+  bool opt_ok_{false}, opt_new_ok_{false}, opt_answered_{false};
+  FixedString<32> opt_pending_;
   std::atomic<bool> opt_new_{false};
   CallbackManager<void()> opt_callbacks_;
+  std::vector<Trigger<> *> opt_triggers_;
 };
 
 extern RelayLink *global_relay_link;
+
+template<typename... Ts> class ChannelsAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(int, index)
+  void set_mode(uint8_t mode) { this->mode_ = mode; }
+  void play(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    if (relay == nullptr)
+      return;
+    if (this->mode_ == 0) {
+      relay->channel_list_refresh();
+    } else if (this->mode_ == 1) {
+      relay->channel_play(this->index_.value(x...));
+    } else if (this->mode_ == 3) {
+      relay->replay();
+    } else {
+      relay->channel_stop();
+    }
+  }
+
+ protected:
+  uint8_t mode_{0};
+};
+
+class OptionsTrigger : public Trigger<> {
+ public:
+  explicit OptionsTrigger(RelayLink *parent) { parent->add_options_trigger(this); }
+};
+
+template<typename... Ts> class OptionsFetchAction : public Action<Ts...> {
+ public:
+  void set_refresh(bool refresh) { this->refresh_ = refresh; }
+  void play(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    if (relay == nullptr || !relay->is_ready())
+      return;
+    if (this->refresh_) {
+      relay->relay_options_refresh();
+    } else {
+      relay->relay_options_fetch();
+    }
+  }
+
+ protected:
+  bool refresh_{false};
+};
+
+template<typename... Ts> class OptionSetAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(std::string, key)
+  TEMPLATABLE_VALUE(std::string, value)
+  void set_once(bool once) { this->once_ = once; }
+  void play(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    if (relay == nullptr || !relay->is_ready())
+      return;
+    const std::string key = this->key_.value(x...);
+    if (key.empty())
+      return;
+    const std::string value = this->value_.value(x...);
+    if (this->once_) {
+      relay->relay_option_set_once(key, value);
+    } else if (relay->relay_option(key) != value) {
+      relay->relay_option_set(key, value);
+    }
+  }
+
+ protected:
+  bool once_{false};
+};
+
+template<typename... Ts> class OptionChooseAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(std::string, key)
+  TEMPLATABLE_VALUE(int, index)
+  void play(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    if (relay == nullptr || !relay->is_ready())
+      return;
+    const std::string key = this->key_.value(x...);
+    if (key.empty())
+      return;
+    relay->relay_option_choose(key, this->index_.value(x...), this->as_switch_);
+  }
+  void set_as_switch(bool as_switch) { this->as_switch_ = as_switch; }
+
+ protected:
+  bool as_switch_{false};
+};
+
+template<typename... Ts> class OptionReadAction : public Action<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(std::string, key)
+  void set_labels(std::vector<const char *> labels) { this->labels_ = std::move(labels); }
+  void set_empty_text(const char *text) { this->empty_text_ = text; }
+  void set_as_switch(bool as_switch) { this->as_switch_ = as_switch; }
+  Trigger<bool, std::string, std::string, int> *get_read_trigger() { return &this->read_trigger_; }
+  void play(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    if (relay == nullptr) {
+      this->read_trigger_.trigger(false, std::string(), std::string(), 0);
+      return;
+    }
+    const std::string key = this->key_.value(x...);
+    const std::string current = relay->relay_option(key);
+    const std::string values = relay->relay_choice_list(key, this->as_switch_);
+    std::string options;
+    int selected = 0;
+    size_t n = 0;
+    size_t start = 0;
+    while (start <= values.size()) {
+      const size_t end = std::min(values.find('\n', start), values.size());
+      const std::string value = values.substr(start, end - start);
+      std::string shown = n < this->labels_.size() ? std::string(this->labels_[n]) : value;
+      if (shown.empty())
+        shown = this->empty_text_;
+      if (n > 0)
+        options += '\n';
+      options += shown;
+      if (value == current)
+        selected = static_cast<int>(n);
+      n++;
+      start = end + 1;
+    }
+    const bool answered = relay->relay_options_ok() || !current.empty();
+    this->read_trigger_.trigger(answered, current, options, selected);
+  }
+
+ protected:
+  std::vector<const char *> labels_;
+  const char *empty_text_{"(as it is)"};
+  bool as_switch_{false};
+  Trigger<bool, std::string, std::string, int> read_trigger_;
+};
+
+template<typename... Ts> class OptionIsSetCondition : public Condition<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(std::string, key)
+  bool check(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    return relay != nullptr && !relay->relay_option(this->key_.value(x...)).empty();
+  }
+};
+
+template<typename... Ts> class OptionPendingCondition : public Condition<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(std::string, key)
+  bool check(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    return relay != nullptr && relay->relay_option_pending(this->key_.value(x...));
+  }
+};
+
+template<typename... Ts> class OptionsKnownCondition : public Condition<Ts...> {
+ public:
+  TEMPLATABLE_VALUE(std::string, key)
+  bool check(const Ts &...x) override {
+    RelayLink *relay = global_relay_link;
+    return relay != nullptr && (relay->relay_options_ok() || !relay->relay_option(this->key_.value(x...)).empty());
+  }
+};
 
 }
 
