@@ -18,7 +18,21 @@
 
 #include "esphome/components/display/display.h"
 #include "esphome/components/display/display_color_utils.h"
+#include "esphome/components/lvgl/lvgl_layout.h"
 #include "esphome/core/component.h"
+#ifdef USE_LVGL_SETTINGS_PAGE
+#include "esphome/core/automation.h"
+#include "esphome/core/helpers.h"
+#ifdef USE_TEXT
+#include "esphome/components/text/text.h"
+#endif
+#ifdef USE_LVGL_SCRIPT_ACTIONS
+#include "esphome/components/script/script.h"
+#endif
+#ifdef USE_SWITCH
+#include "esphome/components/switch/switch.h"
+#endif
+#endif
 
 #include <atomic>
 #include <list>
@@ -61,6 +75,8 @@ using lv_color_data = uint32_t;
 extern lv_event_code_t lv_update_event;  // NOLINT
 extern std::string lv_event_code_name_for(lv_event_t *event);
 
+void set_rtl_text(bool on);
+
 lv_obj_t *lv_container_create(lv_obj_t *parent);
 #ifdef USE_LVGL_SCALE
 void lv_scale_draw_event_cb(lv_event_t *e, int16_t range_start, int16_t range_end, lv_color_t color_start,
@@ -77,6 +93,7 @@ static const display::ColorBitness LV_BITNESS = display::ColorBitness::COLOR_BIT
 #else   // LV_COLOR_DEPTH
 static const display::ColorBitness LV_BITNESS = display::ColorBitness::COLOR_BITNESS_332;
 #endif  // LV_COLOR_DEPTH
+static constexpr uint8_t LV_BUILD_PIXEL_BYTES = LV_COLOR_DEPTH == 32 ? 3 : LV_COLOR_DEPTH / 8;
 
 #if defined(USE_FONT) && defined(USE_LVGL_FONT)
 inline void lv_obj_set_style_text_font(lv_obj_t *obj, const font::Font *font, lv_style_selector_t part) {
@@ -88,25 +105,29 @@ inline void lv_style_set_text_font(lv_style_t *style, const font::Font *font) {
 #endif
 
 #ifdef USE_IMAGE
+lv_image_dsc_t *image_dsc(image::Image *image);
+void image_add_widget(image::Image *image, lv_obj_t *obj);
+void image_track_changes();
+
 #ifdef USE_LVGL_IMAGE
 // Shortcut / overload, so that the source of an image widget can easily be updated from within a lambda.
 inline void lv_image_set_src(lv_obj_t *obj, image::Image *image) {
-  ::lv_image_set_src(obj, image->get_lv_image_dsc());
-  image->add_lvgl_widget(obj);
+  ::lv_image_set_src(obj, image_dsc(image));
+  image_add_widget(image, obj);
 }
 
 inline void lv_obj_set_style_bitmap_mask_src(lv_obj_t *obj, image::Image *image, lv_style_selector_t selector) {
-  ::lv_obj_set_style_bitmap_mask_src(obj, image->get_lv_image_dsc(), selector);
+  ::lv_obj_set_style_bitmap_mask_src(obj, image_dsc(image), selector);
 }
 
 inline void lv_obj_set_style_bg_image_src(lv_obj_t *obj, image::Image *image, lv_style_selector_t selector) {
-  ::lv_obj_set_style_bg_image_src(obj, image->get_lv_image_dsc(), selector);
+  ::lv_obj_set_style_bg_image_src(obj, image_dsc(image), selector);
 }
 inline void lv_style_set_bg_image_src(lv_style_t *style, image::Image *image) {
-  ::lv_style_set_bg_image_src(style, image->get_lv_image_dsc());
+  ::lv_style_set_bg_image_src(style, image_dsc(image));
 }
 inline void lv_style_set_bitmap_mask_src(lv_style_t *style, image::Image *image) {
-  ::lv_style_set_bitmap_mask_src(style, image->get_lv_image_dsc());
+  ::lv_style_set_bitmap_mask_src(style, image_dsc(image));
 }
 #endif
 
@@ -120,7 +141,7 @@ inline void lv_animimg_set_src(lv_obj_t *img, std::vector<image::Image *> images
   }
   dsc->clear();
   for (auto &image : images) {
-    dsc->push_back(image->get_lv_image_dsc());
+    dsc->push_back(image_dsc(image));
   }
   lv_animimg_set_src(img, (const void **) dsc->data(), dsc->size());
 }
@@ -178,6 +199,7 @@ class LvglComponent;
 #ifdef USE_LVGL_HID
 class LVHIDKeypadListener;
 class LVHIDPointerListener;
+class LVHIDTouchListener;
 #endif
 
 class LvPageType : public Parented<LvglComponent> {
@@ -219,13 +241,11 @@ enum RotationType : uint8_t {
   ROTATION_HARDWARE,
 };
 
-#ifdef USE_LVGL_ORIENTATION_TRIGGER
 enum class Orientation : uint8_t {
   UNKNOWN,
   LANDSCAPE,
   PORTRAIT,
 };
-#endif
 
 class LvglComponent final : public PollingComponent {
   constexpr static const char *const TAG = "lvgl";  // NOLINT: lvgl does not build for ESP8266
@@ -245,11 +265,9 @@ class LvglComponent final : public PollingComponent {
   void setup() override;
   void update() override;
   void loop() override;
-#ifdef USE_LVGL_IDLE_TRIGGER
   template<typename F> void add_on_idle_callback(F &&callback) { this->idle_callbacks_.add(std::forward<F>(callback)); }
   /// Inactive time sampled once per update, so an on_idle action cannot hide it from the others
   uint32_t get_idle_time() const { return this->idle_time_; }
-#endif
   void add_on_draw_end_callback(std::function<void()> &&callback) {
     this->draw_end_callbacks_.add(std::move(callback));
     // setup() only wires up the LV_EVENT_REFR_READY listener if draw_end_callback_ (YAML
@@ -263,11 +281,28 @@ class LvglComponent final : public PollingComponent {
   }
 
   static void render_end_cb(lv_event_t *event);
-#ifdef USE_LVGL_DRAW_START_TRIGGER
   static void render_start_cb(lv_event_t *event);
-#endif
   void dump_config() override;
   lv_display_t *get_disp() { return this->disp_; }
+  void for_each_group_object(lv_group_t *group, void (*callback)(lv_obj_t *));
+#ifdef USE_LVGL_CONFIG_CACHE
+  static uint32_t config_fingerprint(uint32_t seed, const void *data, size_t len);
+  size_t config_state_size();
+  void config_state_save(uint8_t *out, size_t size, uint32_t fingerprint);
+  bool config_state_load(const uint8_t *data, size_t size, uint32_t fingerprint);
+  void config_state_generate();
+  void set_config_fingerprint(std::function<uint32_t()> &&fingerprint);
+  uint32_t config_fingerprint_now() const { return this->config_fingerprint_fn_ ? this->config_fingerprint_fn_() : 0; }
+  void config_restore(const uint8_t *data, size_t size);
+  bool config_generated() const { return this->config_generated_; }
+  bool config_held_{true};
+  bool config_generated_{false};
+  std::function<uint32_t()> config_fingerprint_fn_;
+#endif
+  void set_invalidation(bool enabled) {
+    if (this->disp_ != nullptr)
+      lv_display_enable_invalidation(this->disp_, enabled);
+  }
   lv_obj_t *get_screen_active() { return lv_display_get_screen_active(this->disp_); }
   // Pause or resume the display.
   // @param paused If true, pause the display. If false, resume the display.
@@ -284,6 +319,9 @@ class LvglComponent final : public PollingComponent {
 #ifdef USE_LVGL_HID
   // Keypads whose keys still run their actions while the display is paused.
   void add_hid_keypad(LVHIDKeypadListener *keypad) { this->hid_keypads_.push_back(keypad); }
+  void remove_hid_keypad(LVHIDKeypadListener *keypad) { std::erase(this->hid_keypads_, keypad); }
+  void follow_hid_inputs(KeyBindings *bindings, LVHIDPointerListener *pointer, lv_group_t *group,
+                         uint16_t long_press_time, uint16_t long_press_repeat_time);
   /// Takes keys, typed characters and pointer motion while the display is paused, for what shows on
   /// it instead. Keys and characters come from the main loop, pointer motion from wherever its source
   /// reports it. Each returns whether it was taken: navigation keys taken run no action here.
@@ -309,6 +347,7 @@ class LvglComponent final : public PollingComponent {
   /// hid_pointers entry).
   void set_key_pointer(LVHIDPointerListener *pointer) { this->key_pointer_ = pointer; }
   LVHIDPointerListener *get_key_pointer() const { return this->key_pointer_; }
+  void fire_paused_enter();
 #endif
   // True when there has been no input for longer than timeout ms.
   bool is_idle(uint32_t timeout) const { return lv_display_get_inactive_time(this->disp_) > timeout; }
@@ -365,6 +404,7 @@ class LvglComponent final : public PollingComponent {
 #endif
 
   void add_page(LvPageType *page);
+  void remove_page(LvPageType *page);
   void show_page(size_t index, lv_screen_load_anim_t anim, uint32_t time);
   void show_next_page(lv_screen_load_anim_t anim, uint32_t time);
   void show_prev_page(lv_screen_load_anim_t anim, uint32_t time);
@@ -381,29 +421,32 @@ class LvglComponent final : public PollingComponent {
   // rounding factor to align bounds of update area when drawing
   size_t draw_rounding{2};
 
+  void set_on_pause(void (*callback)()) { this->pause_callback_ = callback; }
+  void set_on_resume(void (*callback)()) { this->resume_callback_ = callback; }
   template<typename F> void add_on_resume_callback(F &&callback) {
     this->resume_callbacks_.add(std::forward<F>(callback));
   }
-#ifdef USE_LVGL_PAUSE_TRIGGER
-  void set_on_pause(void (*callback)()) { this->pause_callback_ = callback; }
-#endif
-#ifdef USE_LVGL_RESUME_TRIGGER
-  void set_on_resume(void (*callback)()) { this->resume_callback_ = callback; }
-#endif
-#ifdef USE_LVGL_DRAW_START_TRIGGER
-  void set_on_draw_start(void (*callback)()) { this->draw_start_callback_ = callback; }
-#endif
-#ifdef USE_LVGL_DRAW_END_TRIGGER
-  void set_on_draw_end(void (*callback)()) { this->draw_end_callback_ = callback; }
-#endif
-#ifdef USE_LVGL_ORIENTATION_TRIGGER
+  void set_on_draw_start(void (*callback)()) {
+    if (this->disp_ != nullptr && this->draw_start_callback_ == nullptr && callback != nullptr)
+      lv_display_add_event_cb(this->disp_, render_start_cb, LV_EVENT_RENDER_START, this);
+    this->draw_start_callback_ = callback;
+  }
+  void set_on_draw_end(void (*callback)()) {
+    this->draw_end_callback_ = callback;
+    if (this->disp_ != nullptr && callback != nullptr && !this->draw_end_event_registered_) {
+      lv_display_add_event_cb(this->disp_, render_end_cb, LV_EVENT_REFR_READY, this);
+      this->draw_end_event_registered_ = true;
+    }
+  }
   void set_on_landscape(void (*callback)()) { this->landscape_callback_ = callback; }
   void set_on_portrait(void (*callback)()) { this->portrait_callback_ = callback; }
-#endif
   void set_rotation(display::DisplayRotation rotation);
   /// Set the rotation from an angle in degrees. Must be a multiple of 90.
   void set_rotation(int angle);
   display::DisplayRotation get_rotation() const { return this->rotation_; }
+  bool rotates_in_software() const {
+    return this->rotation_type_ == ROTATION_SOFTWARE && this->rotation_ != display::DISPLAY_ROTATION_0_DEGREES;
+  }
 #ifdef USE_ESP32
   bool has_scanout() const { return this->scanout_[0] != nullptr; }
 #endif
@@ -429,6 +472,12 @@ class LvglComponent final : public PollingComponent {
   /// Bytes per pixel of the LVGL screen (2 RGB565, 3 RGB888) and the size of a buffer for its picture
   /// (whole cache lines).
   static size_t capture_bpp();
+  static uint8_t pixel_bytes() { return pixel_bytes_; }
+  static display::ColorBitness pixel_bitness() {
+    return pixel_bytes_ == 3   ? display::ColorBitness::COLOR_BITNESS_888
+           : pixel_bytes_ == 2 ? display::ColorBitness::COLOR_BITNESS_565
+                               : LV_BITNESS;
+  }
   size_t capture_bytes() const;
   /// LVGL thread, not paused: the picture shown (the display's frame buffer flipped in last) into dst
   /// (capture_bytes(), cache-line aligned), turned back into the LVGL screen's orientation. False when
@@ -443,14 +492,18 @@ class LvglComponent final : public PollingComponent {
   bool scanout_layer_start(lv_obj_t *marker);
   /// The layer ends: a pending frame is dropped (its done() called), the marker drawn by LVGL again.
   void scanout_layer_stop();
+  lv_obj_t *scanout_layer_marker() const { return this->cam_marker_; }
   /// A frame: a pic_w x pic_h picture (colour mode cm, a ppa_srm_color_mode_t), its top-left w x h block shown.
   /// done() once the frame is not read any more (drawn, dropped, or replaced by a newer one). False: not taken (no
   /// layer, LVGL paused, the marker not shown or covered), done() is not called.
   bool scanout_layer_frame(const void *data, uint16_t pic_w, uint16_t pic_h, uint16_t w, uint16_t h,
-                          ppa_srm_color_mode_t cm, std::function<void()> &&done);
+                          ppa_srm_color_mode_t cm, std::function<void()> &&done, bool turned = true);
   /// The pending frame dropped now (its done() called): its buffer goes away.
   void scanout_layer_drop();
   bool scanout_layer_running() const { return this->cam_marker_ != nullptr; }
+  bool scanout_layer_possible() const {
+    return this->scanout_[0] != nullptr && this->scanout_ppa_ && this->ppa_client_ != nullptr;
+  }
   struct VideoCanvasTarget {
     uint8_t *rows;
     uint16_t width;
@@ -469,17 +522,13 @@ class LvglComponent final : public PollingComponent {
 
  protected:
   void set_resolution_() const;
-#ifdef USE_LVGL_ORIENTATION_TRIGGER
   // Determine the current orientation from the effective resolution and fire the
   // landscape/portrait trigger if it has changed since the last check.
   void update_orientation_();
-#endif
   void draw_end_();
-#ifdef USE_LVGL_DRAW_START_TRIGGER
   // Not checking for non-null callback since the
   // LVGL callback that calls it is not set in that case
   void draw_start_() const { this->draw_start_callback_(); }
-#endif
   // Returns true if update_when_display_idle is enabled and at least one underlying display
   // component is currently busy (e.g. mid-refresh).
   bool displays_busy_() const;
@@ -534,9 +583,12 @@ class LvglComponent final : public PollingComponent {
   bool paused_{};
 #ifdef USE_LVGL_HID
   std::vector<LVHIDKeypadListener *> hid_keypads_{};
+  std::vector<std::pair<hid::HIDInput *, LVHIDKeypadListener *>> followed_inputs_{};
+  std::vector<std::pair<hid::HIDInput *, LVHIDTouchListener *>> followed_touches_{};
   PausedInput *paused_input_{nullptr};
   std::atomic<KeyTap *> key_tap_{nullptr};
   LVHIDPointerListener *key_pointer_{nullptr};
+  KeyBindings *key_bindings_{nullptr};
 #endif
   std::vector<LvPageType *> pages_{};
   size_t current_page_{0};
@@ -545,31 +597,20 @@ class LvglComponent final : public PollingComponent {
   bool big_endian_{};
   std::map<lv_group_t *, lv_obj_t *> focus_marks_{};
 
-#ifdef USE_LVGL_IDLE_TRIGGER
   LazyCallbackManager<void()> idle_callbacks_{};
   uint32_t idle_time_{};
-#endif
   CallbackManager<void()> draw_end_callbacks_{};
   bool draw_end_event_registered_{false};
-  CallbackManager<void()> resume_callbacks_{};
-#ifdef USE_LVGL_PAUSE_TRIGGER
   void (*pause_callback_)(){};
-#endif
-#ifdef USE_LVGL_RESUME_TRIGGER
   void (*resume_callback_)(){};
-#endif
-#ifdef USE_LVGL_DRAW_START_TRIGGER
+  CallbackManager<void()> resume_callbacks_{};
   void (*draw_start_callback_)(){};
-#endif
-#ifdef USE_LVGL_DRAW_END_TRIGGER
   void (*draw_end_callback_)(){};
-#endif
-#ifdef USE_LVGL_ORIENTATION_TRIGGER
   void (*landscape_callback_)(){};
   void (*portrait_callback_)(){};
   Orientation orientation_{Orientation::UNKNOWN};
-#endif
   void *rotate_buf_{};
+  static uint8_t pixel_bytes_;
   display::DisplayRotation rotation_{display::DISPLAY_ROTATION_0_DEGREES};
   RotationType rotation_type_;
 #ifdef USE_ESP32_VARIANT_ESP32P4
@@ -597,7 +638,17 @@ class LvglComponent final : public PollingComponent {
     const void *data;
     uint16_t pic_w, pic_h, w, h;
     ppa_srm_color_mode_t cm;
+    bool turned;
   };
+  void cam_pending_drop_();
+  bool cam_draw_finish_(bool wait, bool present);
+  static bool cam_drawn_cb_(ppa_client_handle_t client, ppa_event_data_t *event, void *arg);
+  ppa_client_handle_t cam_ppa_{};
+  std::function<void()> cam_draw_done_{};
+  lv_area_t cam_draw_pic_{0, 0, -1, -1};
+  std::atomic<bool> cam_drawn_{false};
+  bool cam_drawing_{false};
+  bool cam_ui_turn_{false};
   lv_obj_t *cam_marker_{nullptr};
   CamFrame cam_frame_{};
   std::function<void()> cam_done_{};
@@ -637,7 +688,6 @@ class LvglComponent final : public PollingComponent {
 #endif
 };
 
-#ifdef USE_LVGL_IDLE_TRIGGER
 /// Tracks the idle state of one on_idle automation.
 class IdleDetector {
  public:
@@ -647,17 +697,13 @@ class IdleDetector {
  protected:
   bool is_idle_{};
 };
-#endif
 
 #ifdef USE_LVGL_TOUCHSCREEN
 class LVTouchListener final : public touchscreen::TouchListener, public Parented<LvglComponent> {
  public:
   LVTouchListener(uint16_t long_press_time, uint16_t long_press_repeat_time, LvglComponent *parent);
   void update(const touchscreen::TouchPoints_t &tpoints) override;
-  void release() override {
-    touch_pressed_ = false;
-    this->parent_->maybe_wakeup();
-  }
+  void release() override;
   lv_indev_t *get_drv() { return this->drv_; }
 
  protected:
@@ -786,8 +832,33 @@ class LVHIDKeypadListener final : public Parented<LvglComponent> {
   void step_focus_(bool forward, lv_obj_t *from, lv_obj_t *modal);
   /// Scrolls the list around the focused widget by a page and focuses what is then in its place.
   void scroll_page_(bool down, lv_obj_t *from, lv_obj_t *modal);
+  enum PadRole : uint8_t {
+    PAD_ROLE_NONE,
+    PAD_ROLE_ENTER,
+    PAD_ROLE_BACK,
+    PAD_ROLE_HOME,
+    PAD_ROLE_PREV,
+    PAD_ROLE_NEXT,
+    PAD_ROLE_VOLUME_DOWN,
+    PAD_ROLE_VOLUME_UP,
+    PAD_ROLE_SWITCH,
+  };
+  static constexpr int PAD_SWITCH_ACTION = -2;
+  void pad_place_(uint32_t mask);
+  int pad_action_(uint16_t usage);
+  void repeat_start_(uint32_t code, int action);
+  void repeat_run_();
 
   KeyBindings *bindings_;
+  uint16_t long_press_time_{0};
+  uint16_t repeat_time_{0};
+  uint32_t repeat_code_{0};
+  int repeat_action_{-1};
+  uint32_t repeat_at_{0};
+  hid::HIDInput *input_{nullptr};
+  uint32_t pad_mask_{0};
+  uint8_t pad_roles_[hid::PAD_BUTTON_COUNT]{};
+  bool pad_volume_{false};
   Event queue_[QUEUE_SIZE]{};
   std::atomic<uint8_t> head_{0};  // read by read_()
   std::atomic<uint8_t> tail_{0};  // written by push_()
@@ -795,10 +866,24 @@ class LVHIDKeypadListener final : public Parented<LvglComponent> {
   static constexpr uint8_t DOWN_SIZE = 8;
   uint32_t down_[DOWN_SIZE]{};
   uint8_t down_count_{0};
+  uint8_t pointer_keys_{0};
   uint32_t key_{0};
   bool pressed_{false};
   bool release_next_{false};
   lv_indev_t *drv_{};
+};
+
+class LVHIDTouchListener final : public Parented<LvglComponent> {
+ public:
+  LVHIDTouchListener(hid::HIDInput *input, uint16_t long_press_time, uint16_t long_press_repeat_time,
+                     LvglComponent *parent);
+  lv_indev_t *get_drv() { return this->drv_; }
+
+ protected:
+  lv_indev_t *drv_{};
+  uint16_t x_{0};
+  uint16_t y_{0};
+  bool pressed_{false};
 };
 
 // A HID mouse as an LVGL pointer with a cursor: motion moves it, the left button presses,
@@ -863,6 +948,7 @@ class LVHIDPointerListener final : public Parented<LvglComponent> {
 
  protected:
   void move_(int16_t dx, int16_t dy, int16_t wheel, int16_t pan, uint8_t buttons);
+  void call_buttons_(uint8_t buttons, uint8_t changed);
   void set_cursor_(lv_obj_t *cursor);
 
   void key_read_();
@@ -1080,4 +1166,613 @@ class LvKeyboardType : public key_provider::KeyProvider, public LvCompound {
   void set_obj(lv_obj_t *lv_obj) override;
 };
 #endif  // USE_LVGL_KEYBOARD
+
+inline void label_set_text_or(lv_obj_t *label, const std::string &text, const char *prefix, const char *empty,
+                              const char *suffix = "") {
+  if (label == nullptr)
+    return;
+  if (text.empty()) {
+    lv_label_set_text(label, empty != nullptr ? empty : "");
+    return;
+  }
+  const bool no_prefix = prefix == nullptr || *prefix == '\0';
+  const bool no_suffix = suffix == nullptr || *suffix == '\0';
+  if (no_prefix && no_suffix) {
+    lv_label_set_text(label, text.c_str());
+    return;
+  }
+  lv_label_set_text_fmt(label, "%s%s%s", no_prefix ? "" : prefix, text.c_str(), no_suffix ? "" : suffix);
+}
+
+#ifdef USE_LVGL_SETTINGS_PAGE
+struct SettingsFn {
+  using PageFn = bool (*)(int, int, lv_obj_t *, uint32_t *);
+  PageFn fn{nullptr};
+  int slot{-1};
+
+  template<typename F> SettingsFn &operator=(F f) {
+    this->fn = static_cast<PageFn>(f);
+    this->slot = -1;
+    return *this;
+  }
+  bool operator==(std::nullptr_t) const { return this->fn == nullptr && this->slot < 0; }
+  bool operator!=(std::nullptr_t) const { return !(*this == nullptr); }
+  bool operator()(int mode, int code, lv_obj_t *body, uint32_t *signature) const;
+};
+
+class SettingsPageSlot {
+ public:
+  using PageFn = SettingsFn::PageFn;
+  static constexpr int BLOCK = 16;
+
+  struct Entry {
+    Trigger<> *fill{nullptr};
+    Trigger<> *open{nullptr};
+    lv_obj_t *page{nullptr};
+    LvglComponent *lvgl{nullptr};
+    Condition<> *nav_hidden{nullptr};
+    uint32_t revision{0};
+#ifdef USE_SWITCH
+    switch_::Switch *idle{nullptr};
+#endif
+    SettingsFn fn{};
+    lv_obj_t *nav{nullptr};
+    const char *title{nullptr};
+    int group{0};
+    const char *idle_title{nullptr};
+    bool numbered{false};
+    std::string owner;
+    lv_obj_t *core_nav{nullptr};
+  };
+
+  static Entry *find(int slot, bool create);
+  static Entry &entry(int slot);
+  static int count();
+  static int acquire(lv_obj_t *page);
+  static bool reserve(int slot);
+  static void release(Entry &e);
+
+  static int slot_of(lv_obj_t *page) {
+    if (page == nullptr)
+      return -1;
+    const int n = count();
+    for (int slot = 0; slot < n; slot++) {
+      Entry *e = find(slot, false);
+      if (e != nullptr && e->page == page)
+        return slot;
+    }
+    return -1;
+  }
+
+  static Trigger<> *&fill(int slot) { return entry(slot).fill; }
+
+  static void changed(int slot);
+
+  static bool call(int slot, int mode, int code, lv_obj_t *body, uint32_t *signature) {
+    Entry *found = find(slot, false);
+    if (found == nullptr)
+      return false;
+    Entry &e = *found;
+    if (mode == 0) {
+      if (signature != nullptr)
+        *signature = *signature * 31 + e.revision;
+      return false;
+    }
+    if (mode == 1) {
+      if (e.fill != nullptr)
+        e.fill->trigger();
+      return false;
+    }
+    if (mode == 9) {
+      if (e.open != nullptr)
+        e.open->trigger();
+      return false;
+    }
+    if (mode == 10)
+      return e.nav_hidden != nullptr && e.nav_hidden->check();
+#ifdef USE_SWITCH
+    if (mode == 20)
+      return e.idle != nullptr && e.idle->state;
+    if (mode == 21 && e.idle != nullptr) {
+      if (code != 0)
+        e.idle->turn_on();
+      else
+        e.idle->turn_off();
+    }
+#endif
+    return false;
+  }
+};
+
+inline bool SettingsFn::operator()(int mode, int code, lv_obj_t *body, uint32_t *signature) const {
+  if (this->slot >= 0)
+    return SettingsPageSlot::call(this->slot, mode, code, body, signature);
+  return this->fn != nullptr && this->fn(mode, code, body, signature);
+}
+
+template<typename T, T SettingsPageSlot::Entry::*M> class SettingsColumn {
+ public:
+  T &operator[](int slot) { return SettingsPageSlot::entry(slot).*M; }
+};
+using SettingsFnColumn = SettingsColumn<SettingsFn, &SettingsPageSlot::Entry::fn>;
+using SettingsNavColumn = SettingsColumn<lv_obj_t *, &SettingsPageSlot::Entry::nav>;
+using SettingsTitleColumn = SettingsColumn<const char *, &SettingsPageSlot::Entry::title>;
+using SettingsGroupColumn = SettingsColumn<int, &SettingsPageSlot::Entry::group>;
+using SettingsPageColumn = SettingsColumn<lv_obj_t *, &SettingsPageSlot::Entry::page>;
+using SettingsIdleTitleColumn = SettingsColumn<const char *, &SettingsPageSlot::Entry::idle_title>;
+using SettingsOwnerColumn = SettingsColumn<std::string, &SettingsPageSlot::Entry::owner>;
+using SettingsCoreNavColumn = SettingsColumn<lv_obj_t *, &SettingsPageSlot::Entry::core_nav>;
+
+template<typename... Ts> class SettingsPageAttachAction : public Action<Ts...>, public Parented<LvglComponent> {
+ public:
+  explicit SettingsPageAttachAction(int slot) : slot_(slot) {}
+  void set_widgets(lv_obj_t *page, lv_obj_t *beside, lv_obj_t *nav) {
+    this->page_ = page;
+    this->beside_ = beside;
+    this->nav_ = nav;
+  }
+  void set_entry(const char *title, int group) {
+    this->title_ = title;
+    this->group_ = group;
+  }
+  Trigger<> *get_fill_trigger() { return &this->fill_; }
+  Trigger<> *get_open_trigger() { return &this->open_; }
+  void set_nav_hidden(Condition<> *condition) { this->nav_hidden_ = condition; }
+#ifdef USE_SWITCH
+  void set_idle(const char *title, switch_::Switch *sw) {
+    this->idle_title_ = title;
+    this->idle_switch_ = sw;
+  }
+#endif
+
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr || this->page_ == nullptr || this->beside_ == nullptr)
+      return;
+    lv_obj_t *holder = lv_obj_get_parent(this->beside_);
+    if (holder == nullptr)
+      return;
+    if (this->slot_ >= 0 && !SettingsPageSlot::reserve(this->slot_))
+      return;
+    const int slot = this->slot_ >= 0 ? this->slot_ : SettingsPageSlot::acquire(this->page_);
+    SettingsPageSlot::Entry *found = SettingsPageSlot::find(slot, true);
+    if (found == nullptr)
+      return;
+    lv_obj_set_parent(this->page_, holder);
+    lv_obj_set_flex_grow(this->page_, 1);
+    SettingsPageSlot::Entry &e = *found;
+    e.fill = &this->fill_;
+    e.open = &this->open_;
+    e.page = this->page_;
+    e.lvgl = this->parent_;
+    e.nav_hidden = this->nav_hidden_;
+#ifdef USE_SWITCH
+    e.idle = this->idle_switch_;
+    e.idle_title = this->idle_switch_ != nullptr ? this->idle_title_ : nullptr;
+#endif
+    e.nav = this->nav_;
+    e.title = this->title_;
+    e.group = this->group_;
+    e.fn.fn = nullptr;
+    e.fn.slot = slot;
+  }
+
+ protected:
+  int slot_;
+  lv_obj_t *page_{nullptr};
+  lv_obj_t *beside_{nullptr};
+  lv_obj_t *nav_{nullptr};
+  const char *title_{""};
+  int group_{0};
+  Trigger<> fill_;
+  Trigger<> open_;
+  Condition<> *nav_hidden_{nullptr};
+#ifdef USE_SWITCH
+  const char *idle_title_{nullptr};
+  switch_::Switch *idle_switch_{nullptr};
+#endif
+};
+
+#ifdef USE_LVGL_KEYBOARD
+class KeyboardLift {
+ public:
+  static constexpr size_t MAX_BACKDROPS = 16;
+
+  static void set(lv_obj_t *kb, bool shown, lv_obj_t *const *backdrops, size_t backdrop_count) {
+    State &s = state();
+    if (s.page != nullptr) {
+      lv_obj_set_style_pad_bottom(s.page, s.page_pad, LV_PART_MAIN);
+      s.page = nullptr;
+    }
+    if (s.card != nullptr) {
+      lv_obj_remove_local_style_prop(lv_obj_get_parent(s.card), LV_STYLE_PAD_BOTTOM, LV_PART_MAIN);
+      lv_obj_remove_local_style_prop(s.card, LV_STYLE_MAX_HEIGHT, LV_PART_MAIN);
+      lv_obj_set_scrollable(s.card, false);
+      s.card = nullptr;
+    }
+    if (kb == nullptr)
+      return;
+    lv_obj_set_hidden(kb, !shown);
+    lv_obj_t *ta = lv_keyboard_get_textarea(kb);
+    if (!shown || ta == nullptr)
+      return;
+    lv_obj_move_foreground(kb);
+    lv_obj_update_layout(kb);
+    const int32_t lift = lv_obj_get_height(kb);
+    const int32_t gap = lvgl_layout::value("gap");
+    lv_obj_t *list[MAX_BACKDROPS];
+    size_t count = 0;
+    for (size_t b = 0; b < backdrop_count && count < MAX_BACKDROPS; b++) {
+      if (backdrops[b] != nullptr)
+        list[count++] = backdrops[b];
+    }
+    lv_obj_t *top = lv_layer_top();
+    for (uint32_t i = 0; i < lv_obj_get_child_count(top) && count < MAX_BACKDROPS; i++) {
+      lv_obj_t *child = lv_obj_get_child(top, i);
+      if (lv_obj_get_user_flag(child, 0))
+        list[count++] = child;
+    }
+    for (size_t b = 0; b < count; b++) {
+      lv_obj_t *backdrop = list[b];
+      if (lv_obj_is_hidden(backdrop))
+        continue;
+      lv_obj_t *obj = ta;
+      while (obj != nullptr && lv_obj_get_parent(obj) != backdrop)
+        obj = lv_obj_get_parent(obj);
+      if (obj == nullptr)
+        continue;
+      s.card = obj;
+      lv_obj_set_style_pad_bottom(backdrop, lift, LV_PART_MAIN);
+      lv_obj_update_layout(backdrop);
+      lv_area_t kb_area, card_area;
+      lv_obj_get_coords(kb, &kb_area);
+      lv_obj_get_coords(s.card, &card_area);
+      const int32_t room = kb_area.y1 - gap - card_area.y1;
+      if (lv_obj_get_height(s.card) > room) {
+        lv_obj_set_style_max_height(s.card, room, LV_PART_MAIN);
+        lv_obj_set_scrollable(s.card, true);
+        lv_obj_update_layout(s.card);
+      }
+      lv_obj_scroll_to_view_recursive(ta, LV_ANIM_ON);
+      return;
+    }
+    s.page = lv_screen_active();
+    s.page_pad = lv_obj_get_style_pad_bottom(s.page, LV_PART_MAIN);
+    lv_obj_set_style_pad_bottom(s.page, lift + gap, LV_PART_MAIN);
+    lv_obj_update_layout(s.page);
+    lv_obj_scroll_to_view_recursive(ta, LV_ANIM_ON);
+  }
+
+  static void gone_cb(lv_event_t *e) {
+    auto *kb = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
+    if (kb != nullptr && lv_keyboard_get_textarea(kb) == lv_event_get_current_target_obj(e)) {
+      lv_keyboard_set_textarea(kb, nullptr);
+      set(kb, false, nullptr, 0);
+    }
+  }
+
+ protected:
+  struct State {
+    lv_obj_t *page{nullptr};
+    int32_t page_pad{0};
+    lv_obj_t *card{nullptr};
+  };
+  static State &state() {
+    static State s{};
+    return s;
+  }
+};
+
+template<typename... Ts> class KeyboardOpenAction : public Action<Ts...>, public Parented<LvglComponent> {
+ public:
+  void set_widgets(lv_obj_t *kb, lv_obj_t *textarea) {
+    this->kb_ = kb;
+    this->textarea_ = textarea;
+  }
+  void set_mode(lv_keyboard_mode_t mode) { this->mode_ = mode; }
+  void set_pointer_only(bool pointer_only) { this->pointer_only_ = pointer_only; }
+  void add_backdrop(lv_obj_t *backdrop) {
+    if (this->backdrop_count_ < KeyboardLift::MAX_BACKDROPS)
+      this->backdrops_[this->backdrop_count_++] = backdrop;
+  }
+
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr || this->parent_->is_paused() || this->kb_ == nullptr || this->textarea_ == nullptr)
+      return;
+    if (this->pointer_only_) {
+      lv_indev_t *indev = lv_indev_active();
+      if (indev == nullptr || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
+        return;
+    }
+    lv_keyboard_set_textarea(this->kb_, this->textarea_);
+    lv_keyboard_set_mode(this->kb_, this->mode_);
+    lv_obj_remove_event_cb_with_user_data(this->textarea_, &KeyboardLift::gone_cb, this->kb_);
+    lv_obj_add_event_cb(this->textarea_, &KeyboardLift::gone_cb, LV_EVENT_DELETE, this->kb_);
+    KeyboardLift::set(this->kb_, true, this->backdrops_, this->backdrop_count_);
+  }
+
+ protected:
+  lv_obj_t *kb_{nullptr};
+  lv_obj_t *textarea_{nullptr};
+  lv_keyboard_mode_t mode_{LV_KEYBOARD_MODE_TEXT_LOWER};
+  bool pointer_only_{true};
+  lv_obj_t *backdrops_[KeyboardLift::MAX_BACKDROPS]{};
+  size_t backdrop_count_{0};
+};
+
+template<typename... Ts> class KeyboardCloseAction : public Action<Ts...>, public Parented<LvglComponent> {
+ public:
+  void set_keyboard(lv_obj_t *kb) { this->kb_ = kb; }
+  void set_textarea(lv_obj_t *textarea) { this->textarea_ = textarea; }
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr || this->parent_->is_paused() || this->kb_ == nullptr)
+      return;
+    if (this->textarea_ != nullptr && lv_keyboard_get_textarea(this->kb_) != this->textarea_)
+      return;
+    lv_keyboard_set_textarea(this->kb_, nullptr);
+    KeyboardLift::set(this->kb_, false, nullptr, 0);
+  }
+
+ protected:
+  lv_obj_t *kb_{nullptr};
+  lv_obj_t *textarea_{nullptr};
+};
+#endif
+
+template<typename... Ts> class WidgetHiddenCondition : public Condition<Ts...>, public Parented<LvglComponent> {
+ public:
+  void set_widget(lv_obj_t *widget) { this->widget_ = widget; }
+  bool check(const Ts &...x) override {
+    if (this->widget_ == nullptr || this->parent_ == nullptr || this->parent_->is_paused())
+      return true;
+    for (lv_obj_t *obj = this->widget_; obj != nullptr; obj = lv_obj_get_parent(obj)) {
+      if (lv_obj_is_hidden(obj))
+        return true;
+    }
+    return false;
+  }
+
+ protected:
+  lv_obj_t *widget_{nullptr};
+};
+
+template<typename... Ts> class WidgetPressedCondition : public Condition<Ts...>, public Parented<LvglComponent> {
+ public:
+  void set_widget(lv_obj_t *widget) { this->widget_ = widget; }
+  bool check(const Ts &...x) override {
+    if (this->widget_ == nullptr || this->parent_ == nullptr || this->parent_->is_paused())
+      return false;
+    return lv_obj_has_state(this->widget_, LV_STATE_PRESSED);
+  }
+
+ protected:
+  lv_obj_t *widget_{nullptr};
+};
+
+template<typename... Ts> class WidgetPlaceUnderAction : public Action<Ts...>, public Parented<LvglComponent> {
+ public:
+  void set_widgets(lv_obj_t *widget, lv_obj_t *anchor) {
+    this->widget_ = widget;
+    this->anchor_ = anchor;
+  }
+  TEMPLATABLE_VALUE(int32_t, y)
+  TEMPLATABLE_VALUE(int32_t, margin)
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr || this->parent_->is_paused() || this->widget_ == nullptr ||
+        this->anchor_ == nullptr)
+      return;
+    lv_area_t anchor;
+    lv_obj_get_coords(this->anchor_, &anchor);
+    const int32_t width = lv_obj_get_width(this->widget_);
+    const int32_t margin = this->margin_.value(x...);
+    const int32_t screen = lv_display_get_horizontal_resolution(lv_obj_get_display(this->widget_));
+    int32_t left = (anchor.x1 + anchor.x2) / 2 - width / 2;
+    left = std::max<int32_t>(margin, std::min<int32_t>(left, screen - width - margin));
+    lv_obj_set_pos(this->widget_, left, this->y_.value(x...));
+  }
+
+ protected:
+  lv_obj_t *widget_{nullptr};
+  lv_obj_t *anchor_{nullptr};
+};
+
+class WidgetHosts {
+ public:
+  static constexpr size_t MAX = 16;
+  static constexpr size_t NAME = 32;
+  static void host(const char *name, lv_obj_t *box);
+  static void unhost(const char *name);
+  static void embed(lv_obj_t *part, const char *name);
+  static void release(lv_obj_t *part);
+};
+
+template<typename... Ts> class WidgetEmbedAction : public Action<Ts...>, public Parented<LvglComponent> {
+ public:
+  void set_widgets(lv_obj_t *part, lv_obj_t *into) {
+    this->part_ = part;
+    this->into_ = into;
+  }
+  void set_host(lv_obj_t *part, const char *host) {
+    this->part_ = part;
+    this->host_ = host;
+  }
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr || this->part_ == nullptr)
+      return;
+    if (this->host_ != nullptr) {
+      WidgetHosts::embed(this->part_, this->host_);
+      return;
+    }
+    if (this->into_ != nullptr)
+      lv_obj_set_parent(this->part_, this->into_);
+  }
+
+ protected:
+  lv_obj_t *part_{nullptr};
+  lv_obj_t *into_{nullptr};
+  const char *host_{nullptr};
+};
+
+template<typename... Ts> class WidgetReleaseAction : public Action<Ts...>, public Parented<LvglComponent> {
+ public:
+  static constexpr size_t MAX_FROM = 8;
+  void set_part(lv_obj_t *part) { this->part_ = part; }
+  void add_from(lv_obj_t *box) {
+    if (box != nullptr && this->from_count_ < MAX_FROM)
+      this->from_[this->from_count_++] = box;
+  }
+  void play(const Ts &...x) override {
+    if (this->parent_ == nullptr || this->part_ == nullptr)
+      return;
+    if (this->from_count_ > 0) {
+      lv_obj_t *holder = lv_obj_get_parent(this->part_);
+      bool inside = false;
+      for (size_t i = 0; i < this->from_count_ && !inside; i++)
+        inside = holder == this->from_[i];
+      if (!inside)
+        return;
+    }
+    WidgetHosts::release(this->part_);
+  }
+
+ protected:
+  lv_obj_t *part_{nullptr};
+  lv_obj_t *from_[MAX_FROM]{};
+  size_t from_count_{0};
+};
+
+template<typename... Ts> class WidgetHostAction : public Action<Ts...> {
+ public:
+  void set_host(lv_obj_t *box, const char *name) {
+    this->box_ = box;
+    this->name_ = name;
+  }
+  void play(const Ts &...x) override { WidgetHosts::host(this->name_, this->box_); }
+
+ protected:
+  lv_obj_t *box_{nullptr};
+  const char *name_{nullptr};
+};
+
+template<typename... Ts> class WidgetUnhostAction : public Action<Ts...> {
+ public:
+  void set_name(const char *name) { this->name_ = name; }
+  void play(const Ts &...x) override { WidgetHosts::unhost(this->name_); }
+
+ protected:
+  const char *name_{nullptr};
+};
+
+template<typename... Ts> class SettingsPageChangedAction : public Action<Ts...> {
+ public:
+  explicit SettingsPageChangedAction(int slot) : slot_(slot) {}
+  void set_page(lv_obj_t *page) { this->page_ = page; }
+  void play(const Ts &...x) override {
+    const int slot = this->page_ != nullptr ? SettingsPageSlot::slot_of(this->page_) : this->slot_;
+    if (slot >= 0)
+      SettingsPageSlot::changed(slot);
+  }
+
+ protected:
+  int slot_;
+  lv_obj_t *page_{nullptr};
+};
+
+#ifdef USE_TEXT
+template<typename... Ts> class LabelTextOfAction : public Action<Ts...> {
+ public:
+  void set_label(lv_obj_t *label) { this->label_ = label; }
+  void set_text(text::Text *text) { this->text_ = text; }
+  void set_empty(const char *empty) { this->empty_ = empty; }
+  void play(const Ts &...x) override {
+    if (this->label_ == nullptr || this->text_ == nullptr)
+      return;
+    lv_label_set_text(this->label_, this->text_->state.empty() ? this->empty_ : this->text_->state.c_str());
+  }
+
+ protected:
+  lv_obj_t *label_{nullptr};
+  text::Text *text_{nullptr};
+  const char *empty_{""};
+};
+
+#ifdef USE_LVGL_SCRIPT_ACTIONS
+template<typename... Ts> class FolderPickAction : public Action<Ts...> {
+ public:
+  using PickScript = script::Script<text::Text *, std::string, std::string, int, int>;
+  void set_script(PickScript *script) { this->script_ = script; }
+  void set_text(text::Text *text) { this->text_ = text; }
+  void set_title(const char *title) { this->title_ = title; }
+  void set_page(lv_obj_t *page) { this->page_ = page; }
+  void set_type(int type) { this->type_ = type; }
+  void play(const Ts &...x) override {
+    const int slot = SettingsPageSlot::slot_of(this->page_);
+    if (this->script_ != nullptr && this->text_ != nullptr && slot >= 0)
+      this->script_->execute(this->text_, this->text_->state, this->title_, 24 + slot, this->type_);
+  }
+
+ protected:
+  PickScript *script_{nullptr};
+  text::Text *text_{nullptr};
+  const char *title_{""};
+  lv_obj_t *page_{nullptr};
+  int type_{0};
+};
+
+template<typename... Ts> class FolderPickDropAction : public Action<Ts...> {
+ public:
+  using DropScript = script::Script<text::Text *>;
+  void set_script(DropScript *script) { this->script_ = script; }
+  void set_text(text::Text *text) { this->text_ = text; }
+  void play(const Ts &...x) override {
+    if (this->script_ != nullptr && this->text_ != nullptr)
+      this->script_->execute(this->text_);
+  }
+
+ protected:
+  DropScript *script_{nullptr};
+  text::Text *text_{nullptr};
+};
+#endif
+#endif
+
+#ifdef USE_LVGL_SCRIPT_ACTIONS
+template<typename... Ts> class SettingsPageOpenAction : public Action<Ts...> {
+ public:
+  using ShowScript = script::Script<int>;
+  void set_script(ShowScript *script) { this->script_ = script; }
+  void set_page(lv_obj_t *page) { this->page_ = page; }
+  void play(const Ts &...x) override {
+    const int slot = SettingsPageSlot::slot_of(this->page_);
+    if (this->script_ != nullptr && slot >= 0)
+      this->script_->execute(24 + slot);
+  }
+
+ protected:
+  ShowScript *script_{nullptr};
+  lv_obj_t *page_{nullptr};
+};
+#endif
+
+template<typename... Ts> class SettingsPageDetachAction : public Action<Ts...>, public Parented<LvglComponent> {
+ public:
+  explicit SettingsPageDetachAction(int slot) : slot_(slot) {}
+  void set_page(lv_obj_t *page) { this->page_ = page; }
+
+  void play(const Ts &...x) override {
+    if (this->page_ == nullptr)
+      return;
+    const int slot = this->slot_ >= 0 ? this->slot_ : SettingsPageSlot::slot_of(this->page_);
+    SettingsPageSlot::Entry *e = SettingsPageSlot::find(slot, false);
+    if (e == nullptr || e->page != this->page_)
+      return;
+    SettingsPageSlot::release(*e);
+    lv_obj_set_hidden(this->page_, true);
+    lv_obj_set_parent(this->page_, lv_layer_top());
+  }
+
+ protected:
+  int slot_;
+  lv_obj_t *page_{nullptr};
+};
+#endif
 }  // namespace esphome::lvgl

@@ -25,9 +25,11 @@ from esphome.components.esp32 import (
     configured_idf_component,
     get_esp32_variant,
     loop_task_stack_size,
+    sync_registry_component,
 )
 from esphome.components.image import (
     CONF_OPAQUE,
+    CONF_TRANSPARENCY,
     IMAGE_TYPE,
     ImageBinary,
     ImageGrayscale,
@@ -56,7 +58,7 @@ from esphome.const import (
     CONF_TYPE,
 )
 from esphome.core import CORE, ID, Lambda
-from esphome.cpp_generator import MockObj
+from esphome.cpp_generator import AssignmentExpression, MockObj
 from esphome.final_validate import full_config
 from esphome.helpers import path_define_flag, write_file_if_changed
 from esphome.schema_extractors import SCHEMA_EXTRACT, schema_extractor
@@ -86,16 +88,19 @@ from .hid_input import (
     CONF_HID_KEYBOARDS,
     CONF_HID_POINTERS,
     CONF_KEY_BINDINGS,
+    CONF_REGISTERED_HID_INPUTS,
     CONF_REMOTE_INPUT,
     HID_KEYBOARDS_CONFIG,
     HID_POINTERS_CONFIG,
     KEY_BINDINGS_SCHEMA,
+    REGISTERED_HID_INPUTS_CONFIG,
     REMOTE_INPUT_CONFIG,
     hid_inputs_to_code,
 )
 from .keypads import KEYPADS_CONFIG, keypads_to_code
 from .lv_validation import lv_bool
 from .lvcode import LvContext, LvglComponent, lvgl_static
+from .lvgl_patch import LVGL_PATCHES
 from .schemas import (
     DISP_BG_SCHEMA,
     FULL_STYLE_SCHEMA,
@@ -129,6 +134,7 @@ from .widgets import (
     Widget,
     add_widgets,
     get_screen_active,
+    lvgl_unit,
     set_obj_properties,
 )
 from .widgets.keyboard import attach_textareas
@@ -404,8 +410,22 @@ def _register_core_widgets(configs, owned) -> None:
         stack.extend(item.values())
 
 
+def lvgl_trigger_unit(conf):
+    return ("lvgl", str(conf[CONF_TRIGGER_ID]))
+
+
+async def _wait_for_fonts():
+    # In a package pass the fonts of other packages never resolve
+    owned = CORE.data.get("package_manager_owned")
+    for font in df.get_esphome_fonts_used():
+        if owned is None or font in owned:
+            await cg.get_variable(font)
+
+
 async def _package_to_code(configs):
     from .widgets.lv_list import finish_list_triggers
+
+    await _wait_for_fonts()
 
     _register_core_widgets(
         CORE.config.get(DOMAIN, []), CORE.data.get("package_manager_owned", set())
@@ -414,23 +434,58 @@ async def _package_to_code(configs):
         lv_component = await cg.get_variable(config[CONF_ID])
         Widget.create(config[CONF_ID], lv_component, LvScrActType(), config)
         async with LvContext():
+            await theme_to_code(config)
+        async with LvContext():
+            await gradients_to_code(config)
+            await styles_to_code(config)
+            if df.CONF_WIDGETS in config:
+                await add_widgets(get_screen_active(lv_component), config)
             await add_pages(lv_component, config)
             await layers_to_code(lv_component, config)
+            await msgboxes_to_code(lv_component, config)
+            for animation in config.get(CONF_ANIMATIONS, []):
+                with CORE.codegen_unit(lvgl_unit(animation)):
+                    await animations_to_code([animation])
+        if (bindings := config.get(CONF_KEY_BINDINGS)) and bindings.get("actions"):
+            from .hid_input import key_binding_actions_to_code
+
+            await key_binding_actions_to_code(bindings)
     async with LvContext():
         await finish_list_triggers()
         await generate_triggers()
         await generate_align_tos(configs[0])
         await attach_textareas()
         for config in configs:
+            lv_component = await cg.get_variable(config[CONF_ID])
+            await add_animation_triggers(config.get(CONF_ANIMATIONS, []))
             await generate_page_triggers(config)
+            for conf in config.get(CONF_ON_IDLE, ()):
+                cg.add_define("USE_LVGL_IDLE_TRIGGER")
+                with CORE.codegen_unit(lvgl_trigger_unit(conf)):
+                    cg.new_Pvariable(conf[CONF_TRIGGER_ID])
+                    await build_callback_automation(lv_component, "add_on_idle_callback", [], conf, when=_IDLE_WHEN)
+            for trigger_name, define in SIMPLE_TRIGGERS.items():
+                if conf := config.get(trigger_name):
+                    cg.add_define(define)
+                    with CORE.codegen_unit(lvgl_trigger_unit(conf)):
+                        callback = await build_trigger_callback([], conf, [])
+                        cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
+
+
+DEPTH_IMAGE_FORMATS = {
+    16: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+    32: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+}
 
 
 async def to_code(configs):
-    from esphome.components.package_manager.build import package_pass
+    owned = {str(item) for item in CORE.data.get("package_manager_owned", set())}
+    if "package_manager" in CORE.config:
+        from esphome.components.package_manager.build import package_pass
 
-    if package_pass():
-        await _package_to_code(configs)
-        return
+        if package_pass() and not any(str(config[CONF_ID]) in owned for config in configs):
+            await _package_to_code(configs)
+            return
     config_0 = configs[0]
     # Global configuration
     if CORE.is_esp32:
@@ -447,7 +502,15 @@ async def to_code(configs):
             df.add_define("LV_DRAW_BUF_ALIGN", "64")
         else:
             df.add_define("LV_DRAW_BUF_ALIGN", "32")
-        add_idf_component(name=LVGL_IDF_COMPONENT, ref=LVGL_VERSION)
+        df.add_define("LV_USE_BIDI", "1")
+        df.add_define("LV_BIDI_BASE_DIR_DEF", "LV_BASE_DIR_LTR")
+        df.add_define("LV_USE_ARABIC_PERSIAN_CHARS", "1")
+        add_idf_component(
+            name=LVGL_IDF_COMPONENT,
+            ref=LVGL_VERSION,
+            override_path=sync_registry_component("lvgl", "lvgl", LVGL_VERSION, LVGL_PATCHES),
+        )
+        add_idf_component(name="lvgl_env", path=str((Path(__file__).parent / "lvgl_env").resolve()))
     else:
         df.add_define("LV_DRAW_BUF_ALIGN", "1")
         cg.add_library("lvgl/lvgl", LVGL_VERSION)
@@ -464,6 +527,8 @@ async def to_code(configs):
     df.add_define("LV_USE_STDLIB_MALLOC", "LV_STDLIB_CUSTOM")
     df.add_define("LV_DEF_REFR_PERIOD", "16")
     cg.add_define("USE_LVGL")
+    if config_0.get("config_cache"):
+        cg.add_define("USE_LVGL_CONFIG_CACHE")
     # suppress default enabling of extra widgets
     # cg.add_define("LV_KCONFIG_PRESENT")
     # Always enable - lots of things use it.
@@ -502,8 +567,7 @@ async def to_code(configs):
         cg.add_build_flag("-Isrc")
 
     cg.add_global(lvgl_ns.using)
-    for font in df.get_esphome_fonts_used():
-        await cg.get_variable(font)
+    await _wait_for_fonts()
     default_font = config_0[df.CONF_DEFAULT_FONT]
     if not lvalid.is_lv_font(default_font):
         df.add_define(
@@ -514,12 +578,12 @@ async def to_code(configs):
             True,
             type=lv_font_t.operator("ptr").operator("const"),
         )
-        # static=False because LV_FONT_CUSTOM_DECLARE creates an extern declaration
-        cg.new_variable(
-            globfont_id,
-            MockObj(await lvalid.lv_font.process(default_font), "->").get_lv_font(),
-            static=False,
-        )
+        default_lv_font = MockObj(await lvalid.lv_font.process(default_font), "->").get_lv_font()
+        if CORE.is_esp32:
+            cg.add(AssignmentExpression(None, "", globfont_id, default_lv_font))
+        else:
+            # static=False because LV_FONT_CUSTOM_DECLARE creates an extern declaration
+            cg.new_variable(globfont_id, default_lv_font, static=False)
         df.add_define("LV_FONT_DEFAULT", df.DEFAULT_ESPHOME_FONT)
     else:
         df.add_define("LV_FONT_DEFAULT", await lvalid.lv_font.process(default_font))
@@ -571,7 +635,7 @@ async def to_code(configs):
         )
         if (video_output := config.get(CONF_VIDEO_OUTPUT)) is not None:
             CORE.add_job(lvgl_video_output_to_code, lv_component, displays[0], video_output)
-        if rotation := config.get(CONF_ROTATION):
+        if (rotation := config.get(CONF_ROTATION)) is not None:
             cg.add(lv_component.set_rotation(rotation))
         if paused := config[df.CONF_PAUSED]:
             cg.add(lv_component.set_paused(paused, False))
@@ -594,7 +658,9 @@ async def to_code(configs):
             await layers_to_code(lv_component, config)
             await lvgl_update(lv_component, config)
             await msgboxes_to_code(lv_component, config)
-            await animations_to_code(config.get(CONF_ANIMATIONS, []))
+            for animation in config.get(CONF_ANIMATIONS, []):
+                with CORE.codegen_unit(lvgl_unit(animation)):
+                    await animations_to_code([animation])
 
     async with LvContext():
         # Local import to avoid circularity
@@ -612,20 +678,22 @@ async def to_code(configs):
             await initial_focus_to_code(config)
             for conf in config.get(CONF_ON_IDLE, ()):
                 cg.add_define("USE_LVGL_IDLE_TRIGGER")
-                # The detector must exist before the automation that names it is built
-                cg.new_Pvariable(conf[CONF_TRIGGER_ID])
-                await build_callback_automation(
-                    lv_component,
-                    "add_on_idle_callback",
-                    [],
-                    conf,
-                    when=_IDLE_WHEN,
-                )
+                with CORE.codegen_unit(lvgl_trigger_unit(conf)):
+                    # The detector must exist before the automation that names it is built
+                    cg.new_Pvariable(conf[CONF_TRIGGER_ID])
+                    await build_callback_automation(
+                        lv_component,
+                        "add_on_idle_callback",
+                        [],
+                        conf,
+                        when=_IDLE_WHEN,
+                    )
             for trigger_name, define in SIMPLE_TRIGGERS.items():
                 if conf := config.get(trigger_name):
                     cg.add_define(define)
-                    callback = await build_trigger_callback([], conf, [])
-                    cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
+                    with CORE.codegen_unit(lvgl_trigger_unit(conf)):
+                        callback = await build_trigger_callback([], conf, [])
+                        cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
 
     # This must be done after all widgets are created
     if (CORE.config.get("package_manager") or {}).get("packages"):
@@ -635,6 +703,7 @@ async def to_code(configs):
             if getattr(widget_type, "vector", False) and not df.is_defined("LV_USE_THORVG"):
                 continue
             df.add_lv_use(widget_type.name, *widget_type.get_uses())
+        df.add_define("LV_USE_SNAPSHOT", "1")
     styles_used = df.get_styles_used()
     apply_style_driven_defines(styles_used)
     for use in df.get_lv_uses():
@@ -647,12 +716,26 @@ async def to_code(configs):
     # The display buffer format is always needed, RGB565 is used by canvas buffers and
     # ARGB8888 for layer blending
     lv_image_formats = {"RGB565", display_format, "ARGB8888"}
+    lv_image_formats.update(DEPTH_IMAGE_FORMATS[config_0[CONF_COLOR_DEPTH]])
 
+    pass_owned = CORE.data.get("package_manager_owned")
     for image_id in get_lv_images_used():
-        await cg.get_variable(image_id)
-        metadata = get_image_metadata(image_id.id)
-        image_type = IMAGE_TYPE[metadata.image_type]
-        transparent = metadata.transparency != CONF_OPAQUE
+        metadata = None
+        if pass_owned is None or image_id in pass_owned:
+            await cg.get_variable(image_id)
+            metadata = get_image_metadata(image_id.id)
+        if metadata is not None:
+            type_name, transparency = metadata.image_type, metadata.transparency
+        else:
+            image_conf = next(
+                conf
+                for conf in CORE.config.get("image", [])
+                if str(conf[CONF_ID]) == image_id.id
+            )
+            type_name = image_conf[CONF_TYPE]
+            transparency = image_conf.get(CONF_TRANSPARENCY, CONF_OPAQUE)
+        image_type = IMAGE_TYPE[type_name]
+        transparent = transparency != CONF_OPAQUE
         if image_type == ImageBinary:
             lv_image_formats.add("I1")
         if image_type == ImageGrayscale:
@@ -722,6 +805,7 @@ LVGL_TOP_LEVEL_SCHEMA = (
             ),  # 32 = RGB888 (3 bytes/px) on ESP32-P4
             cv.Optional(df.CONF_DEFAULT_FONT, default="montserrat_14"): lvalid.lv_font,
             cv.Optional(df.CONF_FULL_REFRESH, default=False): cv.boolean,
+            cv.Optional("config_cache", default=False): cv.boolean,
             cv.Optional(df.CONF_UPDATE_WHEN_DISPLAY_IDLE, default=False): cv.boolean,
             cv.Optional(df.CONF_REFRESH_INTERVAL): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_DRAW_ROUNDING, default=2): cv.positive_int,
@@ -763,6 +847,7 @@ LVGL_TOP_LEVEL_SCHEMA = (
             cv.Optional(df.CONF_KEYPADS, default=None): KEYPADS_CONFIG,
             cv.Optional(CONF_HID_KEYBOARDS): HID_KEYBOARDS_CONFIG,
             cv.Optional(CONF_HID_POINTERS): HID_POINTERS_CONFIG,
+            cv.Optional(CONF_REGISTERED_HID_INPUTS): REGISTERED_HID_INPUTS_CONFIG,
             cv.Optional(CONF_REMOTE_INPUT): REMOTE_INPUT_CONFIG,
             cv.Optional(CONF_KEY_BINDINGS, default={}): KEY_BINDINGS_SCHEMA,
             cv.GenerateID(df.CONF_DEFAULT_GROUP): cv.declare_id(lv_group_t),

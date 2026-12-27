@@ -16,7 +16,7 @@ from esphome.const import (
     CONF_STATE,
     CONF_TYPE,
 )
-from esphome.core import ID, EsphomeError, TimePeriod
+from esphome.core import CODEGEN_UNIT, CORE, ID, EsphomeError, TimePeriod
 from esphome.coroutine import FakeAwaitable
 from esphome.cpp_generator import MockObj, call_lambda
 from esphome.schema_extractors import EnableSchemaExtraction
@@ -371,6 +371,7 @@ class Widget:
         name: ID | str, var: MockObj, wtype: WidgetType, config: dict | None = None
     ) -> "Widget":
         w = Widget(var, wtype, config)
+        w.unit = CODEGEN_UNIT.get()
         get_widget_map()[name] = w
         return w
 
@@ -650,7 +651,7 @@ def _grid_descriptor_array(name: str, specs) -> MockObj:
     return cg.static_const_array(arr_id, cg.RawExpression(initializer))
 
 
-def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
+async def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
     """Apply the layout options present in ``layout`` to ``w``.
 
     Only options actually present are applied, so this works both for widget
@@ -659,10 +660,15 @@ def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
     changed). ``base_name`` names the generated grid descriptor arrays and is
     only required at creation, when ``grid_rows``/``grid_columns`` are present.
     """
+    from esphome.cpp_generator import StaticCastExpression
+
+    from ..defines import FLEX_FLOWS
+    from ..lv_validation import padding
+
     if (pad_row := layout.get(CONF_PAD_ROW)) is not None:
-        w.set_style(CONF_PAD_ROW, pad_row)
+        w.set_style(CONF_PAD_ROW, await padding.process(pad_row))
     if (pad_column := layout.get(CONF_PAD_COLUMN)) is not None:
-        w.set_style(CONF_PAD_COLUMN, pad_column)
+        w.set_style(CONF_PAD_COLUMN, await padding.process(pad_column))
     if (rows := layout.get(CONF_GRID_ROWS)) is not None:
         w.set_style(
             "grid_row_dsc_array", _grid_descriptor_array(f"{base_name}_row_dsc", rows)
@@ -677,7 +683,11 @@ def _set_layout_options(w: Widget, layout: dict, base_name: str | None) -> None:
     if (align := layout.get(CONF_GRID_ROW_ALIGN)) is not None:
         w.set_style(CONF_GRID_ROW_ALIGN, literal(align))
     if (flow := layout.get(CONF_FLEX_FLOW)) is not None:
-        lv_obj.set_flex_flow(w.obj, literal(flow))
+        if isinstance(flow, cv.Lambda):
+            flow = StaticCastExpression("lv_flex_flow_t", await FLEX_FLOWS.one_of.process(flow))
+        else:
+            flow = literal(flow)
+        lv_obj.set_flex_flow(w.obj, flow)
     if (main := layout.get(CONF_FLEX_ALIGN_MAIN)) is not None:
         w.set_style("flex_main_place", literal(main))
     if (cross := layout.get(CONF_FLEX_ALIGN_CROSS)) is not None:
@@ -717,7 +727,7 @@ async def set_obj_properties(w: Widget, config):
             base_name = str(config[CONF_ID])
         else:
             base_name = None
-        _set_layout_options(w, layout, base_name)
+        await _set_layout_options(w, layout, base_name)
     for where, prop in misplaced_obj_properties(config):
         add_warning(
             f"'{prop}' applies to a widget as a whole, not to one part or state of it, so "
@@ -775,9 +785,28 @@ async def set_obj_properties(w: Widget, config):
         state = getattr(LV_STATE, key.upper())
         w.set_state(state, value)
 
+    from ..defines import CONF_EXT_CLICK_AREA
+    from ..lv_validation import pixels
+
     for property in OBJ_PROPERTIES:
         for target in w.type.obj_targets(w, property):
-            await target.set_property(property, config, lv_name="obj")
+            await target.set_property(
+                property,
+                config,
+                lv_name="obj",
+                processor=pixels if property == CONF_EXT_CLICK_AREA else None,
+            )
+
+
+def widget_unit(widget):
+    return getattr(widget, "unit", None) or CODEGEN_UNIT.get()
+
+
+def lvgl_unit(config: dict):
+    current = CODEGEN_UNIT.get()
+    if current is not None and (current[0] != "lvgl" or isinstance(current[1], str)):
+        return current
+    return ("lvgl", str(config[CONF_ID]))
 
 
 async def add_widgets(parent: Widget, config: dict):
@@ -789,7 +818,8 @@ async def add_widgets(parent: Widget, config: dict):
     """
     for w in config.get(CONF_WIDGETS, ()):
         w_type, w_cnfig = next(iter(w.items()))
-        await widget_to_code(w_cnfig, w_type, parent.obj)
+        with CORE.codegen_unit(lvgl_unit(w_cnfig)):
+            await widget_to_code(w_cnfig, w_type, parent.obj)
 
 
 def _widgets_depth(container: dict) -> int:

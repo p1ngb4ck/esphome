@@ -14,7 +14,7 @@ from esphome.const import (
     CONF_ON_VALUE,
     CONF_TEXT,
 )
-from esphome.core import ID
+from esphome.core import CORE, ID
 from esphome.cpp_generator import MockObj
 from esphome.schema_extractors import SCHEMA_EXTRACT, schema_extractor
 
@@ -33,6 +33,7 @@ from ..defines import (
     get_list_rows,
     get_list_triggers,
     literal,
+    get_widget_map,
 )
 from ..lv_validation import lv_int, lv_text, padding
 from ..lvcode import (
@@ -56,6 +57,7 @@ from ..schemas import (
 from ..trigger import add_trigger
 from ..types import LV_EVENT, LvType, lv_obj_t
 from . import (
+    widget_unit,
     Widget,
     WidgetType,
     apply_debug_outline,
@@ -67,7 +69,7 @@ from . import (
 from .buttonmatrix import CONF_BUTTONMATRIX
 from .canvas import CONF_CANVAS
 from .keyboard import CONF_KEYBOARD
-from .label import CONF_LABEL
+from .label import CONF_LABEL, unbind_on_delete
 from .meter import CONF_METER
 from .tabview import CONF_TABVIEW
 from .tileview import CONF_TILEVIEW
@@ -115,9 +117,11 @@ async def finish_list_triggers() -> None:
     Builds the body of every list's on_add/on_remove function, declared by ListType.on_create()
     so that actions can call them first.
     """
-    for triggers in get_list_triggers().values():
+    for list_id, triggers in get_list_triggers().items():
+        unit = widget_unit(get_widget_map().get(list_id))
         for build in triggers.builds:
-            await build()
+            with CORE.codegen_unit(unit):
+                await build()
 
 
 def _fire_index_triggers(functions: list[MockObj], index) -> None:
@@ -179,6 +183,22 @@ class ListType(WidgetType):
         triggers = _declare_list_triggers(config[CONF_ID])
         triggers.on_add.extend(_declare_functions(triggers, on_add))
         triggers.on_remove.extend(_declare_functions(triggers, on_remove))
+
+    async def to_code(self, w: Widget, config: dict) -> None:
+        # lvgl.list.remove and lvgl.list.clear delete these rows too
+        _unbind_labels_on_delete(config)
+
+
+def _unbind_labels_on_delete(container: dict) -> None:
+    for child in container.get(CONF_WIDGETS, ()):
+        [(w_type, conf)] = child.items()
+        spec = w_type if isinstance(w_type, WidgetType) else WIDGET_TYPES[w_type]
+        if spec.name == CONF_LABEL and (
+            label := get_widget_map().get(conf.get(CONF_ID))
+        ):
+            unbind_on_delete(label.obj, conf)
+        for _, inner in spec.child_containers(conf):
+            _unbind_labels_on_delete(inner)
 
 
 list_spec = ListType()
@@ -433,6 +453,8 @@ async def _finish_dynamic_widget(
     await set_obj_properties(w, w_conf)
     apply_debug_outline(w)
     await w.type.to_code(w, w_conf)
+    if w.type.name == CONF_LABEL:
+        unbind_on_delete(w.obj, w_conf)
     await _wire_dynamic_triggers(w, w_conf)
     for child in w_conf.get(CONF_WIDGETS, ()):
         [(child_type, child_conf)] = child.items()

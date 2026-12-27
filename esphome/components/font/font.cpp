@@ -2,6 +2,7 @@
 
 #include "esphome/core/color.h"
 #include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/components/unicode/unicode.h"
 
@@ -119,6 +120,75 @@ const Glyph *Font::get_glyph_data_(uint32_t unicode_letter) {
   this->last_data_ = glyph;
   this->last_letter_ = unicode_letter;
   return glyph;
+}
+
+void Font::add_fallback(const Font *fallback, lv_font_t *link) {
+  if (fallback == nullptr || fallback == this || link == nullptr)
+    return;
+  lv_font_t *last = &this->lv_font_;
+  while (last->fallback != nullptr) {
+    if (last->fallback == link)
+      return;
+    last = const_cast<lv_font_t *>(last->fallback);
+  }
+  *link = fallback->lv_font_;
+  link->fallback = nullptr;
+  last->fallback = link;
+  note_registration(&Font::undo_fallback_, this, link, nullptr);
+  Font::relayout_labels_();
+}
+
+void Font::remove_fallback(lv_font_t *link) {
+  for (lv_font_t *at = &this->lv_font_; at->fallback != nullptr; at = const_cast<lv_font_t *>(at->fallback)) {
+    if (at->fallback != link)
+      continue;
+    at->fallback = link->fallback;
+    link->fallback = nullptr;
+    Font::relayout_labels_();
+    return;
+  }
+}
+
+void Font::undo_fallback_(void *font, void *link, void *unused) {
+  static_cast<Font *>(font)->remove_fallback(static_cast<lv_font_t *>(link));
+}
+
+static bool relayout_pending = false;
+
+void Font::relayout_labels_() {
+  if (relayout_pending || !lv_is_initialized())
+    return;
+  relayout_pending = lv_async_call(&Font::relayout_cb_, nullptr) == LV_RESULT_OK;
+}
+
+void Font::relayout_cb_(void *unused) {
+  relayout_pending = false;
+  lv_obj_tree_walk(nullptr, &Font::relayout_label_, nullptr);
+}
+
+lv_obj_tree_walk_res_t Font::relayout_label_(lv_obj_t *obj, void *unused) {
+#if LV_USE_LABEL
+  if (!lv_obj_check_type(obj, &lv_label_class))
+    return LV_OBJ_TREE_WALK_NEXT;
+  const char *text = lv_label_get_text(obj);
+  const lv_font_t *used = lv_obj_get_style_text_font(obj, LV_PART_MAIN);
+  if (text == nullptr || used == nullptr || used->get_glyph_dsc != get_glyph_dsc_cb)
+    return LV_OBJ_TREE_WALK_NEXT;
+  const auto *font = static_cast<const Font *>(used->dsc);
+  for (;;) {
+    size_t length;
+    const uint32_t code_point = unicode::extract_unicode_codepoint(text, &length);
+    if (length == 0)
+      break;
+    text += length;
+    if (code_point >= 0x80 && font->find_glyph(code_point) == nullptr) {
+      // Without a text LVGL only lays the label out again
+      lv_label_set_text_static(obj, nullptr);
+      break;
+    }
+  }
+#endif
+  return LV_OBJ_TREE_WALK_NEXT;
 }
 #endif
 

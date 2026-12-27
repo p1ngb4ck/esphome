@@ -62,7 +62,7 @@ from ..lv_validation import (
 )
 from ..lvcode import LocalVariable, lv, lv_assign, lv_expr
 from ..schemas import STYLE_PROPS, TEXT_SCHEMA, point_schema, remap_property
-from ..types import LvType, lv_gradient_t, lv_point_precise_t
+from ..types import LvType, lv_gradient_t, lv_point_precise_t, lvgl_ns
 from . import Widget, WidgetType, get_widgets
 from .img import CONF_IMAGE
 
@@ -492,7 +492,7 @@ async def canvas_draw_image(config, action_id, template_arg, args):
         pivot_x = await pixels.process(config[CONF_PIVOT_X])
         pivot_y = await pixels.process(config[CONF_PIVOT_Y])
         # LVGL 9.4: Use lv_draw_image with area
-        lv_assign(dsc.src, src.get_lv_image_dsc())
+        lv_assign(dsc.src, lvgl_ns.image_dsc(src))
         if pivot_x or pivot_y:
             # pylint :disable=no-member
             lv_assign(dsc.pivot.x, pivot_x)

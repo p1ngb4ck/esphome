@@ -1,6 +1,7 @@
 from esphome import codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_OPTIONS
+from esphome.core import Lambda
 
 from ..defines import (
     CONF_DIR,
@@ -77,7 +78,9 @@ DROPDOWN_SCHEMA = DROPDOWN_BASE_SCHEMA.extend(
 
 DROPDOWN_UPDATE_SCHEMA = DROPDOWN_BASE_SCHEMA.extend(
     {
-        cv.Optional(CONF_OPTIONS): cv.ensure_list(option_string),
+        cv.Optional(CONF_OPTIONS): cv.Any(
+            cv.returning_lambda, cv.ensure_list(option_string)
+        ),
         cv.Optional(CONF_DIR): DIRECTIONS.one_of,
     }
 )
@@ -94,7 +97,9 @@ class DropdownType(WidgetType):
         )
 
     async def to_code(self, w: Widget, config):
-        if options := config.get(CONF_OPTIONS):
+        if isinstance(options := config.get(CONF_OPTIONS), Lambda):
+            lv.dropdown_set_options(w.obj, await lv_text.process(options))
+        elif options:
             lv_add(w.var.set_options(options))
         if symbol := config.get(CONF_SYMBOL):
             lv.dropdown_set_symbol(w.var.obj, cg.safe_exp(symbol))

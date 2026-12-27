@@ -17,12 +17,13 @@ from freetype import (
     ft_pixel_mode_mono,
 )
 
-from esphome import external_files
+from esphome import automation, external_files
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_FAMILY,
     CONF_FILE,
+    CONF_FONT,
     CONF_GLYPHS,
     CONF_ID,
     CONF_PATH,
@@ -49,7 +50,9 @@ font_ns = cg.esphome_ns.namespace("font")
 
 Font = font_ns.class_("Font")
 Glyph = font_ns.class_("Glyph")
+FallbackAddAction = font_ns.class_("FallbackAddAction", automation.Action)
 
+CONF_BEHIND = "behind"
 CONF_BPP = "bpp"
 CONF_EXTRAS = "extras"
 CONF_FONTS = "fonts"
@@ -778,3 +781,42 @@ async def to_code(config):
         capheight,
         bpp,
     )
+
+
+def _validate_fallback(config: ConfigType) -> ConfigType:
+    behind = [item.id for item in config[CONF_BEHIND]]
+    if config[CONF_FONT].id in behind:
+        raise cv.Invalid("A font cannot stand behind itself", path=[CONF_BEHIND])
+    if len(set(behind)) != len(behind):
+        raise cv.Invalid("Each font may be named only once", path=[CONF_BEHIND])
+    return config
+
+
+@automation.register_action(
+    "font.fallback.add",
+    FallbackAddAction,
+    cv.All(
+        cv.requires_component("lvgl"),
+        cv.Schema(
+            {
+                cv.Required(CONF_FONT): cv.use_id(Font),
+                cv.Required(CONF_BEHIND): cv.All(
+                    cv.ensure_list(cv.use_id(Font)), cv.Length(min=1)
+                ),
+            }
+        ),
+        _validate_fallback,
+    ),
+    synchronous=True,
+)
+async def fallback_add_to_code(config, action_id, template_arg, args):
+    cg.add_define("USE_LVGL_FONT")
+    behind = [await cg.get_variable(font) for font in config[CONF_BEHIND]]
+    var = cg.new_Pvariable(
+        action_id,
+        cg.TemplateArguments(len(behind), *template_arg),
+        await cg.get_variable(config[CONF_FONT]),
+    )
+    for index, font in enumerate(behind):
+        cg.add(var.set_behind(index, font))
+    return var

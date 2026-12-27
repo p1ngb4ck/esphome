@@ -7,11 +7,19 @@
 
 #include "core/lv_global.h"
 #include "core/lv_obj_class_private.h"
+#include "core/lv_group_private.h"
+#include "core/lv_obj_style_private.h"
 #include "core/lv_obj_private.h"
 #include "core/lv_refr_private.h"
 #include "display/lv_display_private.h"
 #include "misc/lv_area_private.h"
 #include "misc/lv_text_private.h"
+#ifdef USE_LVGL_CONFIG_CACHE
+#include "esp_rom_crc.h"
+#ifdef USE_SAFE_MODE_SPLIT
+#include "esphome/components/safe_mode/safe_mode.h"
+#endif
+#endif
 #ifdef USE_LVGL_MENU
 #include "widgets/menu/lv_menu_private.h"
 #endif
@@ -113,9 +121,7 @@ void LvglComponent::set_rotation(display::DisplayRotation rotation) {
   this->rotation_ = rotation;
   if (this->is_ready()) {
     this->set_resolution_();
-#ifdef USE_LVGL_ORIENTATION_TRIGGER
     this->update_orientation_();
-#endif
     lv_obj_update_layout(this->get_screen_active());
     lv_obj_invalidate(this->get_screen_active());
   }
@@ -178,13 +184,11 @@ void LvglComponent::render_end_cb(lv_event_t *event) {
   comp->draw_end_();
 }
 
-#ifdef USE_LVGL_DRAW_START_TRIGGER
 void LvglComponent::render_start_cb(lv_event_t *event) {
   ESP_LOGVV(TAG, "Draw start");
   auto *comp = static_cast<LvglComponent *>(lv_event_get_user_data(event));
   comp->draw_start_();
 }
-#endif
 
 lv_event_code_t lv_update_event;  // NOLINT
 void LvglComponent::dump_config() {
@@ -240,20 +244,19 @@ void LvglComponent::set_paused(bool paused, bool show_snow) {
     lv_display_trigger_activity(this->disp_);  // resets the inactivity time
     lv_obj_invalidate(lv_screen_active());
   }
-#ifdef USE_LVGL_PAUSE_TRIGGER
   if (paused && this->pause_callback_ != nullptr)
     this->pause_callback_();
-#endif
-#ifdef USE_LVGL_RESUME_TRIGGER
   if (!paused && this->resume_callback_ != nullptr)
     this->resume_callback_();
-#endif
   if (!paused)
     this->resume_callbacks_.call();
 }
 
 void LvglComponent::esphome_lvgl_init() {
   lv_init();
+#ifdef USE_LVGL_CONFIG_CACHE
+  lv_obj_enable_style_refresh(false);
+#endif
   // override draw buf alloc to ensure proper alignment for PPA
   LV_GLOBAL_DEFAULT()->draw_buf_handlers.buf_malloc_cb = draw_buf_alloc_cb;
   LV_GLOBAL_DEFAULT()->draw_buf_handlers.buf_free_cb = lv_free_core;
@@ -265,8 +268,68 @@ void LvglComponent::esphome_lvgl_init() {
   lv_update_event = static_cast<lv_event_code_t>(lv_event_register_id());
 }
 
+#ifdef USE_ESP32
+static bool is_rtl_letter(uint32_t letter) {
+  return (letter >= 0x590 && letter <= 0x6FF) || (letter >= 0xFB1D && letter <= 0xFDFF) ||
+         (letter >= 0xFE70 && letter <= 0xFEFF);
+}
+
+static lv_obj_tree_walk_res_t relayout_rtl_label(lv_obj_t *obj, void *unused) {
+#if LV_USE_LABEL
+  if (!lv_obj_check_type(obj, &lv_label_class))
+    return LV_OBJ_TREE_WALK_NEXT;
+  const char *text = lv_label_get_text(obj);
+  uint32_t at = 0;
+  while (text != nullptr && text[at] != '\0') {
+    if (is_rtl_letter(lv_text_encoded_next(text, &at))) {
+      lv_label_set_text_static(obj, nullptr);
+      break;
+    }
+  }
+#endif
+  return LV_OBJ_TREE_WALK_NEXT;
+}
+
+void set_rtl_text(bool on) {
+  if (on == lv_text_rtl_enabled())
+    return;
+  lv_text_set_rtl_enabled(on);
+  if (lv_is_initialized())
+    lv_obj_tree_walk(nullptr, relayout_rtl_label, nullptr);
+}
+#else
+void set_rtl_text(bool on) {}
+#endif
+
+static void remove_event_cb(void *obj, void *callback, void *user_data) {
+  lv_obj_remove_event_cb_with_user_data(static_cast<lv_obj_t *>(obj), reinterpret_cast<lv_event_cb_t>(callback),
+                                        user_data);
+}
+
+static void remove_display_event_cb(void *disp, void *callback, void *user_data) {
+  lv_display_remove_event_cb_with_user_data(static_cast<lv_display_t *>(disp),
+                                            reinterpret_cast<lv_event_cb_t>(callback), user_data);
+}
+
+static void forget_event_target(lv_event_t *e) { note_registration_target_gone(lv_event_get_current_target(e)); }
+
+static void note_event_cb(lv_obj_t *obj, lv_event_cb_t callback, void *user_data) {
+  if (!note_registration(remove_event_cb, obj, reinterpret_cast<void *>(callback), user_data))
+    return;
+  for (uint32_t i = lv_obj_get_event_count(obj); i > 0; i--) {
+    if (lv_event_dsc_get_cb(lv_obj_get_event_dsc(obj, i - 1)) == forget_event_target)
+      return;
+  }
+  lv_obj_add_event_cb(obj, forget_event_target, LV_EVENT_DELETE, nullptr);
+}
+
 void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event, void *user_data) {
+#ifdef COMPONENT_AS_LIB_SDKCONFIG
   lv_obj_add_event_cb(obj, callback, event, user_data);
+#else
+  if (lv_obj_add_event_cb(obj, callback, event, user_data) != nullptr)
+    note_event_cb(obj, callback, user_data);
+#endif
 }
 
 void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event1,
@@ -280,6 +343,37 @@ void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_ev
   add_event_cb(obj, callback, event1, user_data);
   add_event_cb(obj, callback, event2, user_data);
   add_event_cb(obj, callback, event3, user_data);
+}
+
+#ifdef COMPONENT_AS_LIB_SDKCONFIG
+extern "C" lv_event_dsc_t *__real_lv_obj_add_event_cb(lv_obj_t *obj, lv_event_cb_t event_cb, lv_event_code_t filter,
+                                                      void *user_data);
+extern "C" lv_event_dsc_t *__real_lv_display_add_event_cb(lv_display_t *disp, lv_event_cb_t event_cb,
+                                                          lv_event_code_t filter, void *user_data);
+#endif
+
+extern "C" lv_event_dsc_t *__wrap_lv_obj_add_event_cb(lv_obj_t *obj, lv_event_cb_t event_cb, lv_event_code_t filter,
+                                                      void *user_data) {
+#ifdef COMPONENT_AS_LIB_SDKCONFIG
+  lv_event_dsc_t *dsc = __real_lv_obj_add_event_cb(obj, event_cb, filter, user_data);
+#else
+  lv_event_dsc_t *dsc = lv_obj_add_event_cb(obj, event_cb, filter, user_data);
+#endif
+  if (dsc != nullptr)
+    note_event_cb(obj, event_cb, user_data);
+  return dsc;
+}
+
+extern "C" lv_event_dsc_t *__wrap_lv_display_add_event_cb(lv_display_t *disp, lv_event_cb_t event_cb,
+                                                          lv_event_code_t filter, void *user_data) {
+#ifdef COMPONENT_AS_LIB_SDKCONFIG
+  lv_event_dsc_t *dsc = __real_lv_display_add_event_cb(disp, event_cb, filter, user_data);
+#else
+  lv_event_dsc_t *dsc = lv_display_add_event_cb(disp, event_cb, filter, user_data);
+#endif
+  if (dsc != nullptr)
+    note_registration(remove_display_event_cb, disp, reinterpret_cast<void *>(event_cb), user_data);
+  return dsc;
 }
 
 void LvglComponent::lv_obj_set_custom_flag(lv_obj_t *obj, lv_obj_flag_t flag, bool value) {
@@ -312,11 +406,36 @@ void LvglComponent::lv_obj_set_custom_flag(lv_obj_t *obj, lv_obj_flag_t flag, bo
   }
 }
 
+static void remove_page_registration(void *component, void *page, void *unused) {
+  static_cast<LvglComponent *>(component)->remove_page(static_cast<LvPageType *>(page));
+}
+
 void LvglComponent::add_page(LvPageType *page) {
   this->pages_.push_back(page);
   page->set_parent(this);
   lv_display_set_default(this->disp_);
   page->setup(this->pages_.size() - 1);
+  note_registration(remove_page_registration, this, page, nullptr);
+}
+
+void LvglComponent::remove_page(LvPageType *page) {
+  auto it = std::find(this->pages_.begin(), this->pages_.end(), page);
+  if (it == this->pages_.end())
+    return;
+  const size_t index = it - this->pages_.begin();
+  const bool showing = page->obj != nullptr && lv_screen_active() == page->obj;
+  this->pages_.erase(it);
+  for (size_t i = index; i < this->pages_.size(); i++)
+    this->pages_[i]->index = i;
+  if (showing && !this->pages_.empty()) {
+    this->current_page_ = 0;
+    lv_screen_load(this->pages_[0]->obj);
+  } else if (this->current_page_ > index) {
+    this->current_page_--;
+  }
+  if (page->obj != nullptr)
+    lv_obj_delete(page->obj);
+  page->obj = nullptr;
 }
 
 void LvglComponent::show_page(size_t index, lv_screen_load_anim_t anim, uint32_t time) {
@@ -386,12 +505,9 @@ bool LvglComponent::ppa_rotate_(const lv_color_data *src, lv_color_data *dst, ui
 
   // Align buffer size to cache line (LV_DRAW_BUF_ALIGN) as required by PPA DMA
   // the underlying buffer will be large enough as the size is also padded when allocating.
-#if LV_COLOR_DEPTH == 32
-  size_t out_buf_size = static_cast<size_t>(out_w) * out_h * 3;  // RGB888 -- 3 bytes/px on P4
-#else
-  size_t out_buf_size = out_w * out_h * sizeof(lv_color_data);
-#endif
+  size_t out_buf_size = static_cast<size_t>(out_w) * out_h * pixel_bytes_;
   out_buf_size = LV_ROUND_UP(out_buf_size, LV_DRAW_BUF_ALIGN);
+  const auto cm = pixel_bytes_ == 3 ? PPA_SRM_COLOR_MODE_RGB888 : PPA_SRM_COLOR_MODE_RGB565;
 
   ppa_srm_oper_config_t srm_config{};
   srm_config.in.buffer = src;
@@ -399,20 +515,12 @@ bool LvglComponent::ppa_rotate_(const lv_color_data *src, lv_color_data *dst, ui
   srm_config.in.pic_h = height;
   srm_config.in.block_w = width;
   srm_config.in.block_h = height;
-#if LV_COLOR_DEPTH == 16
-  srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-#elif LV_COLOR_DEPTH == 32
-  srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_RGB888;
-#endif
+  srm_config.in.srm_cm = cm;
   srm_config.out.buffer = dst;
   srm_config.out.buffer_size = out_buf_size;
   srm_config.out.pic_w = out_w;
   srm_config.out.pic_h = out_h;
-#if LV_COLOR_DEPTH == 16
-  srm_config.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-#elif LV_COLOR_DEPTH == 32
-  srm_config.out.srm_cm = PPA_SRM_COLOR_MODE_RGB888;
-#endif
+  srm_config.out.srm_cm = cm;
   srm_config.rotation_angle = angle;
   srm_config.scale_x = 1.0f;
   srm_config.scale_y = 1.0f;
@@ -448,9 +556,7 @@ void LvglComponent::draw_buffer_(const lv_area_t *area, lv_color_data *ptr) {
     if (!ppa_done)
 #endif
     {
-#if LV_COLOR_DEPTH == 32
-      // RGB888: 3 bytes/pixel. dst/ptr are lv_color_data* (uint32_t*) but each pixel is only
-      // 3 bytes, so the rotate copy must step 3 bytes, not sizeof(lv_color_data).
+      if (pixel_bytes_ == 3) {
       auto *dst8 = reinterpret_cast<uint8_t *>(this->rotate_buf_);
       auto *src8 = reinterpret_cast<const uint8_t *>(ptr);
       switch (this->rotation_) {
@@ -485,12 +591,14 @@ void LvglComponent::draw_buffer_(const lv_area_t *area, lv_color_data *ptr) {
           dst = ptr;
           break;
       }
-#else
+    } else {
+      auto *dst16 = reinterpret_cast<uint16_t *>(this->rotate_buf_);
+      auto *src16 = reinterpret_cast<const uint16_t *>(ptr);
       switch (this->rotation_) {
         case display::DISPLAY_ROTATION_90_DEGREES:
           for (lv_coord_t x = height; x-- != 0;) {
             for (lv_coord_t y = 0; y != width; y++) {
-              dst[y * height_rounded + x] = *ptr++;
+              dst16[y * height_rounded + x] = *src16++;
             }
           }
           break;
@@ -498,7 +606,7 @@ void LvglComponent::draw_buffer_(const lv_area_t *area, lv_color_data *ptr) {
         case display::DISPLAY_ROTATION_180_DEGREES:
           for (lv_coord_t y = height; y-- != 0;) {
             for (lv_coord_t x = width; x-- != 0;) {
-              dst[y * width + x] = *ptr++;
+              dst16[y * width + x] = *src16++;
             }
           }
           break;
@@ -506,7 +614,7 @@ void LvglComponent::draw_buffer_(const lv_area_t *area, lv_color_data *ptr) {
         case display::DISPLAY_ROTATION_270_DEGREES:
           for (lv_coord_t x = 0; x != height; x++) {
             for (lv_coord_t y = width; y-- != 0;) {
-              dst[y * height_rounded + x] = *ptr++;
+              dst16[y * height_rounded + x] = *src16++;
             }
           }
           break;
@@ -515,7 +623,7 @@ void LvglComponent::draw_buffer_(const lv_area_t *area, lv_color_data *ptr) {
           dst = ptr;
           break;
       }
-#endif
+      }
     }
     // Coordinate adjustments apply regardless of PPA or SW rotation
     switch (this->rotation_) {
@@ -544,15 +652,80 @@ void LvglComponent::draw_buffer_(const lv_area_t *area, lv_color_data *ptr) {
     ptr = dst;
   }
   for (auto *display : this->displays_) {
-    display->draw_pixels_at(x1, y1, width, height, (const uint8_t *) ptr, LV_BITNESS, this->big_endian_);
+    display->draw_pixels_at(x1, y1, width, height, (const uint8_t *) ptr, pixel_bitness(), this->big_endian_);
   }
 }
 
 #ifdef USE_ESP32
-static constexpr size_t SCANOUT_BPP = LV_COLOR_DEPTH == 32 ? 3 : LV_COLOR_DEPTH / 8;
-struct ScanoutPixel {
-  uint8_t b[SCANOUT_BPP];
+template<size_t N> struct ScanoutPixel {
+  uint8_t b[N];
 };
+
+template<size_t N>
+static void scanout_turn(const uint8_t *src, int32_t src_w, int32_t sx, int32_t sy, int32_t cw, int32_t ch,
+                         uint8_t *dst, size_t stride, int32_t x, int32_t y, display::DisplayRotation rotation) {
+  const auto *in = reinterpret_cast<const ScanoutPixel<N> *>(src);
+  auto *out = reinterpret_cast<ScanoutPixel<N> *>(dst);
+  for (int32_t r = 0; r != ch; r++) {
+    const ScanoutPixel<N> *row = in + static_cast<size_t>(sy + r) * src_w + sx;
+    switch (rotation) {
+      case display::DISPLAY_ROTATION_90_DEGREES:
+        for (int32_t c = 0; c != cw; c++)
+          out[static_cast<size_t>(y + c) * stride + x + ch - 1 - r] = row[c];
+        break;
+      case display::DISPLAY_ROTATION_180_DEGREES:
+        for (int32_t c = 0; c != cw; c++)
+          out[static_cast<size_t>(y + ch - 1 - r) * stride + x + cw - 1 - c] = row[c];
+        break;
+      case display::DISPLAY_ROTATION_270_DEGREES:
+        for (int32_t c = 0; c != cw; c++)
+          out[static_cast<size_t>(y + cw - 1 - c) * stride + x + r] = row[c];
+        break;
+      default:
+        std::memcpy(out + static_cast<size_t>(y + r) * stride + x, row, cw * N);
+        break;
+    }
+  }
+}
+
+static void scanout_turn_px(size_t bytes, const uint8_t *src, int32_t src_w, int32_t sx, int32_t sy, int32_t cw,
+                            int32_t ch, uint8_t *dst, size_t stride, int32_t x, int32_t y,
+                            display::DisplayRotation rotation) {
+  if (bytes == 3) {
+    scanout_turn<3>(src, src_w, sx, sy, cw, ch, dst, stride, x, y, rotation);
+  } else if (bytes == 2) {
+    scanout_turn<2>(src, src_w, sx, sy, cw, ch, dst, stride, x, y, rotation);
+  } else {
+    scanout_turn<1>(src, src_w, sx, sy, cw, ch, dst, stride, x, y, rotation);
+  }
+}
+
+template<size_t N>
+static void scanout_unturn(const uint8_t *front, uint8_t *dst, int32_t hor, int32_t ver, size_t panel, int32_t width,
+                           int32_t height, display::DisplayRotation rotation) {
+  const auto *in = reinterpret_cast<const ScanoutPixel<N> *>(front);
+  auto *out = reinterpret_cast<ScanoutPixel<N> *>(dst);
+  for (int32_t ly = 0; ly != ver; ly++) {
+    ScanoutPixel<N> *row = out + static_cast<size_t>(ly) * hor;
+    switch (rotation) {
+      case display::DISPLAY_ROTATION_90_DEGREES:
+        for (int32_t lx = 0; lx != hor; lx++)
+          row[lx] = in[static_cast<size_t>(lx) * panel + width - 1 - ly];
+        break;
+      case display::DISPLAY_ROTATION_180_DEGREES:
+        for (int32_t lx = 0; lx != hor; lx++)
+          row[lx] = in[static_cast<size_t>(height - 1 - ly) * panel + width - 1 - lx];
+        break;
+      case display::DISPLAY_ROTATION_270_DEGREES:
+        for (int32_t lx = 0; lx != hor; lx++)
+          row[lx] = in[static_cast<size_t>(height - 1 - lx) * panel + ly];
+        break;
+      default:
+        std::memcpy(row, in + static_cast<size_t>(ly) * panel, hor * N);
+        break;
+    }
+  }
+}
 // Longer than any scan frame: a panel that stopped scanning must not hold LVGL.
 static constexpr uint32_t SCANOUT_FLIP_TIMEOUT_MS = 100;
 
@@ -562,11 +735,11 @@ bool LvglComponent::setup_scanout_() {
   auto *display = this->displays_[0];
   void *fbs[2]{};
   display::ColorBitness bitness{};
-  if (display->get_scanout_buffers(fbs, 2, &bitness) != 2 || bitness != LV_BITNESS)
+  if (display->get_scanout_buffers(fbs, 2, &bitness) != 2 || bitness != pixel_bitness())
     return false;
   this->scanout_[0] = static_cast<uint8_t *>(fbs[0]);
   this->scanout_[1] = static_cast<uint8_t *>(fbs[1]);
-  this->scanout_stride_ = static_cast<size_t>(this->width_) * SCANOUT_BPP;
+  this->scanout_stride_ = static_cast<size_t>(this->width_) * pixel_bytes_;
 #ifdef USE_ESP32_VARIANT_ESP32P4
   // The PPA writes into PSRAM only in whole L2 cache lines.
   static constexpr size_t LINE = CONFIG_CACHE_L2_CACHE_LINE_SIZE;
@@ -583,6 +756,9 @@ bool LvglComponent::setup_scanout_() {
 }
 
 void LvglComponent::wait_scanout_flip_() {
+#ifdef USE_ESP32_VARIANT_ESP32P4
+  this->cam_draw_finish_(true, true);
+#endif
   if (!this->scanout_wait_)
     return;
   // Only a refresh started outside loop() gets here before the flip.
@@ -665,29 +841,7 @@ void LvglComponent::draw_scanout_(const lv_area_t *area, const uint8_t *src, uin
   }
 #endif
 
-  const auto *in = reinterpret_cast<const ScanoutPixel *>(src);
-  auto *out = reinterpret_cast<ScanoutPixel *>(fb);
-  const size_t stride = this->width_;
-  for (int32_t r = 0; r != ch; r++) {
-    const ScanoutPixel *row = in + static_cast<size_t>(sy + r) * src_w + sx;
-    switch (rotation) {
-      case display::DISPLAY_ROTATION_90_DEGREES:
-        for (int32_t c = 0; c != cw; c++)
-          out[static_cast<size_t>(y + c) * stride + x + ch - 1 - r] = row[c];
-        break;
-      case display::DISPLAY_ROTATION_180_DEGREES:
-        for (int32_t c = 0; c != cw; c++)
-          out[static_cast<size_t>(y + ch - 1 - r) * stride + x + cw - 1 - c] = row[c];
-        break;
-      case display::DISPLAY_ROTATION_270_DEGREES:
-        for (int32_t c = 0; c != cw; c++)
-          out[static_cast<size_t>(y + cw - 1 - c) * stride + x + r] = row[c];
-        break;
-      default:
-        std::memcpy(out + static_cast<size_t>(y + r) * stride + x, row, cw * SCANOUT_BPP);
-        break;
-    }
-  }
+  scanout_turn_px(pixel_bytes_, src, src_w, sx, sy, cw, ch, fb, this->width_, x, y, rotation);
   esp_cache_msync(fb + y * this->scanout_stride_, h * this->scanout_stride_,
                   ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 }
@@ -721,10 +875,10 @@ void LvglComponent::copy_front_(const lv_area_t *clip) {
       this->ppa_blit_(front, this->width_, this->height_, x, y, w, h, back, x, y, PPA_SRM_ROTATION_ANGLE_0))
     return;
 #endif
-  const size_t offset = x * SCANOUT_BPP;
+  const size_t offset = x * pixel_bytes_;
   for (int32_t r = 0; r != h; r++) {
     const size_t row = static_cast<size_t>(y + r) * this->scanout_stride_ + offset;
-    std::memcpy(back + row, front + row, w * SCANOUT_BPP);
+    std::memcpy(back + row, front + row, w * pixel_bytes_);
   }
   esp_cache_msync(back + y * this->scanout_stride_, h * this->scanout_stride_,
                   ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
@@ -742,7 +896,12 @@ void LvglComponent::scanout_sync_cb(lv_display_t *disp, const lv_area_t *area) {
   lv_display_sync_ready(disp);
 }
 
-size_t LvglComponent::capture_bpp() { return SCANOUT_BPP; }
+size_t LvglComponent::capture_bpp() { return pixel_bytes_; }
+#endif
+
+uint8_t LvglComponent::pixel_bytes_{LV_BUILD_PIXEL_BYTES};
+
+#ifdef USE_ESP32
 
 size_t LvglComponent::capture_bytes() const {
 #ifdef USE_ESP32_VARIANT_ESP32P4
@@ -751,7 +910,7 @@ size_t LvglComponent::capture_bytes() const {
   static constexpr size_t LINE = 64;
 #endif
   const size_t bytes = static_cast<size_t>(lv_display_get_horizontal_resolution(this->disp_)) *
-                       lv_display_get_vertical_resolution(this->disp_) * SCANOUT_BPP;
+                       lv_display_get_vertical_resolution(this->disp_) * pixel_bytes_;
   return (bytes + LINE - 1) / LINE * LINE;
 }
 
@@ -778,10 +937,10 @@ void LvglComponent::capture_area_(const lv_area_t *area, const uint8_t *src) {
     return;
   }
 #endif
-  const size_t stride = static_cast<size_t>(hor) * SCANOUT_BPP;
+  const size_t stride = static_cast<size_t>(hor) * pixel_bytes_;
   for (int32_t r = 0; r != ch; r++) {
-    std::memcpy(dst + static_cast<size_t>(clip.y1 + r) * stride + clip.x1 * SCANOUT_BPP,
-                src + (static_cast<size_t>(sy + r) * src_w + sx) * SCANOUT_BPP, cw * SCANOUT_BPP);
+    std::memcpy(dst + static_cast<size_t>(clip.y1 + r) * stride + clip.x1 * pixel_bytes_,
+                src + (static_cast<size_t>(sy + r) * src_w + sx) * pixel_bytes_, cw * pixel_bytes_);
   }
   esp_cache_msync(dst + clip.y1 * stride, ch * stride, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
   this->frame_capture_->capture_area(clip);
@@ -812,28 +971,13 @@ bool LvglComponent::copy_shown(uint8_t *dst) {
   }
 #endif
   // LVGL pixel (lx, ly) is where draw_scanout_() put it on the panel.
-  const auto *in = reinterpret_cast<const ScanoutPixel *>(front);
-  auto *out = reinterpret_cast<ScanoutPixel *>(dst);
   const size_t panel = this->width_;
-  for (int32_t ly = 0; ly != ver; ly++) {
-    ScanoutPixel *row = out + static_cast<size_t>(ly) * hor;
-    switch (rotation) {
-      case display::DISPLAY_ROTATION_90_DEGREES:
-        for (int32_t lx = 0; lx != hor; lx++)
-          row[lx] = in[static_cast<size_t>(lx) * panel + this->width_ - 1 - ly];
-        break;
-      case display::DISPLAY_ROTATION_180_DEGREES:
-        for (int32_t lx = 0; lx != hor; lx++)
-          row[lx] = in[static_cast<size_t>(this->height_ - 1 - ly) * panel + this->width_ - 1 - lx];
-        break;
-      case display::DISPLAY_ROTATION_270_DEGREES:
-        for (int32_t lx = 0; lx != hor; lx++)
-          row[lx] = in[static_cast<size_t>(this->height_ - 1 - lx) * panel + ly];
-        break;
-      default:
-        std::memcpy(row, in + static_cast<size_t>(ly) * panel, hor * SCANOUT_BPP);
-        break;
-    }
+  if (pixel_bytes_ == 3) {
+    scanout_unturn<3>(front, dst, hor, ver, panel, this->width_, this->height_, rotation);
+  } else if (pixel_bytes_ == 2) {
+    scanout_unturn<2>(front, dst, hor, ver, panel, this->width_, this->height_, rotation);
+  } else {
+    scanout_unturn<1>(front, dst, hor, ver, panel, this->width_, this->height_, rotation);
   }
   esp_cache_msync(dst, this->capture_bytes(), ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
   return true;
@@ -863,13 +1007,8 @@ bool LvglComponent::ppa_blit_to_(const uint8_t *src, uint16_t src_w, uint16_t sr
   cfg.out.pic_h = dst_h;
   cfg.out.block_offset_x = dx;
   cfg.out.block_offset_y = dy;
-#if LV_COLOR_DEPTH == 16
-  cfg.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-  cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-#elif LV_COLOR_DEPTH == 32
-  cfg.in.srm_cm = PPA_SRM_COLOR_MODE_RGB888;
-  cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB888;
-#endif
+  cfg.in.srm_cm = pixel_bytes_ == 3 ? PPA_SRM_COLOR_MODE_RGB888 : PPA_SRM_COLOR_MODE_RGB565;
+  cfg.out.srm_cm = cfg.in.srm_cm;
   cfg.rotation_angle = angle;
   cfg.scale_x = 1.0f;
   cfg.scale_y = 1.0f;
@@ -916,14 +1055,39 @@ void LvglComponent::panel_to_area_(int32_t x, int32_t y, int32_t w, int32_t h, l
 
 /* ---------------- camera layer ---------------- */
 
+static constexpr int32_t CAM_PPA_PIC_W_MAX = 16383;
+
 bool LvglComponent::scanout_layer_start(lv_obj_t *marker) {
   if (marker == nullptr || this->scanout_[0] == nullptr || !this->scanout_ppa_ || this->ppa_client_ == nullptr)
     return false;
+  if (this->cam_ppa_ == nullptr) {
+    ppa_client_config_t client{};
+    client.oper_type = PPA_OPERATION_SRM;
+    client.max_pending_trans_num = 1;
+    ppa_event_callbacks_t callbacks{};
+    callbacks.on_trans_done = &LvglComponent::cam_drawn_cb_;
+    if (ppa_register_client(&client, &this->cam_ppa_) != ESP_OK) {
+      this->cam_ppa_ = nullptr;
+      return false;
+    }
+    if (ppa_client_register_event_callbacks(this->cam_ppa_, &callbacks) != ESP_OK) {
+      ppa_unregister_client(this->cam_ppa_);
+      this->cam_ppa_ = nullptr;
+      return false;
+    }
+  }
   if (this->cam_marker_ != nullptr && this->cam_marker_ != marker)
     this->scanout_layer_stop();
   this->cam_marker_ = marker;
   this->cam_shown_ = false;
   this->cam_layer_reset_();
+  note_registration(
+      [](void *target, void *, void *marker) {
+        auto *self = static_cast<LvglComponent *>(target);
+        if (self->cam_marker_ == marker)
+          self->scanout_layer_stop();
+      },
+      this, __builtin_return_address(0), marker);
   return true;
 }
 
@@ -937,18 +1101,66 @@ void LvglComponent::scanout_layer_stop() {
 }
 
 bool LvglComponent::scanout_layer_frame(const void *data, uint16_t pic_w, uint16_t pic_h, uint16_t w, uint16_t h,
-                                       ppa_srm_color_mode_t cm, std::function<void()> &&done) {
+                                       ppa_srm_color_mode_t cm, std::function<void()> &&done, bool turned) {
   if (this->cam_marker_ == nullptr || !this->cam_shown_ || this->paused_ || data == nullptr || w == 0 || h == 0 ||
       w > pic_w || h > pic_h)
     return false;
-  this->scanout_layer_drop();  // an older one not drawn yet: the newer one instead
-  this->cam_frame_ = CamFrame{data, pic_w, pic_h, w, h, cm};
+  this->cam_pending_drop_();
+  this->cam_frame_ = CamFrame{data, pic_w, pic_h, w, h, cm, turned};
   this->cam_done_ = std::move(done);
   this->cam_pending_ = true;
   return true;
 }
 
+bool LvglComponent::cam_drawn_cb_(ppa_client_handle_t client, ppa_event_data_t *event, void *arg) {
+  auto *self = static_cast<LvglComponent *>(arg);
+  self->cam_drawn_.store(true);
+  self->enable_loop_soon_any_context();
+  return false;
+}
+
+bool LvglComponent::cam_draw_finish_(bool wait, bool present) {
+  if (!this->cam_drawing_)
+    return true;
+  while (!this->cam_drawn_.load()) {
+    if (!wait)
+      return false;
+    delay(1);
+  }
+  this->cam_drawing_ = false;
+  auto done = std::move(this->cam_draw_done_);
+  this->cam_draw_done_ = nullptr;
+  if (done)
+    done();
+  if (!present) {
+    this->cam_seq_[this->scanout_back_] = 0;
+    return true;
+  }
+  this->cam_pic_ = this->cam_draw_pic_;
+  if (++this->cam_latest_ == 0)
+    this->cam_latest_ = 1;
+  this->cam_seq_[this->scanout_back_] = this->cam_latest_;
+  this->present_scanout_();
+  this->cam_ui_turn_ = true;
+  this->cam_frames_++;
+  const uint32_t elapsed = this->scanout_presented_ - this->cam_rate_since_;
+  if (this->cam_rate_since_ == 0) {
+    this->cam_rate_since_ = this->scanout_presented_;
+    this->cam_frames_ = 0;
+  } else if (elapsed >= 10000) {
+    ESP_LOGI(TAG, "Camera layer: %.1f pictures/s", this->cam_frames_ * 1000.0f / elapsed);
+    this->cam_rate_since_ = this->scanout_presented_;
+    this->cam_frames_ = 0;
+  }
+  return true;
+}
+
 void LvglComponent::scanout_layer_drop() {
+  this->cam_pending_drop_();
+  this->cam_draw_finish_(true, false);
+}
+
+void LvglComponent::cam_pending_drop_() {
   if (!this->cam_pending_)
     return;
   this->cam_pending_ = false;
@@ -999,17 +1211,24 @@ void LvglComponent::cam_layer_reset_() {
 void LvglComponent::cam_layer_service_() {
   const bool shown = this->cam_layer_shown_();
   if (shown != this->cam_shown_) {
+    this->cam_draw_finish_(true, false);
     this->cam_shown_ = shown;
     this->cam_layer_reset_();
   }
-  if (!this->cam_pending_)
+  if (!this->cam_draw_finish_(false, true) || !this->cam_pending_)
     return;
   if (!shown) {
     this->scanout_layer_drop();
     return;
   }
-  if (!this->scanout_wait_)
-    this->cam_layer_draw_();  // else after the flip, a later pass
+  if (this->scanout_wait_)
+    return;
+  bool ui_waits = this->cam_ui_turn_ && this->disp_->inv_p != 0;
+#ifdef USE_LVGL_CONFIG_CACHE
+  ui_waits = ui_waits && !this->config_held_;
+#endif
+  if (!ui_waits)
+    this->cam_layer_draw_();
 }
 
 void LvglComponent::cam_layer_draw_() {
@@ -1024,17 +1243,26 @@ void LvglComponent::cam_layer_draw_() {
     this->cam_layer_reset_();  // moved or resized (full screen): LVGL draws it black, then the pictures
     this->cam_box_ = box;
   }
-  // The frame as it comes, in the panel's own orientation (the camera is mounted to match): 1:1, never scaled or
-  // turned (the device does not resize at runtime). Centred in the box's panel rectangle, cut to it when larger.
   int32_t bx, by, bw, bh;
   this->scanout_rect_(&box, bx, by, bw, bh);
-  const int32_t step = std::max<int32_t>(1, std::min<int32_t>(16, std::min<int32_t>(bw * 16 / f.w, bh * 16 / f.h)));
-  const bool scaled = step < 16;
-  const int32_t ow =
-      (scaled ? f.w * step / 16 : std::min<int32_t>(f.w, bw)) & ~1;  // even: a YUV422 frame is cut between pixel pairs
-  const int32_t oh = scaled ? f.h * step / 16 : std::min<int32_t>(f.h, bh);
-  const int32_t sx = scaled ? 0 : ((f.w - ow) / 2) & ~1;
-  const int32_t sy = scaled ? 0 : (f.h - oh) / 2;
+  const auto rotation = f.turned && this->rotation_type_ == ROTATION_SOFTWARE ? this->rotation_
+                                                                              : display::DISPLAY_ROTATION_0_DEGREES;
+  const bool side = rotation == display::DISPLAY_ROTATION_90_DEGREES || rotation == display::DISPLAY_ROTATION_270_DEGREES;
+  const int32_t in_w = f.w & ~1;
+  const int32_t step = std::max<int32_t>(
+      1, std::min<int32_t>(16, std::min<int32_t>(bw * 16 / (side ? f.h : in_w), bh * 16 / (side ? in_w : f.h))));
+  int32_t skip = f.cm == PPA_SRM_COLOR_MODE_YUV420 ? 1 : 16 / step;
+  while (skip > 1 && f.pic_w * skip > CAM_PPA_PIC_W_MAX)
+    skip--;
+  const int32_t in_h = f.h / skip;
+  const int32_t shown_w = in_w * step / 16;
+  const int32_t shown_h = in_h * (step * skip) / 16;
+  const int32_t ow = side ? shown_h : shown_w;
+  const int32_t oh = side ? shown_w : shown_h;
+  if (ow <= 0 || oh <= 0 || ow > bw || oh > bh) {
+    this->cam_pending_drop_();
+    return;
+  }
   const int32_t x = bx + (bw - ow) / 2;
   const int32_t y = by + (bh - oh) / 2;
   lv_area_t pic;
@@ -1055,12 +1283,10 @@ void LvglComponent::cam_layer_draw_() {
 
   ppa_srm_oper_config_t cfg{};
   cfg.in.buffer = f.data;
-  cfg.in.pic_w = f.pic_w;
-  cfg.in.pic_h = f.pic_h;
-  cfg.in.block_w = scaled ? f.w & ~1 : ow;
-  cfg.in.block_h = scaled ? f.h : oh;
-  cfg.in.block_offset_x = sx;
-  cfg.in.block_offset_y = sy;
+  cfg.in.pic_w = f.pic_w * skip;
+  cfg.in.pic_h = f.pic_h / skip;
+  cfg.in.block_w = in_w;
+  cfg.in.block_h = in_h;
   cfg.in.srm_cm = f.cm;
   cfg.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
   cfg.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
@@ -1070,39 +1296,29 @@ void LvglComponent::cam_layer_draw_() {
   cfg.out.pic_h = this->height_;
   cfg.out.block_offset_x = x;
   cfg.out.block_offset_y = y;
-#if LV_COLOR_DEPTH == 16
-  cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-#elif LV_COLOR_DEPTH == 32
-  cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB888;
-#endif
-  // A copy (and a YUV conversion): no scaling, no rotation
+  cfg.out.srm_cm = pixel_bytes_ == 3 ? PPA_SRM_COLOR_MODE_RGB888 : PPA_SRM_COLOR_MODE_RGB565;
   cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
-  cfg.scale_x = static_cast<float>(step) / 16.0f;
-  cfg.scale_y = static_cast<float>(step) / 16.0f;
-  cfg.mode = PPA_TRANS_MODE_BLOCKING;
-  const bool ok = ppa_do_scale_rotate_mirror(this->ppa_client_, &cfg) == ESP_OK;
-  this->scanout_layer_drop();  // read: the camera's buffer goes back
-  if (!ok)
-    return;
-  this->cam_pic_ = pic;
-  if (++this->cam_latest_ == 0)
-    this->cam_latest_ = 1;
-  this->cam_seq_[this->scanout_back_] = this->cam_latest_;
-  this->displays_[0]->present_scanout_buffer(back);
-  this->scanout_back_ ^= 1;
-  this->scanout_wait_ = true;
-  this->scanout_presented_ = millis();
-  // The pictures' rate: one line per 10 s while they come (counted per picture, nothing runs between them)
-  this->cam_frames_++;
-  const uint32_t elapsed = this->scanout_presented_ - this->cam_rate_since_;
-  if (this->cam_rate_since_ == 0) {
-    this->cam_rate_since_ = this->scanout_presented_;
-    this->cam_frames_ = 0;
-  } else if (elapsed >= 10000) {
-    ESP_LOGI(TAG, "Camera layer: %.1f pictures/s", this->cam_frames_ * 1000.0f / elapsed);
-    this->cam_rate_since_ = this->scanout_presented_;
-    this->cam_frames_ = 0;
+  if (rotation == display::DISPLAY_ROTATION_90_DEGREES) {
+    cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_270;
+  } else if (rotation == display::DISPLAY_ROTATION_180_DEGREES) {
+    cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_180;
+  } else if (rotation == display::DISPLAY_ROTATION_270_DEGREES) {
+    cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_90;
   }
+  cfg.scale_x = static_cast<float>(step) / 16.0f;
+  cfg.scale_y = static_cast<float>(step * skip) / 16.0f;
+  cfg.mode = PPA_TRANS_MODE_NON_BLOCKING;
+  cfg.user_data = this;
+  this->cam_drawn_.store(false);
+  if (ppa_do_scale_rotate_mirror(this->cam_ppa_, &cfg) != ESP_OK) {
+    this->cam_pending_drop_();
+    return;
+  }
+  this->cam_drawing_ = true;
+  this->cam_pending_ = false;
+  this->cam_draw_done_ = std::move(this->cam_done_);
+  this->cam_done_ = nullptr;
+  this->cam_draw_pic_ = pic;
 }
 
 // LVGL presents its buffer (last flush): an older picture in it gets the newest one from the shown buffer
@@ -1262,29 +1478,7 @@ void LvglComponent::vc_overlay_draw_(const lv_area_t *area, const uint8_t *src) 
     return;
   const auto rotation =
       this->rotation_type_ == ROTATION_SOFTWARE ? this->rotation_ : display::DISPLAY_ROTATION_0_DEGREES;
-  const auto *in = reinterpret_cast<const ScanoutPixel *>(src);
-  auto *out = reinterpret_cast<ScanoutPixel *>(this->vc_over_buf_);
-  const size_t stride = this->width_;
-  for (int32_t r = 0; r != ch; r++) {
-    const ScanoutPixel *row = in + static_cast<size_t>(sy + r) * src_w + sx;
-    switch (rotation) {
-      case display::DISPLAY_ROTATION_90_DEGREES:
-        for (int32_t c = 0; c != cw; c++)
-          out[static_cast<size_t>(y + c) * stride + x + ch - 1 - r] = row[c];
-        break;
-      case display::DISPLAY_ROTATION_180_DEGREES:
-        for (int32_t c = 0; c != cw; c++)
-          out[static_cast<size_t>(y + ch - 1 - r) * stride + x + cw - 1 - c] = row[c];
-        break;
-      case display::DISPLAY_ROTATION_270_DEGREES:
-        for (int32_t c = 0; c != cw; c++)
-          out[static_cast<size_t>(y + cw - 1 - c) * stride + x + r] = row[c];
-        break;
-      default:
-        std::memcpy(out + static_cast<size_t>(y + r) * stride + x, row, cw * SCANOUT_BPP);
-        break;
-    }
-  }
+  scanout_turn_px(pixel_bytes_, src, src_w, sx, sy, cw, ch, this->vc_over_buf_, this->width_, x, y, rotation);
   this->vc_over_ready_ = true;
 }
 
@@ -1355,7 +1549,7 @@ void LvglComponent::vc_service_() {
     if (!shown) {
       if (this->vc_state_.compare_exchange_strong(state, VC_REFUSED))
         xTaskNotifyGive(this->vc_waiter_);
-    } else if (!this->scanout_wait_) {
+    } else if (!this->scanout_wait_ && !this->cam_drawing_) {
       if (!this->vc_ui_back_) {
         lv_ll_t *areas = &this->disp_->sync_areas;
         for (auto *area = static_cast<lv_area_t *>(lv_ll_get_head(areas)); area != nullptr;
@@ -1368,7 +1562,7 @@ void LvglComponent::vc_service_() {
       this->vc_target_.rows = this->scanout_[this->scanout_back_] + static_cast<size_t>(y) * this->scanout_stride_;
       this->vc_target_.width = static_cast<uint16_t>(w);
       this->vc_target_.height = static_cast<uint16_t>(h);
-      this->vc_target_.bpp = SCANOUT_BPP;
+      this->vc_target_.bpp = pixel_bytes_;
       this->vc_target_.index = this->scanout_back_;
       this->vc_target_.layout = this->vc_layout_;
       if (this->vc_state_.compare_exchange_strong(state, VC_GRANTED))
@@ -1386,7 +1580,7 @@ void LvglComponent::vc_service_() {
   }
   if (this->vc_close_.exchange(false) && shown)
     this->vc_resync_ = true;
-  if (this->vc_resync_ && shown && !this->scanout_wait_) {
+  if (this->vc_resync_ && shown && !this->scanout_wait_ && !this->cam_drawing_) {
     this->copy_front_(&this->vc_rows_);
     this->vc_resync_ = false;
   }
@@ -1434,6 +1628,7 @@ void LvglComponent::flush_cb_(lv_display_t *disp_drv, const lv_area_t *area, uin
 #endif
       if (lv_display_flush_is_last(disp_drv)) {
 #ifdef USE_ESP32_VARIANT_ESP32P4
+        this->cam_ui_turn_ = false;
         if (this->vc_fed_.load() && this->vc_shown_.load()) {
           this->vc_ui_back_ = true;
         } else
@@ -1453,7 +1648,6 @@ void LvglComponent::flush_cb_(lv_display_t *disp_drv, const lv_area_t *area, uin
   lv_display_flush_ready(disp_drv);
 }
 
-#ifdef USE_LVGL_IDLE_TRIGGER
 bool IdleDetector::check(LvglComponent *parent, uint32_t timeout) {
   uint32_t idle_time = parent->get_idle_time();
   if (!this->is_idle_ && idle_time > timeout) {
@@ -1464,7 +1658,6 @@ bool IdleDetector::check(LvglComponent *parent, uint32_t timeout) {
     this->is_idle_ = false;
   return false;
 }
-#endif
 
 #ifdef USE_LVGL_TOUCHSCREEN
 LVTouchListener::LVTouchListener(uint16_t long_press_time, uint16_t long_press_repeat_time, LvglComponent *parent) {
@@ -1492,6 +1685,14 @@ void LVTouchListener::update(const touchscreen::TouchPoints_t &tpoints) {
   this->touch_pressed_ = !this->parent_->is_paused() && !tpoints.empty();
   if (this->touch_pressed_)
     this->touch_point_ = tpoints[0];
+}
+
+void LVTouchListener::release() {
+  this->touch_pressed_ = false;
+  this->parent_->maybe_wakeup();
+#ifdef USE_LVGL_HID
+  this->parent_->fire_paused_enter();
+#endif
 }
 #endif  // USE_LVGL_TOUCHSCREEN
 
@@ -1685,7 +1886,7 @@ static bool uses_key(lv_obj_t *obj, uint32_t key) {
 
 LVHIDKeypadListener::LVHIDKeypadListener(hid::HIDInput *input, KeyBindings *bindings, uint16_t long_press_time,
                                          uint16_t long_press_repeat_time)
-    : bindings_(bindings) {
+    : bindings_(bindings), long_press_time_(long_press_time), repeat_time_(long_press_repeat_time) {
   this->drv_ = lv_indev_create();
   lv_indev_set_type(this->drv_, LV_INDEV_TYPE_KEYPAD);
   lv_indev_set_long_press_time(this->drv_, long_press_time);
@@ -1696,10 +1897,18 @@ LVHIDKeypadListener::LVHIDKeypadListener(hid::HIDInput *input, KeyBindings *bind
   });
   if (input == nullptr)
     return;
+  this->input_ = input;
   input->add_on_key_event_callback([this, input](uint16_t page, uint16_t usage, bool pressed) {
     LvglComponent::KeyTap *tap = this->parent_ != nullptr ? this->parent_->get_key_tap() : nullptr;
     if (tap != nullptr && tap->key_tap(input->key_source(), input->key_source_label(), page, usage, pressed))
       return;
+    if (page == hid::PAGE_BUTTON && usage >= 1 && usage <= 8) {
+      const auto bit = static_cast<uint8_t>(1u << (usage - 1));
+      if (pressed ? (input->get_pointer_buttons() & bit) != 0 : (this->pointer_keys_ & bit) != 0) {
+        this->pointer_keys_ = pressed ? (this->pointer_keys_ | bit) : (this->pointer_keys_ & ~bit);
+        return;
+      }
+    }
     const bool keyboard = page == hid::PAGE_KEYBOARD;
     this->push_(static_cast<uint32_t>(page) << 16 | usage, KeyBindings::modifiers_of(input->get_modifiers()),
                 pressed ? KEY_PRESS : KEY_RELEASE, keyboard ? input->layout_char(usage) : 0,
@@ -1744,7 +1953,26 @@ bool LVHIDKeypadListener::push_(uint32_t code, uint8_t mods, EventKind kind, uin
   return true;
 }
 
+void LVHIDKeypadListener::repeat_start_(uint32_t code, int action) {
+  if (!this->bindings_->repeats(action))
+    return;
+  this->repeat_code_ = code;
+  this->repeat_action_ = action;
+  this->repeat_at_ = millis() + this->long_press_time_;
+}
+
+void LVHIDKeypadListener::repeat_run_() {
+  if (this->repeat_code_ == 0)
+    return;
+  const uint32_t now = millis();
+  if (static_cast<int32_t>(now - this->repeat_at_) < 0)
+    return;
+  this->repeat_at_ = now + this->repeat_time_;
+  this->bindings_->fire(this->repeat_action_);
+}
+
 void LVHIDKeypadListener::read_(lv_indev_data_t *data) {
+  this->repeat_run_();
   if (this->release_next_) {
     this->release_next_ = false;
     this->pressed_ = false;
@@ -1790,6 +2018,8 @@ void LVHIDKeypadListener::read_(lv_indev_data_t *data) {
         this->pressed_ = true;
         break;
       }
+      if (event.code == this->repeat_code_)
+        this->repeat_code_ = 0;
       if (this->bindings_->take_learned_release(event.code >> 16, event.code & 0xFFFF))
         continue;
       if (LVHIDPointerListener *pointer = this->parent_->get_key_pointer())
@@ -1814,6 +2044,7 @@ void LVHIDKeypadListener::read_(lv_indev_data_t *data) {
 }
 
 void LVHIDKeypadListener::run_paused() {
+  this->repeat_run_();
   LvglComponent::PausedInput *taker = this->parent_->get_paused_input();
   uint8_t head = this->head_.load(std::memory_order_relaxed);
   while (head != this->tail_.load(std::memory_order_acquire)) {
@@ -1828,6 +2059,8 @@ void LVHIDKeypadListener::run_paused() {
     const uint16_t usage = event.code & 0xFFFF;
     this->track_(event.code, event.kind == KEY_PRESS);
     if (event.kind == KEY_RELEASE) {
+      if (event.code == this->repeat_code_)
+        this->repeat_code_ = 0;
       if (this->bindings_->take_learned_release(page, usage))
         continue;
       for (Held &held : this->held_) {
@@ -1846,12 +2079,19 @@ void LVHIDKeypadListener::run_paused() {
     if (this->bindings_->take_learned(page, usage, event.mods))
       continue;
     const int combo = this->bindings_->resolve_combo(page, usage, this->down_, this->down_count_);
-    const int action = combo >= 0 ? combo : this->bindings_->resolve(page, usage, event.mods);
+    int action = combo >= 0 ? combo : this->bindings_->resolve(page, usage, event.mods);
+    if (action < 0 && page == hid::PAGE_BUTTON)
+      action = this->pad_action_(usage);
+    if (action == PAD_SWITCH_ACTION) {
+      this->pad_volume_ = !this->pad_volume_;
+      continue;
+    }
     if (taker != nullptr &&
         taker->paused_key(page, usage, event.mods, true, action, event.layout_char, event.level3, event.source) &&
         action < KeyBindings::BUILTIN_COUNT)
       continue;
     this->bindings_->fire(action);
+    this->repeat_start_(event.code, action);
   }
 }
 
@@ -1883,7 +2123,13 @@ uint32_t LVHIDKeypadListener::press_(uint16_t page, uint16_t usage, uint8_t mods
   }
   if (is_textarea(focused) && types_text(page, usage, mods))
     return 0;
-  const int action = this->bindings_->resolve(page, usage, mods);
+  int action = this->bindings_->resolve(page, usage, mods);
+  if (action < 0 && page == hid::PAGE_BUTTON)
+    action = this->pad_action_(usage);
+  if (action == PAD_SWITCH_ACTION) {
+    this->pad_volume_ = !this->pad_volume_;
+    return 0;
+  }
   if (action < 0)
     return 0;
   LVHIDPointerListener *pointer = this->parent_->get_key_pointer();
@@ -1897,7 +2143,75 @@ uint32_t LVHIDKeypadListener::press_(uint16_t page, uint16_t usage, uint8_t mods
   }
   const uint32_t key = action < KeyBindings::BUILTIN_COUNT ? this->builtin_(action, focused) : 0;
   this->bindings_->fire(action);
+  this->repeat_start_(static_cast<uint32_t>(page) << 16 | usage, action);
   return key;
+}
+
+void LVHIDKeypadListener::pad_place_(uint32_t mask) {
+  this->pad_mask_ = mask;
+  for (uint8_t &role : this->pad_roles_)
+    role = PAD_ROLE_NONE;
+  uint32_t free = mask & ((1u << hid::PAD_BUTTON_COUNT) - 1) & ~static_cast<uint32_t>(hid::PAD_TOUCHPAD);
+  auto take = [&free](uint32_t natural) -> int {
+    const uint32_t bit = (free & natural) != 0 ? natural : (free & (~free + 1));
+    if (bit == 0)
+      return -1;
+    free &= ~bit;
+    return __builtin_ctz(bit);
+  };
+  auto set = [this](int index, PadRole role) {
+    if (index >= 0)
+      this->pad_roles_[index] = role;
+  };
+  auto pair = [&free, &take, &set](uint32_t first, uint32_t second, PadRole first_role, PadRole second_role) {
+    if ((free & first) != 0 && (free & second) != 0) {
+      set(take(first), first_role);
+      set(take(second), second_role);
+      return true;
+    }
+    if (__builtin_popcount(free) < 2)
+      return false;
+    set(take(0), first_role);
+    set(take(0), second_role);
+    return true;
+  };
+  set(take(hid::PAD_SOUTH), PAD_ROLE_ENTER);
+  set(take(hid::PAD_EAST), PAD_ROLE_BACK);
+  set(take(hid::PAD_HOME), PAD_ROLE_HOME);
+  if (!pair(hid::PAD_L1, hid::PAD_R1, PAD_ROLE_PREV, PAD_ROLE_NEXT))
+    return;
+  if (!pair(hid::PAD_L2, hid::PAD_R2, PAD_ROLE_VOLUME_DOWN, PAD_ROLE_VOLUME_UP))
+    set(take(0), PAD_ROLE_SWITCH);
+}
+
+int LVHIDKeypadListener::pad_action_(uint16_t usage) {
+  if (this->input_ == nullptr || usage == 0 || usage > hid::PAD_BUTTON_COUNT)
+    return -1;
+  const uint32_t mask = this->input_->pad_buttons();
+  if (mask != this->pad_mask_)
+    this->pad_place_(mask);
+  switch (this->pad_roles_[usage - 1]) {
+    case PAD_ROLE_ENTER:
+      return KeyBindings::ACT_ENTER;
+    case PAD_ROLE_BACK:
+      return KeyBindings::ACT_BACK;
+    case PAD_ROLE_HOME: {
+      const int home = this->bindings_->find_action("home_page");
+      return home >= 0 ? home : KeyBindings::ACT_HOME;
+    }
+    case PAD_ROLE_PREV:
+      return this->bindings_->find_action(this->pad_volume_ ? "volume_down" : "previous_track");
+    case PAD_ROLE_NEXT:
+      return this->bindings_->find_action(this->pad_volume_ ? "volume_up" : "next_track");
+    case PAD_ROLE_VOLUME_DOWN:
+      return this->bindings_->find_action("volume_down");
+    case PAD_ROLE_VOLUME_UP:
+      return this->bindings_->find_action("volume_up");
+    case PAD_ROLE_SWITCH:
+      return PAD_SWITCH_ACTION;
+    default:
+      return -1;
+  }
 }
 
 uint32_t LVHIDKeypadListener::builtin_(int action, lv_obj_t *focused) {
@@ -2148,7 +2462,8 @@ LVHIDPointerListener::LVHIDPointerListener(hid::HIDInput *input, uint16_t long_p
         millis() - l->last_motion_ > l->hide_after_ && !lv_obj_is_hidden(l->cursor_))
       lv_obj_set_hidden(l->cursor_, true);
   });
-  this->add_input(input);
+  if (input != nullptr)
+    this->add_input(input);
 }
 
 void LVHIDPointerListener::add_input(hid::HIDInput *input) {
@@ -2163,6 +2478,89 @@ void LVHIDPointerListener::add_pad_touch_input(hid::HIDInput *input) {
       [this](uint16_t page, uint16_t usage, int32_t value) { this->pad_control_(page, usage, value); });
   input->add_on_key_event_callback(
       [this](uint16_t page, uint16_t usage, bool down) { this->pad_key_(page, usage, down); });
+}
+
+LVHIDTouchListener::LVHIDTouchListener(hid::HIDInput *input, uint16_t long_press_time,
+                                       uint16_t long_press_repeat_time, LvglComponent *parent) {
+  this->set_parent(parent);
+  this->drv_ = lv_indev_create();
+  lv_indev_set_type(this->drv_, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_disp(this->drv_, parent->get_disp());
+  lv_indev_set_long_press_time(this->drv_, long_press_time);
+  lv_indev_set_long_press_repeat_time(this->drv_, long_press_repeat_time);
+  lv_indev_set_user_data(this->drv_, this);
+  lv_indev_set_read_cb(this->drv_, [](lv_indev_t *d, lv_indev_data_t *data) {
+    auto *l = static_cast<LVHIDTouchListener *>(lv_indev_get_user_data(d));
+    if (l->pressed_) {
+      data->point.x = l->x_;
+      data->point.y = l->y_;
+      l->parent_->rotate_coordinates(data->point.x, data->point.y);
+      data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+      data->state = LV_INDEV_STATE_RELEASED;
+    }
+  });
+  input->add_on_touch_callback([this](const hid::TouchContact *contacts, uint8_t count) {
+    if (count != 0) {
+      this->pressed_ = !this->parent_->is_paused();
+      this->x_ = contacts[0].x;
+      this->y_ = contacts[0].y;
+      return;
+    }
+    this->pressed_ = false;
+    this->parent_->maybe_wakeup();
+    this->parent_->fire_paused_enter();
+  });
+}
+
+void LvglComponent::fire_paused_enter() {
+  if (this->paused_ && this->paused_input_ == nullptr && this->key_bindings_ != nullptr)
+    this->key_bindings_->fire(KeyBindings::ACT_ENTER);
+}
+
+void LvglComponent::follow_hid_inputs(KeyBindings *bindings, LVHIDPointerListener *pointer, lv_group_t *group,
+                                      uint16_t long_press_time, uint16_t long_press_repeat_time) {
+  this->key_bindings_ = bindings;
+  auto follow = [this, bindings, pointer, group, long_press_time, long_press_repeat_time](hid::HIDInput *input,
+                                                                                          bool added) {
+    if (added && (input->get_device_kinds() & hid::HID_DEVICE_TOUCHSCREEN) != 0) {
+      this->followed_touches_.emplace_back(
+          input, new LVHIDTouchListener(input, long_press_time, long_press_repeat_time, this));
+      return;
+    }
+    if (!added) {
+      for (auto it = this->followed_touches_.begin(); it != this->followed_touches_.end(); ++it) {
+        if (it->first != input)
+          continue;
+        lv_indev_delete(it->second->get_drv());
+        delete it->second;
+        this->followed_touches_.erase(it);
+        return;
+      }
+    }
+    if (added) {
+      auto *keys = new LVHIDKeypadListener(input, bindings, long_press_time, long_press_repeat_time);
+      keys->set_parent(this);
+      this->add_hid_keypad(keys);
+      lv_indev_set_group(keys->get_drv(), group);
+      this->followed_inputs_.emplace_back(input, keys);
+      if (pointer != nullptr)
+        pointer->add_input(input);
+      return;
+    }
+    for (auto it = this->followed_inputs_.begin(); it != this->followed_inputs_.end(); ++it) {
+      if (it->first != input)
+        continue;
+      this->remove_hid_keypad(it->second);
+      lv_indev_delete(it->second->get_drv());
+      delete it->second;
+      this->followed_inputs_.erase(it);
+      return;
+    }
+  };
+  for (hid::HIDInput *input : hid::registered_inputs())
+    follow(input, true);
+  hid::add_on_inputs_callback(follow);
 }
 
 void LVHIDPointerListener::pad_reset_() {
@@ -2474,13 +2872,30 @@ void LVHIDPointerListener::long_press_here() {
   }
 }
 
+void LVHIDPointerListener::call_buttons_(uint8_t buttons, uint8_t changed) {
+  const uint8_t second = this->left_handed_ ? 0x01 : 0x02;
+  if (changed & second)
+    this->button_cb_.call(2, (buttons & second) != 0);
+  for (uint8_t bit = 2; bit < 5; bit++) {
+    if (changed & (1u << bit))
+      this->button_cb_.call(bit + 1, ((buttons >> bit) & 1) != 0);
+  }
+}
+
 void LVHIDPointerListener::move_(int16_t dx, int16_t dy, int16_t wheel, int16_t pan, uint8_t buttons) {
   if (this->parent_->is_paused()) {
+    const uint8_t changed = buttons ^ this->last_buttons_;
+    this->last_buttons_ = buttons;
     LvglComponent::PausedInput *taker = this->parent_->get_paused_input();
     if (taker != nullptr && taker->paused_pointer(dx, dy, wheel, buttons))
       return;
     if (buttons == 0)
       this->parent_->maybe_wakeup();
+    const uint8_t primary = this->left_handed_ ? 0x02 : 0x01;
+    if ((changed & primary) && !(buttons & primary))
+      this->parent_->fire_paused_enter();
+    if (this->parent_->is_paused())
+      this->call_buttons_(buttons, changed);
     return;
   }
   this->last_motion_ = millis();
@@ -2501,18 +2916,11 @@ void LVHIDPointerListener::move_(int16_t dx, int16_t dy, int16_t wheel, int16_t 
   this->x_ = std::clamp<int32_t>(this->x_ + mx, 0, lv_display_get_horizontal_resolution(disp) - 1);
   this->y_ = std::clamp<int32_t>(this->y_ + my, 0, lv_display_get_vertical_resolution(disp) - 1);
   const uint8_t primary = this->left_handed_ ? 0x02 : 0x01;
-  const uint8_t second = this->left_handed_ ? 0x01 : 0x02;
-  this->pressed_ = (buttons & primary) != 0;
-  if (this->pressed_)
-    this->press_unread_ = true;
   const uint8_t changed = buttons ^ this->last_buttons_;
+  if ((changed & primary) && (buttons & primary))
+    this->press_unread_ = true;
   this->last_buttons_ = buttons;
-  if (changed & second)
-    this->button_cb_.call(2, (buttons & second) != 0);
-  for (uint8_t bit = 2; bit < 5; bit++) {  // middle, side 4, side 5
-    if (changed & (1u << bit))
-      this->button_cb_.call(bit + 1, ((buttons >> bit) & 1) != 0);
-  }
+  this->call_buttons_(buttons, changed);
   if (wheel == 0 && pan == 0)
     return;
   if (this->reverse_wheel_)
@@ -2835,10 +3243,8 @@ void LvKeyboardType::set_obj(lv_obj_t *lv_obj) {
 #endif  // USE_LVGL_KEYBOARD
 
 void LvglComponent::draw_end_() {
-#ifdef USE_LVGL_DRAW_END_TRIGGER
   if (this->draw_end_callback_ != nullptr)
     this->draw_end_callback_();
-#endif
   this->draw_end_callbacks_.call();
   // Only reachable once the display is idle again: while busy, the display's refr_timer_ is
   // paused (see loop()), so LVGL never renders/flushes and this event never fires.
@@ -2919,6 +3325,17 @@ LvglComponent::LvglComponent(std::vector<display::Display *> displays, float buf
       update_when_display_idle_(update_when_display_idle),
       rotation_type_(rotation_type) {
   this->disp_ = lv_display_create(240, 240);
+  if (this->displays_.empty() || this->displays_[0]->get_native_width() <= 0)
+    return;
+  auto *display = this->displays_[0];
+  int32_t width = display->get_native_width();
+  int32_t height = display->get_native_height();
+  display::DisplayRotation rotation = this->rotation_;
+  if (auto *client = display->get_display_client(); client != nullptr && this->rotation_type_ != ROTATION_UNUSED)
+    rotation = static_cast<display::DisplayRotation>(client->get_view_rotation());
+  if (rotation == display::DISPLAY_ROTATION_90_DEGREES || rotation == display::DISPLAY_ROTATION_270_DEGREES)
+    std::swap(width, height);
+  lv_display_set_resolution(this->disp_, width, height);
 }
 
 void LvglComponent::set_resolution_() const {
@@ -2937,7 +3354,6 @@ void LvglComponent::set_resolution_() const {
   lv_display_set_resolution(this->disp_, width, height);
 }
 
-#ifdef USE_LVGL_ORIENTATION_TRIGGER
 void LvglComponent::update_orientation_() {
   // A square display is treated as landscape.
   auto orientation = this->get_width() >= this->get_height() ? Orientation::LANDSCAPE : Orientation::PORTRAIT;
@@ -2948,32 +3364,242 @@ void LvglComponent::update_orientation_() {
   if (callback != nullptr)
     callback();
 }
-#endif
 
 static LvglComponent *stop_guard = nullptr;
 static bool lvgl_blocks_package_stop() { return stop_guard != nullptr && stop_guard->is_paused(); }
 
+#ifdef USE_LVGL_CONFIG_CACHE
+struct ConfigHeader {
+  uint32_t magic;
+  uint32_t fingerprint;
+  uint32_t screens;
+  uint32_t crc;
+};
+
+struct ConfigRecord {
+  lv_area_t coords;
+  int32_t scroll_x;
+  int32_t scroll_y;
+  int32_t ext_draw_size;
+  uint32_t text;
+  uint32_t hidden;
+};
+
+static constexpr uint32_t CONFIG_MAGIC = 0x4C564347;
+
+template<typename F> static void walk_object(lv_obj_t *obj, F &visit) {
+  visit(obj);
+  const uint32_t count = lv_obj_get_child_count(obj);
+  for (uint32_t i = 0; i < count; i++)
+    walk_object(obj->spec_attr->children[i], visit);
+}
+
+template<typename F> static void walk_display(lv_display_t *disp, F &&visit) {
+  for (uint32_t i = 0; i < disp->screen_cnt; i++)
+    walk_object(disp->screens[i], visit);
+}
+
+static uint32_t config_text_hash(lv_obj_t *obj) {
+#if LV_USE_LABEL
+  if (lv_obj_check_type(obj, &lv_label_class)) {
+    const char *text = lv_label_get_text(obj);
+    if (text != nullptr)
+      return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(text), strlen(text));
+  }
+#endif
+  return 0;
+}
+
+uint32_t LvglComponent::config_fingerprint(uint32_t seed, const void *data, size_t len) {
+  return esp_rom_crc32_le(seed, static_cast<const uint8_t *>(data), len);
+}
+
+size_t LvglComponent::config_state_size() {
+  size_t count = 0;
+  walk_display(this->disp_, [&count](lv_obj_t *) { count++; });
+  return sizeof(ConfigHeader) + this->disp_->screen_cnt * sizeof(uint32_t) + count * sizeof(ConfigRecord);
+}
+
+static uint32_t config_tree_size(lv_obj_t *root) {
+  uint32_t count = 0;
+  auto visit = [&count](lv_obj_t *) { count++; };
+  walk_object(root, visit);
+  return count;
+}
+
+template<typename F> static void config_for_each_screen(lv_display_t *disp, const uint8_t *body, F &&visit) {
+  const uint8_t *cursor = body;
+  for (uint32_t s = 0; s < disp->screen_cnt; s++) {
+    const uint32_t stored = *reinterpret_cast<const uint32_t *>(cursor);
+    cursor += sizeof(uint32_t);
+    visit(disp->screens[s], reinterpret_cast<const ConfigRecord *>(cursor), stored,
+          stored == config_tree_size(disp->screens[s]));
+    cursor += stored * sizeof(ConfigRecord);
+  }
+}
+
+void LvglComponent::config_state_save(uint8_t *out, size_t size, uint32_t fingerprint) {
+  for (uint32_t i = 0; i < this->disp_->screen_cnt; i++)
+    lv_obj_update_layout(this->disp_->screens[i]);
+  uint8_t *cursor = out + sizeof(ConfigHeader);
+  const uint8_t *const end = out + size;
+  for (uint32_t s = 0; s < this->disp_->screen_cnt; s++) {
+    auto *stored = reinterpret_cast<uint32_t *>(cursor);
+    cursor += sizeof(uint32_t);
+    uint32_t count = 0;
+    auto visit = [&](lv_obj_t *obj) {
+      if (cursor + sizeof(ConfigRecord) > end)
+        return;
+      auto &record = *reinterpret_cast<ConfigRecord *>(cursor);
+      record.coords = obj->coords;
+      record.scroll_x = obj->spec_attr != nullptr ? obj->spec_attr->scroll.x : 0;
+      record.scroll_y = obj->spec_attr != nullptr ? obj->spec_attr->scroll.y : 0;
+      record.ext_draw_size = obj->spec_attr != nullptr ? obj->spec_attr->ext_draw_size : 0;
+      record.text = config_text_hash(obj);
+      record.hidden = lv_obj_is_hidden(obj) ? 1 : 0;
+      cursor += sizeof(ConfigRecord);
+      count++;
+    };
+    walk_object(this->disp_->screens[s], visit);
+    *stored = count;
+  }
+  auto *header = reinterpret_cast<ConfigHeader *>(out);
+  header->magic = CONFIG_MAGIC;
+  header->fingerprint = fingerprint;
+  header->screens = this->disp_->screen_cnt;
+  header->crc = esp_rom_crc32_le(0, out + sizeof(ConfigHeader), size - sizeof(ConfigHeader));
+}
+
+bool LvglComponent::config_state_load(const uint8_t *data, size_t size, uint32_t fingerprint) {
+  if (data == nullptr || size < sizeof(ConfigHeader)) {
+    ESP_LOGI(TAG, "UI config: none stored");
+    return false;
+  }
+  const auto *header = reinterpret_cast<const ConfigHeader *>(data);
+  if (header->magic != CONFIG_MAGIC || header->fingerprint != fingerprint) {
+    ESP_LOGI(TAG, "UI config: changed, generating");
+    return false;
+  }
+  const uint8_t *const body = data + sizeof(ConfigHeader);
+  if (header->screens != this->disp_->screen_cnt ||
+      esp_rom_crc32_le(0, body, size - sizeof(ConfigHeader)) != header->crc) {
+    ESP_LOGW(TAG, "UI config: stored state does not fit, generating");
+    return false;
+  }
+  uint32_t loaded = 0;
+  uint32_t rebuilt = 0;
+  config_for_each_screen(this->disp_, body, [&](lv_obj_t *screen, const ConfigRecord *records, uint32_t, bool fits) {
+    if (!fits) {
+      rebuilt++;
+      return;
+    }
+    size_t index = 0;
+    auto restore = [&](lv_obj_t *obj) {
+      const ConfigRecord &record = records[index++];
+      obj->coords = record.coords;
+      if (obj->spec_attr == nullptr && (record.ext_draw_size != 0 || record.scroll_x != 0 || record.scroll_y != 0))
+        lv_obj_allocate_spec_attr(obj);
+      if (obj->spec_attr != nullptr) {
+        obj->spec_attr->ext_draw_size = record.ext_draw_size;
+        obj->spec_attr->scroll.x = record.scroll_x;
+        obj->spec_attr->scroll.y = record.scroll_y;
+      }
+      lv_obj_update_layer_type(obj);
+      lv_obj_update_blur_status(obj);
+    };
+    walk_object(screen, restore);
+    loaded += index;
+    auto changed = [](lv_obj_t *obj) { lv_obj_send_event(obj, LV_EVENT_STYLE_CHANGED, nullptr); };
+    walk_object(screen, changed);
+    index = 0;
+    auto settle = [&](lv_obj_t *obj) {
+      const ConfigRecord &record = records[index++];
+      obj->layout_inv = 0;
+      obj->scr_layout_inv = 0;
+      obj->readjust_scroll_after_layout = 0;
+      if (record.text != config_text_hash(obj))
+        lv_obj_mark_layout_as_dirty(obj);
+      if (record.hidden != (lv_obj_is_hidden(obj) ? 1U : 0U)) {
+        lv_obj_mark_layout_as_dirty(obj);
+        lv_obj_t *parent = lv_obj_get_parent(obj);
+        if (parent != nullptr)
+          lv_obj_mark_layout_as_dirty(parent);
+      }
+    };
+    walk_object(screen, settle);
+  });
+  this->config_held_ = false;
+  lv_obj_enable_style_refresh(true);
+  if (rebuilt != 0) {
+    config_for_each_screen(this->disp_, body, [](lv_obj_t *screen, const ConfigRecord *, uint32_t, bool fits) {
+      if (fits)
+        return;
+      lv_obj_refresh_style(screen, LV_PART_ANY, LV_STYLE_PROP_ANY);
+      lv_obj_update_layout(screen);
+    });
+  }
+  ESP_LOGI(TAG, "UI config: loaded, %u objects, %u screens rebuilt", (unsigned) loaded, (unsigned) rebuilt);
+  return true;
+}
+
+static void clear_config_fingerprint(void *self, void *, void *) {
+  static_cast<LvglComponent *>(self)->config_fingerprint_fn_ = nullptr;
+}
+
+void LvglComponent::set_config_fingerprint(std::function<uint32_t()> &&fingerprint) {
+  this->config_fingerprint_fn_ = std::move(fingerprint);
+  note_registration(clear_config_fingerprint, this, nullptr, nullptr);
+}
+
+void LvglComponent::config_restore(const uint8_t *data, size_t size) {
+  this->config_generated_ = !this->config_state_load(data, size, this->config_fingerprint_now());
+  if (this->config_generated_)
+    this->config_state_generate();
+}
+
+void LvglComponent::config_state_generate() {
+  if (!this->config_held_ || this->disp_ == nullptr)
+    return;
+  this->config_held_ = false;
+  lv_obj_enable_style_refresh(true);
+  for (uint32_t i = 0; i < this->disp_->screen_cnt; i++)
+    lv_obj_update_layout(this->disp_->screens[i]);
+}
+#endif
+
+void LvglComponent::for_each_group_object(lv_group_t *group, void (*callback)(lv_obj_t *)) {
+  for (void *node = lv_ll_get_head(&group->obj_ll); node != nullptr; node = lv_ll_get_next(&group->obj_ll, node))
+    callback(*static_cast<lv_obj_t **>(node));
+}
+
 void LvglComponent::setup() {
   stop_guard = this;
   package_stop_blocked = lvgl_blocks_package_stop;
+#ifdef USE_IMAGE
+  image_track_changes();
+#endif
   auto *display = this->displays_[0];
   auto rounding = this->draw_rounding;
   this->width_ = display->get_native_width();
   this->height_ = display->get_native_height();
+  if (auto *client = display->get_display_client(); client != nullptr) {
+    if (this->rotation_type_ != ROTATION_UNUSED)
+      this->rotation_ = static_cast<display::DisplayRotation>(client->get_view_rotation());
+    if (client->get_color_bits() == 24) {
+      pixel_bytes_ = 3;
+    } else if (client->get_color_bits() == 16) {
+      pixel_bytes_ = 2;
+    }
+  }
   // cater for displays with dimensions that don't divide by the required rounding
   auto width = (this->width_ + rounding - 1) / rounding * rounding;
   auto height = (this->height_ + rounding - 1) / rounding * rounding;
   auto frac = this->buffer_frac_;
   if (frac == 0)
     frac = 1;
-#if LV_COLOR_DEPTH == 32
-  constexpr size_t LV_BYTES_PER_PIXEL = 3;  // RGB888 (not ARGB8888) on ESP32-P4
-#else
-  constexpr size_t LV_BYTES_PER_PIXEL = LV_COLOR_DEPTH / 8;
-#endif
   // LVGL will round an area's size up to LV_DRAW_BUF_ALIGN, so the buffer must be a multiple of it
   size_t buf_bytes =
-      LV_ROUND_UP(clamp_at_least(width * height / frac * LV_BYTES_PER_PIXEL, MIN_BUFFER_SIZE), LV_DRAW_BUF_ALIGN);
+      LV_ROUND_UP(clamp_at_least(width * height / frac * pixel_bytes_, MIN_BUFFER_SIZE), LV_DRAW_BUF_ALIGN);
   void *buffer = nullptr;
   // for small buffers, try to allocate in internal memory first to improve performance
   if (this->buffer_frac_ >= MIN_BUFFER_FRAC / 2)
@@ -2994,11 +3620,7 @@ void LvglComponent::setup() {
   }
   this->draw_buf_ = static_cast<uint8_t *>(buffer);
   this->set_resolution_();
-#if LV_COLOR_DEPTH == 32
-  lv_display_set_color_format(this->disp_, LV_COLOR_FORMAT_RGB888);  // 3 bytes/px, PPA-blit friendly
-#else
-  lv_display_set_color_format(this->disp_, LV_COLOR_FORMAT_RGB565);
-#endif
+  lv_display_set_color_format(this->disp_, pixel_bytes_ == 3 ? LV_COLOR_FORMAT_RGB888 : LV_COLOR_FORMAT_RGB565);
   lv_display_set_flush_cb(this->disp_, static_flush_cb);
   lv_display_set_user_data(this->disp_, this);
   lv_display_add_event_cb(this->disp_, rounder_cb, LV_EVENT_INVALIDATE_AREA, this);
@@ -3027,15 +3649,11 @@ void LvglComponent::setup() {
     }
 #endif
   }
-#ifdef USE_LVGL_DRAW_START_TRIGGER
   if (this->draw_start_callback_ != nullptr) {
     lv_display_add_event_cb(this->disp_, render_start_cb, LV_EVENT_RENDER_START, this);
   }
-#endif
   bool render_end = this->update_when_display_idle_;
-#ifdef USE_LVGL_DRAW_END_TRIGGER
   render_end |= this->draw_end_callback_ != nullptr;
-#endif
   if (render_end) {
     lv_display_add_event_cb(this->disp_, render_end_cb, LV_EVENT_REFR_READY, this);
     this->draw_end_event_registered_ = true;
@@ -3056,9 +3674,7 @@ void LvglComponent::setup() {
 #endif
   this->show_page(0, LV_SCREEN_LOAD_ANIM_NONE, 0);
   lv_display_trigger_activity(this->disp_);
-#ifdef USE_LVGL_ORIENTATION_TRIGGER
   this->update_orientation_();
-#endif
 }
 
 void LvglComponent::update() {
@@ -3066,10 +3682,8 @@ void LvglComponent::update() {
   if (this->is_paused()) {
     return;
   }
-#ifdef USE_LVGL_IDLE_TRIGGER
   this->idle_time_ = lv_display_get_inactive_time(this->disp_);
   this->idle_callbacks_.call();
-#endif
 }
 
 void LvglComponent::loop() {
@@ -3100,12 +3714,21 @@ void LvglComponent::loop() {
 #ifdef USE_ESP32_VARIANT_ESP32P4
   if (this->cam_marker_ != nullptr) {
     this->cam_layer_service_();
-    hold = hold || this->scanout_wait_;  // a picture just presented: LVGL draws after its flip
+    hold = hold || this->scanout_wait_ || this->cam_drawing_;
   }
   if (this->vc_marker_ != nullptr || this->vc_state_.load() != VC_IDLE || this->vc_ui_back_ || this->vc_shown_.load()) {
     this->vc_service_();
     hold = hold || this->scanout_wait_ || this->vc_ui_back_ || this->vc_state_.load() != VC_IDLE;
   }
+#endif
+#ifdef USE_LVGL_CONFIG_CACHE
+#ifdef USE_SAFE_MODE_SPLIT
+  if (this->config_held_ && safe_mode::global_safe_mode_component != nullptr &&
+      safe_mode::global_safe_mode_component->get_target_level() < safe_mode::LEVEL_NORMAL &&
+      safe_mode::global_safe_mode_component->tiers_ready())
+    this->config_state_generate();
+#endif
+  hold = hold || this->config_held_;
 #endif
 #if defined(USE_LVGL_VECTOR) && defined(USE_ESP32)
   hold = VectorWidget::service() || hold;
@@ -3258,15 +3881,423 @@ lv_obj_t *lv_list_get_row_for_remove(lv_obj_t *list, int index) {
   return child;
 }
 #endif  // USE_LVGL_LIST
+
+#ifdef USE_IMAGE
+struct ImageEntry {
+  image::Image *image;
+  lv_image_dsc_t dsc;
+  lv_obj_t **widgets;
+  uint16_t widget_count;
+  uint16_t widget_capacity;
+};
+
+static ImageEntry **image_entries = nullptr;
+static uint16_t image_entry_count = 0;
+static uint16_t image_entry_capacity = 0;
+static constexpr uint8_t TRANSPARENT_PIXEL = 0;
+
+static ImageEntry *find_image_entry(const image::Image *image) {
+  for (uint16_t i = 0; i < image_entry_count; i++) {
+    if (image_entries[i]->image == image)
+      return image_entries[i];
+  }
+  return nullptr;
+}
+
+static ImageEntry *make_image_entry(image::Image *image) {
+  if (image_entry_count == image_entry_capacity) {
+    const uint16_t capacity = image_entry_capacity == 0 ? 8 : image_entry_capacity * 2;
+    RAMAllocator<ImageEntry *> allocator(RAMAllocator<ImageEntry *>::ALLOC_EXTERNAL);
+    ImageEntry **grown = allocator.allocate(capacity);
+    if (grown == nullptr)
+      return nullptr;
+    if (image_entries != nullptr) {
+      memcpy(grown, image_entries, image_entry_count * sizeof(ImageEntry *));
+      allocator.deallocate(image_entries, image_entry_capacity);
+    }
+    image_entries = grown;
+    image_entry_capacity = capacity;
+  }
+  ImageEntry *entry = RAMAllocator<ImageEntry>(RAMAllocator<ImageEntry>::ALLOC_EXTERNAL).allocate(1);
+  if (entry == nullptr)
+    return nullptr;
+  memset(entry, 0, sizeof(ImageEntry));
+  entry->image = image;
+  image_entries[image_entry_count++] = entry;
+  return entry;
+}
+
+static void fill_image_dsc(ImageEntry *entry) {
+  image::Image *image = entry->image;
+  lv_image_dsc_t &dsc = entry->dsc;
+  const uint8_t *data = image->get_data_start();
+  if (data == nullptr) {
+    image::Image *placeholder = image->get_placeholder();
+    if (placeholder != nullptr && placeholder != image) {
+      dsc = *image_dsc(placeholder);
+      return;
+    }
+    memset(&dsc, 0, sizeof(dsc));
+    dsc.header.cf = LV_COLOR_FORMAT_A8;
+    dsc.header.w = 1;
+    dsc.header.h = 1;
+    dsc.header.stride = 1;
+    dsc.data_size = 1;
+    dsc.data = &TRANSPARENT_PIXEL;
+    return;
+  }
+  memset(&dsc, 0, sizeof(dsc));
+  dsc.data = data;
+  dsc.header.stride = image->get_width_stride();
+  dsc.header.w = image->get_width();
+  dsc.header.h = image->get_height();
+  dsc.data_size = image->get_width_stride() * image->get_height();
+  const bool alpha = image->get_transparency() == image::TRANSPARENCY_ALPHA_CHANNEL;
+  switch (image->get_type()) {
+    case image::IMAGE_TYPE_BINARY:
+      dsc.header.cf = LV_COLOR_FORMAT_A1;
+      break;
+    case image::IMAGE_TYPE_GRAYSCALE:
+      dsc.header.cf = LV_COLOR_FORMAT_A8;
+      break;
+    case image::IMAGE_TYPE_RGB111:
+      ESP_LOGE(TAG, "RGB111 images are not supported in LVGL.");
+      break;
+    case image::IMAGE_TYPE_RGB:
+      dsc.header.cf = alpha ? LV_COLOR_FORMAT_ARGB8888 : LV_COLOR_FORMAT_RGB888;
+      break;
+    case image::IMAGE_TYPE_RGB565:
+      dsc.header.cf = alpha ? LV_COLOR_FORMAT_RGB565A8 : LV_COLOR_FORMAT_RGB565;
+      break;
+  }
+}
+
+lv_image_dsc_t *image_dsc(image::Image *image) {
+  ImageEntry *entry = find_image_entry(image);
+  if (entry == nullptr)
+    entry = make_image_entry(image);
+  if (entry == nullptr) {
+    static lv_image_dsc_t none{};
+    none.header.cf = LV_COLOR_FORMAT_A8;
+    none.header.w = 1;
+    none.header.h = 1;
+    none.header.stride = 1;
+    none.data_size = 1;
+    none.data = &TRANSPARENT_PIXEL;
+    return &none;
+  }
+  fill_image_dsc(entry);
+  return &entry->dsc;
+}
+
+static void image_widget_deleted(lv_event_t *event) {
+  auto *entry = static_cast<ImageEntry *>(lv_event_get_user_data(event));
+  lv_obj_t *obj = lv_event_get_target_obj(event);
+  for (uint16_t i = 0; i < entry->widget_count; i++) {
+    if (entry->widgets[i] == obj) {
+      entry->widgets[i] = entry->widgets[--entry->widget_count];
+      return;
+    }
+  }
+}
+
+void image_add_widget(image::Image *image, lv_obj_t *obj) {
+  if (!image->can_change())
+    return;
+  ImageEntry *entry = find_image_entry(image);
+  if (entry == nullptr)
+    return;
+  for (uint16_t i = 0; i < entry->widget_count; i++) {
+    if (entry->widgets[i] == obj)
+      return;
+  }
+  if (entry->widget_count == entry->widget_capacity) {
+    const uint16_t capacity = entry->widget_capacity == 0 ? 4 : entry->widget_capacity * 2;
+    RAMAllocator<lv_obj_t *> allocator(RAMAllocator<lv_obj_t *>::ALLOC_EXTERNAL);
+    lv_obj_t **grown = allocator.allocate(capacity);
+    if (grown == nullptr)
+      return;
+    if (entry->widgets != nullptr) {
+      memcpy(grown, entry->widgets, entry->widget_count * sizeof(lv_obj_t *));
+      allocator.deallocate(entry->widgets, entry->widget_capacity);
+    }
+    entry->widgets = grown;
+    entry->widget_capacity = capacity;
+  }
+  entry->widgets[entry->widget_count++] = obj;
+  lv_obj_add_event_cb(obj, image_widget_deleted, LV_EVENT_DELETE, entry);
+}
+
+static void drop_image_entry(ImageEntry *entry) {
+  for (uint16_t i = 0; i < image_entry_count; i++) {
+    if (image_entries[i] == entry) {
+      image_entries[i] = image_entries[--image_entry_count];
+      break;
+    }
+  }
+  if (entry->widgets != nullptr)
+    RAMAllocator<lv_obj_t *>(RAMAllocator<lv_obj_t *>::ALLOC_EXTERNAL).deallocate(entry->widgets, entry->widget_capacity);
+  RAMAllocator<ImageEntry>(RAMAllocator<ImageEntry>::ALLOC_EXTERNAL).deallocate(entry, 1);
+}
+
+static void image_changed(image::Image *image, bool gone) {
+  ImageEntry *entry = find_image_entry(image);
+  if (entry == nullptr)
+    return;
+  if (gone) {
+    for (uint16_t i = 0; i < entry->widget_count; i++) {
+      lv_obj_t *obj = entry->widgets[i];
+      lv_obj_remove_event_cb_with_user_data(obj, image_widget_deleted, entry);
+      if (lv_image_get_src(obj) == &entry->dsc)
+        ::lv_image_set_src(obj, nullptr);
+    }
+    drop_image_entry(entry);
+    return;
+  }
+  fill_image_dsc(entry);
+  for (uint16_t i = 0; i < entry->widget_count;) {
+    lv_obj_t *obj = entry->widgets[i];
+    if (lv_image_get_src(obj) == &entry->dsc) {
+      ::lv_image_set_src(obj, &entry->dsc);
+      i++;
+    } else {
+      lv_obj_remove_event_cb_with_user_data(obj, image_widget_deleted, entry);
+      entry->widgets[i] = entry->widgets[--entry->widget_count];
+    }
+  }
+}
+
+static void image_untrack(void *, void *, void *) {
+  if (image::image_change_hook == &image_changed)
+    image::image_change_hook = nullptr;
+}
+
+void image_track_changes() {
+  image::image_change_hook = &image_changed;
+  note_registration(&image_untrack, nullptr, nullptr, nullptr);
+}
+#endif
+
+#ifdef USE_LVGL_SETTINGS_PAGE
+namespace {
+struct SettingsPageBlock {
+  SettingsPageSlot::Entry entries[SettingsPageSlot::BLOCK]{};
+  SettingsPageBlock *next{nullptr};
+};
+SettingsPageBlock *settings_page_blocks = nullptr;
+SettingsPageSlot::Entry settings_page_none{};
+int settings_page_count = 0;
+}
+
+SettingsPageSlot::Entry *SettingsPageSlot::find(int slot, bool create) {
+  if (slot < 0)
+    return nullptr;
+  SettingsPageBlock **link = &settings_page_blocks;
+  int base = 0;
+  while (true) {
+    if (*link == nullptr) {
+      if (!create)
+        return nullptr;
+      SettingsPageBlock *block = RAMAllocator<SettingsPageBlock>(RAMAllocator<SettingsPageBlock>::ALLOC_EXTERNAL).allocate(1);
+      if (block == nullptr) {
+        ESP_LOGE(TAG, "No PSRAM for settings pages");
+        return nullptr;
+      }
+      *link = new (block) SettingsPageBlock();
+    }
+    if (slot < base + BLOCK) {
+      if (create && slot >= settings_page_count)
+        settings_page_count = slot + 1;
+      return &(*link)->entries[slot - base];
+    }
+    base += BLOCK;
+    link = &(*link)->next;
+  }
+}
+
+SettingsPageSlot::Entry &SettingsPageSlot::entry(int slot) {
+  Entry *e = find(slot, true);
+  if (e != nullptr)
+    return *e;
+  settings_page_none = Entry{};
+  return settings_page_none;
+}
+
+int SettingsPageSlot::count() { return settings_page_count; }
+
+int SettingsPageSlot::acquire(lv_obj_t *page) {
+  const int known = slot_of(page);
+  if (known >= 0)
+    return known;
+  for (int slot = 0; slot < settings_page_count; slot++) {
+    Entry *e = find(slot, false);
+    if (e != nullptr && !e->numbered && e->page == nullptr && e->fn == nullptr)
+      return slot;
+  }
+  return settings_page_count;
+}
+
+bool SettingsPageSlot::reserve(int slot) {
+  Entry *e = find(slot, true);
+  if (e == nullptr)
+    return false;
+  if (e->numbered)
+    return true;
+  e->numbered = true;
+  if (e->page == nullptr)
+    return true;
+  Entry moved = std::move(*e);
+  *e = Entry{};
+  e->numbered = true;
+  moved.numbered = false;
+  const int to = acquire(nullptr);
+  Entry *target = find(to, true);
+  if (target == nullptr)
+    return true;
+  *target = std::move(moved);
+  target->fn.slot = to;
+  return true;
+}
+
+void SettingsPageSlot::release(Entry &e) {
+  const bool numbered = e.numbered;
+  std::string owner = std::move(e.owner);
+  lv_obj_t *core_nav = e.core_nav;
+  e = Entry{};
+  e.numbered = numbered;
+  e.owner = std::move(owner);
+  e.core_nav = core_nav;
+}
+
+void SettingsPageSlot::changed(int slot) {
+  Entry *found = find(slot, false);
+  if (found == nullptr)
+    return;
+  Entry &e = *found;
+  e.revision++;
+  if (e.fill == nullptr || e.page == nullptr || e.lvgl == nullptr || e.lvgl->is_paused())
+    return;
+  if (lv_obj_get_screen(e.page) != lv_screen_active())
+    return;
+  for (lv_obj_t *obj = e.page; obj != nullptr; obj = lv_obj_get_parent(obj)) {
+    if (lv_obj_is_hidden(obj))
+      return;
+  }
+  e.fill->trigger();
+}
+
+namespace {
+struct HostEntry {
+  char name[WidgetHosts::NAME];
+  lv_obj_t *box;
+};
+struct PartEntry {
+  char host[WidgetHosts::NAME];
+  lv_obj_t *part;
+};
+HostEntry widget_hosts[WidgetHosts::MAX]{};
+PartEntry widget_parts[WidgetHosts::MAX]{};
+
+void widget_park(lv_obj_t *part) {
+  lv_obj_set_hidden(part, true);
+  lv_obj_set_parent(part, lv_layer_top());
+}
+
+void widget_name_copy(char *to, const char *from) {
+  std::strncpy(to, from, WidgetHosts::NAME - 1);
+  to[WidgetHosts::NAME - 1] = '\0';
+}
+
+lv_obj_t *widget_host_box(const char *name) {
+  for (auto &h : widget_hosts) {
+    if (h.box != nullptr && std::strncmp(h.name, name, WidgetHosts::NAME - 1) == 0)
+      return h.box;
+  }
+  return nullptr;
+}
+}  // namespace
+
+void WidgetHosts::host(const char *name, lv_obj_t *box) {
+  if (name == nullptr || box == nullptr)
+    return;
+  HostEntry *slot = nullptr;
+  for (auto &h : widget_hosts) {
+    if (h.box != nullptr && std::strncmp(h.name, name, NAME - 1) == 0) {
+      slot = &h;
+      break;
+    }
+    if (h.box == nullptr && slot == nullptr)
+      slot = &h;
+  }
+  if (slot == nullptr)
+    return;
+  widget_name_copy(slot->name, name);
+  slot->box = box;
+  for (auto &p : widget_parts) {
+    if (p.part != nullptr && std::strncmp(p.host, name, NAME - 1) == 0) {
+      lv_obj_set_parent(p.part, box);
+      lv_obj_set_hidden(p.part, false);
+    }
+  }
+}
+
+void WidgetHosts::unhost(const char *name) {
+  if (name == nullptr)
+    return;
+  for (auto &h : widget_hosts) {
+    if (h.box != nullptr && std::strncmp(h.name, name, NAME - 1) == 0)
+      h = HostEntry{};
+  }
+  for (auto &p : widget_parts) {
+    if (p.part != nullptr && std::strncmp(p.host, name, NAME - 1) == 0)
+      widget_park(p.part);
+  }
+}
+
+void WidgetHosts::embed(lv_obj_t *part, const char *name) {
+  if (part == nullptr || name == nullptr)
+    return;
+  PartEntry *slot = nullptr;
+  for (auto &p : widget_parts) {
+    if (p.part == part) {
+      slot = &p;
+      break;
+    }
+    if (p.part == nullptr && slot == nullptr)
+      slot = &p;
+  }
+  if (slot == nullptr)
+    return;
+  slot->part = part;
+  widget_name_copy(slot->host, name);
+  lv_obj_t *box = widget_host_box(name);
+  if (box == nullptr) {
+    widget_park(part);
+    return;
+  }
+  lv_obj_set_parent(part, box);
+  lv_obj_set_hidden(part, false);
+}
+
+void WidgetHosts::release(lv_obj_t *part) {
+  if (part == nullptr)
+    return;
+  for (auto &p : widget_parts) {
+    if (p.part == part)
+      p = PartEntry{};
+  }
+  widget_park(part);
+}
+#endif
 }  // namespace esphome::lvgl
 
+#ifndef USE_ESP32
 lv_result_t lv_mem_test_core() { return LV_RESULT_OK; }
 
 void lv_mem_init() {}
 
 void lv_mem_deinit() {}
 
-#ifndef USE_ESP32
 void *lv_malloc_core(size_t size) {
   auto *ptr = malloc(size);  // NOLINT
   if (ptr == nullptr) {
@@ -3283,55 +4314,15 @@ static void *lv_alloc_draw_buf(size_t size, bool internal) {
 }
 
 #else
-static unsigned cap_bits = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;  // NOLINT
+extern "C" unsigned esphome_lv_cap_bits;
 
 static void *lv_alloc_draw_buf(size_t size, bool internal) {
   void *buffer;
   size = LV_ROUND_UP(size, LV_DRAW_BUF_ALIGN);
-  buffer = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, size, internal ? MALLOC_CAP_8BIT : cap_bits);  // NOLINT
+  buffer = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, size, internal ? MALLOC_CAP_8BIT : esphome_lv_cap_bits);
   if (buffer == nullptr) {
     ESP_LOGW(esphome::lvgl::TAG, "Failed to allocate %zu bytes for %sdraw buffer", size, internal ? "internal " : "");
   }
   return buffer;
-}
-
-void lv_mem_monitor_core(lv_mem_monitor_t *mon_p) {
-  multi_heap_info_t heap_info;
-  heap_caps_get_info(&heap_info, cap_bits);
-  mon_p->total_size = heap_info.total_allocated_bytes + heap_info.total_free_bytes;
-  mon_p->free_size = heap_info.total_free_bytes;
-  mon_p->max_used = heap_info.total_allocated_bytes;
-  mon_p->free_biggest_size = heap_info.largest_free_block;
-  mon_p->used_cnt = heap_info.allocated_blocks;
-  mon_p->free_cnt = heap_info.free_blocks;
-  mon_p->used_pct = heap_info.allocated_blocks * 100 / (heap_info.allocated_blocks + heap_info.free_blocks);
-  mon_p->frag_pct = 0;
-}
-
-void *lv_malloc_core(size_t size) {
-  void *ptr;
-  ptr = heap_caps_malloc(size, cap_bits);
-  if (ptr == nullptr) {
-    cap_bits = MALLOC_CAP_8BIT;
-    ptr = heap_caps_malloc(size, cap_bits);
-  }
-  if (ptr == nullptr) {
-    ESP_LOGE(esphome::lvgl::TAG, "Failed to allocate %zu bytes", size);
-    return nullptr;
-  }
-  ESP_LOGV(esphome::lvgl::TAG, "allocate %zu - > %p", size, ptr);
-  return ptr;
-}
-
-void lv_free_core(void *ptr) {
-  ESP_LOGV(esphome::lvgl::TAG, "free %p", ptr);
-  if (ptr == nullptr)
-    return;
-  heap_caps_free(ptr);
-}
-
-void *lv_realloc_core(void *ptr, size_t size) {
-  ESP_LOGV(esphome::lvgl::TAG, "realloc %p: %zu", ptr, size);
-  return heap_caps_realloc(ptr, size, cap_bits);
 }
 #endif

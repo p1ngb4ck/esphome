@@ -42,7 +42,7 @@ BASE_IMG_SCHEMA = cv.Schema(
 
 IMG_SCHEMA = BASE_IMG_SCHEMA.extend(
     {
-        cv.Required(CONF_SRC): lv_image,
+        cv.Optional(CONF_SRC): lv_image,
     }
 )
 
@@ -67,7 +67,7 @@ class ImgType(WidgetType):
         return CONF_IMAGE, CONF_LABEL
 
     async def to_code(self, w: Widget, config):
-        await w.set_property(CONF_SRC, await lv_image.process(config.get(CONF_SRC)))
+        await w.set_property(CONF_SRC, config, processor=lv_image)
         for prop, validator in BASE_IMG_SCHEMA.schema.items():
             await w.set_property(prop, config, processor=validator)
 

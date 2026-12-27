@@ -8,6 +8,10 @@
 #include "esphome/core/component.h"
 #include "esphome/core/preferences.h"
 
+#if defined(USE_LVGL_KEY_BINDINGS_FILE) && defined(USE_STORAGE_WORKER)
+#include "esphome/components/storage/storage_worker.h"
+#endif
+
 #include <lvgl.h>
 
 #include <string>
@@ -56,7 +60,7 @@ class KeyBindings : public Component {
   };
 
   // Codegen: the built-in actions first, in Builtin order.
-  void add_action(const char *name, std::vector<Key> keys, Trigger<> *trigger);
+  void add_action(const char *name, std::vector<Key> keys, Trigger<> *trigger, bool repeat = false);
   void set_file(const char *file) { this->file_ = file; }
   void set_preference_key(uint32_t key) { this->preference_key_ = key; }
   /// (action, key) when a learned key was bound; key "" when learning ended without one.
@@ -105,6 +109,9 @@ class KeyBindings : public Component {
   static bool is_pad_key(uint16_t page, uint16_t usage);
   /// The action's own automation, if it has one.
   void fire(int action);
+  bool repeats(int action) const {
+    return action >= 0 && static_cast<size_t>(action) < this->actions_.size() && this->actions_[action].repeat;
+  }
 
   /// Our modifiers from HID modifier bits.
   static uint8_t modifiers_of(uint8_t hid_modifiers);
@@ -117,6 +124,7 @@ class KeyBindings : public Component {
     const char *name;
     std::vector<Key> defaults;
     Trigger<> *trigger;
+    bool repeat;
   };
   struct Binding {
     Key key;
@@ -160,6 +168,18 @@ class KeyBindings : public Component {
   uint32_t last_attempt_{0};
   bool loaded_{false};
   bool dirty_{false};
+#if defined(USE_LVGL_KEY_BINDINGS_FILE) && defined(USE_STORAGE_WORKER)
+  void file_read_next_();
+  void file_read_end_(bool ok);
+  void file_free_();
+  storage::FileStat file_stat_{};
+  storage::StreamHandle file_stream_{};
+  uint8_t *file_buf_{nullptr};
+  size_t file_len_{0};
+  size_t file_got_{0};
+  size_t file_step_{0};
+  bool file_busy_{false};
+#endif
 };
 
 template<typename... Ts> class KeyBindingsLearnAction : public Action<Ts...>, public Parented<KeyBindings> {
@@ -201,6 +221,29 @@ template<typename... Ts> class KeyBindingsCancelLearnAction : public Action<Ts..
 template<typename... Ts> class KeyBindingsLogAction : public Action<Ts...>, public Parented<KeyBindings> {
  public:
   void play(const Ts &...x) override { this->parent_->log_bindings(); }
+};
+
+template<typename... Ts> class KeyBindingsReadAction : public Action<Ts...>, public Parented<KeyBindings> {
+ public:
+  TEMPLATABLE_VALUE(std::string, action)
+  Trigger<std::string, bool> *get_read_trigger() { return &this->read_trigger_; }
+  void play(const Ts &...x) override {
+    const int action = this->parent_->find_action(this->action_.value(x...));
+    const bool learning = action >= 0 && this->parent_->learning_action() == action;
+    this->read_trigger_.trigger(action >= 0 ? this->parent_->keys_text(action) : std::string(), learning);
+  }
+
+ protected:
+  Trigger<std::string, bool> read_trigger_;
+};
+
+template<typename... Ts> class KeyBindingsIsLearningCondition : public Condition<Ts...>, public Parented<KeyBindings> {
+ public:
+  TEMPLATABLE_VALUE(std::string, action)
+  bool check(const Ts &...x) override {
+    const int action = this->parent_->find_action(this->action_.value(x...));
+    return action >= 0 && this->parent_->learning_action() == action;
+  }
 };
 
 }  // namespace esphome::lvgl

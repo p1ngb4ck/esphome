@@ -10,6 +10,7 @@ The window widget provides modal window functionality with:
 
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
+from esphome.core import CORE
 from esphome.cpp_generator import MockObj
 from esphome.cpp_types import nullptr
 
@@ -25,7 +26,7 @@ from ..defines import (
 from ..lv_validation import lv_image, lv_int, lv_text
 from ..lvcode import LocalVariable, lv, lv_assign, lv_expr, lv_obj, lv_Pvariable
 from ..types import LvType, lv_obj_t, lvgl_ns
-from . import Widget, WidgetType, add_widgets
+from . import Widget, WidgetType, add_widgets, lvgl_unit
 from .button import button_spec, lv_button_t
 from .obj import obj_spec
 
@@ -64,11 +65,14 @@ class WindowType(WidgetType):
     async def create_to_code(self, config: dict, parent: MockObj) -> Widget:
         outer_config = {k: v for k, v in config.items() if k != CONF_WIDGETS}
         w = await super().create_to_code(outer_config, parent)
-        if CONF_WIDGETS in config:
-            with LocalVariable(
-                "win_content", lv_obj_t, lv_expr.win_get_content(w.obj)
-            ) as content:
-                await add_widgets(Widget(content, obj_spec, {}), config)
+        for widget in config.get(CONF_WIDGETS, ()):
+            with CORE.codegen_unit(lvgl_unit(next(iter(widget.values())))):
+                with LocalVariable(
+                    "win_content", lv_obj_t, lv_expr.win_get_content(w.obj)
+                ) as content:
+                    await add_widgets(
+                        Widget(content, obj_spec, {}), {CONF_WIDGETS: [widget]}
+                    )
         return w
 
     async def to_code(self, w: Widget, config):

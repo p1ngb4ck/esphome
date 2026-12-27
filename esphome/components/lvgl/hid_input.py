@@ -14,6 +14,7 @@ from esphome.const import (
     CONF_ID,
     CONF_KEY,
     CONF_NAME,
+    CONF_REPEAT,
     CONF_THEN,
     CONF_TIMEOUT,
     CONF_TRIGGER_ID,
@@ -34,6 +35,8 @@ CONF_HIDE_AFTER = "hide_after"
 CONF_KEY_BINDINGS = "key_bindings"
 CONF_KEYS = "keys"
 CONF_ON_LEARNED = "on_learned"
+CONF_POINTER = "pointer"
+CONF_REGISTERED_HID_INPUTS = "registered_hid_inputs"
 CONF_REMOTE_INPUT = "remote_input"
 
 LVHIDKeypadListener = lvgl_ns.class_("LVHIDKeypadListener")
@@ -138,6 +141,7 @@ KEY_BINDINGS_SCHEMA = cv.Schema(
                     {
                         cv.Required(CONF_NAME): _action_name,
                         cv.Optional(CONF_KEYS): cv.ensure_list(validate_key_combo),
+                        cv.Optional(CONF_REPEAT, default=False): cv.boolean,
                         cv.Optional(CONF_THEN): automation.validate_action_list,
                         cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
                             automation.Trigger.template()
@@ -178,20 +182,37 @@ REMOTE_INPUT_CONFIG = cv.Schema(
     }
 )
 
+
+REGISTERED_HID_INPUTS_CONFIG = cv.Schema(
+    {
+        cv.Optional(CONF_POINTER): cv.use_id(LVHIDPointerListener),
+        cv.Optional(CONF_LONG_PRESS_TIME, default="400ms"): PRESS_TIME,
+        cv.Optional(CONF_LONG_PRESS_REPEAT_TIME, default="100ms"): PRESS_TIME,
+    }
+)
+
+
+def _dict_or_hid_id(schema):
+    validator = cv.Schema(schema)
+
+    def validate(value):
+        return validator(value if isinstance(value, dict) else {CONF_HID_ID: value})
+
+    return validate
+
 # Relative motion as a pointer with a cursor; the left button presses, the wheel scrolls.
 HID_POINTERS_CONFIG = cv.ensure_list(
-    cv.maybe_simple_value(
+    _dict_or_hid_id(
         {
             cv.GenerateID(): cv.declare_id(LVHIDPointerListener),
             # One input, or several (Bluetooth and USB mice) moving the same cursor.
-            cv.Required(CONF_HID_ID): cv.Any(_hid_id, cv.All(cv.ensure_list(_hid_id), cv.Length(min=1))),
+            cv.Optional(CONF_HID_ID): cv.Any(_hid_id, cv.All(cv.ensure_list(_hid_id), cv.Length(min=1))),
             cv.Optional(CONF_CURSOR): lv_image,
             # The cursor hides when the pointer has not moved this long; the next motion shows it.
             cv.Optional(CONF_HIDE_AFTER): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_LONG_PRESS_TIME, default="400ms"): PRESS_TIME,
             cv.Optional(CONF_LONG_PRESS_REPEAT_TIME, default="100ms"): PRESS_TIME,
-        },
-        key=CONF_HID_ID,
+        }
     )
 )
 
@@ -205,6 +226,9 @@ def _keys_expression(keys) -> cg.RawExpression:
 
 
 async def key_bindings_to_code(config):
+    from esphome.components.hid import emit_key_names
+
+    emit_key_names()
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_preference_key(fnv1_hash(f"lvgl_key_bindings:{config[CONF_ID]}")))
@@ -223,7 +247,7 @@ async def key_bindings_to_code(config):
         if CONF_THEN in action:
             trigger = cg.new_Pvariable(action[CONF_TRIGGER_ID])
             await automation.build_automation(trigger, [], action)
-        cg.add(var.add_action(name, _keys_expression(keys), trigger))
+        cg.add(var.add_action(name, _keys_expression(keys), trigger, action.get(CONF_REPEAT, False)))
     if conf := config.get(CONF_ON_LEARNED):
         await automation.build_automation(
             var.get_learned_trigger(),
@@ -233,9 +257,17 @@ async def key_bindings_to_code(config):
     return var
 
 
+async def key_binding_actions_to_code(config):
+    var = await cg.get_variable(config[CONF_ID])
+    for action in config[CONF_ACTIONS]:
+        trigger = cg.new_Pvariable(action[CONF_TRIGGER_ID])
+        await automation.build_automation(trigger, [], action)
+        cg.add(var.add_action(action[CONF_NAME], _keys_expression([]), trigger, action.get(CONF_REPEAT, False)))
+
+
 async def hid_inputs_to_code(lv_component, config, default_group):
     bindings = None
-    if config.get(CONF_HID_KEYBOARDS) or CONF_REMOTE_INPUT in config:
+    if config.get(CONF_HID_KEYBOARDS) or CONF_REMOTE_INPUT in config or CONF_REGISTERED_HID_INPUTS in config:
         add_lv_use("HID")
         bindings = await key_bindings_to_code(config[CONF_KEY_BINDINGS])
     if (remote := config.get(CONF_REMOTE_INPUT)) is not None:
@@ -269,8 +301,9 @@ async def hid_inputs_to_code(lv_component, config, default_group):
         lv.indev_set_group(listener.get_drv(), group)
     for conf in config.get(CONF_HID_POINTERS) or ():
         add_lv_use("HID")
-        hid_ids = conf[CONF_HID_ID] if isinstance(conf[CONF_HID_ID], list) else [conf[CONF_HID_ID]]
-        hid = await cg.get_variable(hid_ids[0])
+        hid_ids = conf.get(CONF_HID_ID, [])
+        hid_ids = hid_ids if isinstance(hid_ids, list) else [hid_ids]
+        hid = await cg.get_variable(hid_ids[0]) if hid_ids else cg.nullptr
         listener = cg.new_Pvariable(
             conf[CONF_ID],
             hid,
@@ -287,6 +320,17 @@ async def hid_inputs_to_code(lv_component, config, default_group):
             cg.add(listener.set_default_cursor())
         if (hide_after := conf.get(CONF_HIDE_AFTER)) is not None:
             cg.add(listener.set_hide_after(hide_after.total_milliseconds))
+    if (registered := config.get(CONF_REGISTERED_HID_INPUTS)) is not None:
+        pointer = await cg.get_variable(registered[CONF_POINTER]) if CONF_POINTER in registered else cg.nullptr
+        cg.add(
+            lv_component.follow_hid_inputs(
+                bindings,
+                pointer,
+                default_group,
+                registered[CONF_LONG_PRESS_TIME].total_milliseconds,
+                registered[CONF_LONG_PRESS_REPEAT_TIME].total_milliseconds,
+            )
+        )
 
 
 KEY_BINDINGS_ID_SCHEMA = cv.Schema({cv.GenerateID(): cv.use_id(KeyBindings)})
@@ -342,3 +386,47 @@ for _name, _cls, _schema in (
     ("log", "KeyBindingsLogAction", {}),
 ):
     _key_bindings_action(_name, _cls, _schema)(_key_bindings_action_to_code)
+
+
+CONF_ON_READ = "on_read"
+
+
+@automation.register_action(
+    "lvgl.key_bindings.read",
+    lvgl_ns.class_(
+        "KeyBindingsReadAction", automation.Action, cg.Parented.template(KeyBindings)
+    ),
+    KEY_BINDINGS_ID_SCHEMA.extend(
+        {
+            cv.Required(CONF_ACTION): _ACTION_NAME,
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def key_bindings_read_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_action(await cg.templatable(config[CONF_ACTION], args, cg.std_string)))
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [(cg.std_string, "keys"), (cg.bool_, "learning")],
+        config[CONF_ON_READ],
+    )
+    return var
+
+
+@automation.register_condition(
+    "lvgl.key_bindings.is_learning",
+    lvgl_ns.class_(
+        "KeyBindingsIsLearningCondition",
+        automation.Condition,
+        cg.Parented.template(KeyBindings),
+    ),
+    KEY_BINDINGS_ID_SCHEMA.extend({cv.Required(CONF_ACTION): _ACTION_NAME}),
+)
+async def key_bindings_is_learning_to_code(config, condition_id, template_arg, args):
+    var = cg.new_Pvariable(condition_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_action(await cg.templatable(config[CONF_ACTION], args, cg.std_string)))
+    return var

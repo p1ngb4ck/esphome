@@ -1,10 +1,7 @@
 #pragma once
+#include "esphome/core/defines.h"
 #include "esphome/core/color.h"
 #include "esphome/components/display/display.h"
-
-#ifdef USE_LVGL
-#include "esphome/components/lvgl/lvgl_proxy.h"
-#endif  // USE_LVGL
 
 namespace esphome::image {
 
@@ -41,15 +38,10 @@ class Image : public display::BaseImage {
   void draw(int x, int y, display::Display *display, Color color_on, Color color_off) override;
 
   bool has_transparency() const { return this->transparency_ != TRANSPARENCY_OPAQUE; }
+  Transparency get_transparency() const { return this->transparency_; }
+  virtual Image *get_placeholder() const { return nullptr; }
+  virtual bool can_change() const { return false; }
 
-#ifdef USE_LVGL
-  virtual lv_image_dsc_t *get_lv_image_dsc();
-#endif
-#ifdef USE_LVGL_IMAGE
-  /// Called when an LVGL image widget is given this image. An image whose size can change keeps the widget, so it can
-  /// give the widget its source again when the size changes: the widget keeps the size it read from the descriptor.
-  virtual void add_lvgl_widget(lv_obj_t *obj) {}
-#endif
  protected:
   /// Per-pixel draw of the clipped range, rows (true) or columns (false) outer.
   template<bool ROWS_OUTER>
@@ -68,9 +60,43 @@ class Image : public display::BaseImage {
   Transparency transparency_;
   bool big_endian_;
   uint8_t bpp_{};
-#ifdef USE_LVGL
-  lv_img_dsc_t dsc_{};
-#endif
 };
+
+extern void (*image_change_hook)(Image *image, bool gone);
+inline void notify_image_changed(Image *image, bool gone = false) {
+  if (image_change_hook != nullptr)
+    image_change_hook(image, gone);
+}
+
+#ifdef USE_ESP32
+class PackedImage : public Image {
+ public:
+  PackedImage(const uint8_t *packed, size_t packed_size, size_t size, int width, int height, ImageType type,
+              Transparency transparency, bool big_endian = false)
+      : Image(nullptr, width, height, type, transparency, big_endian),
+        packed_(packed),
+        packed_size_(packed_size),
+        size_(size) {}
+  ~PackedImage();
+
+  bool load();
+  void unload();
+  void set_loaded(bool loaded) {
+    if (loaded) {
+      this->load();
+    } else {
+      this->unload();
+    }
+  }
+  bool can_change() const override { return true; }
+  void draw(int x, int y, display::Display *display, Color color_on, Color color_off) override;
+
+ protected:
+  const uint8_t *packed_;
+  size_t packed_size_;
+  size_t size_;
+  uint8_t *pixels_{nullptr};
+};
+#endif
 
 }  // namespace esphome::image

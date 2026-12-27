@@ -125,7 +125,7 @@ def pixels_or_percent_validator(value):
     if isinstance(value, str) and value.lower().endswith("px"):
         return cv.int_(value[:-2])
     if isinstance(value, str) and re.match(r"^lv_pct\((\d+)\)$", value):
-        return int(value[6:-1]) / 100.0
+        return int(value[7:-1]) / 100.0
     return cv.Any(cv.int_, cv.possibly_negative_percentage)(value)
 
 
@@ -153,6 +153,8 @@ def padding_validator(value):
 
 
 padding = LValidator(padding_validator, int32, retmapper=literal)
+
+flex_grow = LValidator(cv.int_range(min=0, max=255), uint32, retmapper=literal)
 
 
 def scale_validator(value):

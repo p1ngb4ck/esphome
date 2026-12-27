@@ -5,10 +5,65 @@
 
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
-
-ESPHOME_LOG_TAG(TAG, "image");
+#ifdef USE_ESP32
+#include <esp_heap_caps.h>
+#include <miniz.h>
+#include "esphome/core/log.h"
+#endif
 
 namespace esphome::image {
+
+#ifdef USE_ESP32
+static const char *const TAG = "image";
+
+PackedImage::~PackedImage() {
+  notify_image_changed(this, true);
+  heap_caps_free(this->pixels_);
+}
+
+bool PackedImage::load() {
+  if (this->pixels_ != nullptr)
+    return true;
+  RAMAllocator<tinfl_decompressor> allocator(RAMAllocator<tinfl_decompressor>::ALLOC_EXTERNAL);
+  tinfl_decompressor *inflator = allocator.allocate(1);
+  auto *pixels = static_cast<uint8_t *>(
+      heap_caps_aligned_alloc(64, (this->size_ + 63) & ~size_t{63}, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  bool done = false;
+  if (inflator != nullptr && pixels != nullptr) {
+    tinfl_init(inflator);
+    size_t in = this->packed_size_;
+    size_t out = this->size_;
+    done = tinfl_decompress(inflator, this->packed_, &in, pixels, pixels, &out,
+                            TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) == TINFL_STATUS_DONE &&
+           out == this->size_;
+  }
+  if (inflator != nullptr)
+    allocator.deallocate(inflator, 1);
+  if (!done) {
+    ESP_LOGE(TAG, "Picture of %dx%d not loaded", this->width_, this->height_);
+    heap_caps_free(pixels);
+    return false;
+  }
+  this->pixels_ = pixels;
+  this->data_start_ = pixels;
+  notify_image_changed(this);
+  return true;
+}
+
+void PackedImage::unload() {
+  if (this->pixels_ == nullptr)
+    return;
+  this->data_start_ = nullptr;
+  notify_image_changed(this);
+  heap_caps_free(this->pixels_);
+  this->pixels_ = nullptr;
+}
+
+void PackedImage::draw(int x, int y, display::Display *display, Color color_on, Color color_off) {
+  if (this->data_start_ != nullptr)
+    Image::draw(x, y, display, color_on, color_off);
+}
+#endif
 
 // Walks the clipped range with rows (ROWS_OUTER) or columns outer and hands the
 // body its coordinates and row major index. The body must be ESPHOME_ALWAYS_INLINE,
@@ -179,70 +234,7 @@ Color Image::get_pixel(int x, int y, const Color color_on, const Color color_off
       return color_off;
   }
 }
-#ifdef USE_LVGL
-lv_image_dsc_t *Image::get_lv_image_dsc() {
-  // No pixels yet. A widget keeps this descriptor and reads it on every draw, and LVGL warns on every draw of an image
-  // without data, so give it a transparent pixel instead
-  static constexpr uint8_t TRANSPARENT_PIXEL = 0;
-  if (this->data_start_ == nullptr) {
-    if (this->dsc_.data != &TRANSPARENT_PIXEL) {
-      memset(&this->dsc_, 0, sizeof(this->dsc_));
-      this->dsc_.header.cf = LV_COLOR_FORMAT_A8;
-      this->dsc_.header.w = 1;
-      this->dsc_.header.h = 1;
-      this->dsc_.header.stride = 1;
-      this->dsc_.data_size = 1;
-      this->dsc_.data = &TRANSPARENT_PIXEL;
-    }
-    return &this->dsc_;
-  }
-  // lazily construct lvgl image_dsc.
-  if (this->dsc_.data != this->data_start_) {
-    this->dsc_.data = this->data_start_;
-    this->dsc_.header.reserved_2 = 0;
-    this->dsc_.header.stride = this->get_width_stride();
-    this->dsc_.header.w = this->width_;
-    this->dsc_.header.h = this->height_;
-    this->dsc_.data_size = this->get_width_stride() * this->get_height();
-    switch (this->get_type()) {
-      case IMAGE_TYPE_BINARY:
-        this->dsc_.header.cf = LV_COLOR_FORMAT_A1;
-        break;
-
-      case IMAGE_TYPE_GRAYSCALE:
-        this->dsc_.header.cf = LV_COLOR_FORMAT_A8;
-        break;
-
-      case IMAGE_TYPE_RGB111:
-        // Rejected by the lvgl config validation
-        ESP_LOGE(TAG, "RGB111 images are not supported in LVGL.");
-        break;
-      case IMAGE_TYPE_RGB:
-        switch (this->transparency_) {
-          case TRANSPARENCY_ALPHA_CHANNEL:
-            this->dsc_.header.cf = LV_COLOR_FORMAT_ARGB8888;
-            break;
-          case TRANSPARENCY_CHROMA_KEY:
-          default:
-            this->dsc_.header.cf = LV_COLOR_FORMAT_RGB888;
-            break;
-        }
-        break;
-
-      case IMAGE_TYPE_RGB565:
-        switch (this->transparency_) {
-          case TRANSPARENCY_ALPHA_CHANNEL:
-            this->dsc_.header.cf = LV_COLOR_FORMAT_RGB565A8;
-            break;
-          default:
-            this->dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
-        }
-        break;
-    }
-  }
-  return &this->dsc_;
-}
-#endif  // USE_LVGL
+void (*image_change_hook)(Image *image, bool gone) = nullptr;
 
 bool Image::get_binary_pixel_(int x, int y) const {
   const uint32_t width_8 = ((this->width_ + 7u) / 8u) * 8u;

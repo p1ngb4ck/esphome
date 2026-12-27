@@ -26,6 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 DOMAIN = "image"
 DEPENDENCIES = ["display"]
 IS_PLATFORM_COMPONENT = True
+PACKAGE_CORE_DEFINES = ("USE_IMAGE",)
 
 # Name of the built-in static-image platform (local file / web / MDI sources).
 PLATFORM_FILE = "file"

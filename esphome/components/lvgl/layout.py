@@ -36,7 +36,7 @@ from .defines import (
     LvConstant,
     add_lv_use,
 )
-from .lv_validation import padding, size
+from .lv_validation import flex_grow, padding, size
 
 CONF_MULTIPLE_WIDGETS_PER_CELL = "multiple_widgets_per_cell"
 
@@ -54,7 +54,7 @@ FLEX_LAYOUT_SCHEMA = {
     cv.Optional(CONF_FLEX_ALIGN_TRACK, default="start"): flex_alignments,
     cv.Optional(CONF_PAD_ROW): padding,
     cv.Optional(CONF_PAD_COLUMN): padding,
-    cv.Optional(CONF_FLEX_GROW): cv.int_,
+    cv.Optional(CONF_FLEX_GROW): flex_grow,
 }
 
 FLEX_HV_STYLE = {
@@ -65,7 +65,7 @@ FLEX_HV_STYLE = {
 }
 
 FLEX_OBJ_SCHEMA = {
-    cv.Optional(CONF_FLEX_GROW): cv.int_,
+    cv.Optional(CONF_FLEX_GROW): flex_grow,
 }
 
 

@@ -88,6 +88,9 @@ class Font final
   inline int get_bpp() { return this->bpp_; }
 #ifdef USE_LVGL_FONT
   const lv_font_t *get_lv_font() const { return &this->lv_font_; }
+  // `link` belongs to the caller and stays in use until remove_fallback()
+  void add_fallback(const Font *fallback, lv_font_t *link);
+  void remove_fallback(lv_font_t *link);
 #endif
 
   const ConstVector<Glyph> &get_glyphs() const { return glyphs_; }
@@ -106,6 +109,10 @@ class Font final
   static const void *get_glyph_bitmap(lv_font_glyph_dsc_t *dsc, lv_draw_buf_t *draw_buf);
   static bool get_glyph_dsc_cb(const lv_font_t *font, lv_font_glyph_dsc_t *dsc, uint32_t unicode_letter, uint32_t next);
   const Glyph *get_glyph_data_(uint32_t unicode_letter);
+  static void undo_fallback_(void *font, void *link, void *unused);
+  static void relayout_labels_();
+  static void relayout_cb_(void *unused);
+  static lv_obj_tree_walk_res_t relayout_label_(lv_obj_t *obj, void *unused);
   uint32_t last_letter_{};
   const Glyph *last_data_{};
 #endif

@@ -32,6 +32,8 @@ TOUCHSCREENS_CONFIG = cv.maybe_simple_value(
 
 
 def touchscreen_schema(config):
+    if config == []:
+        return []
     value = cv.ensure_list(TOUCHSCREENS_CONFIG)(config)
     if value or TOUCHSCREEN_DOMAIN not in CORE.loaded_integrations:
         return value
