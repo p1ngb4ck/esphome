@@ -4,12 +4,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import esphome.codegen as cg
-from esphome.components.const import (
-    CONF_MANUFACTURER,
-    CONF_MAX_PACKET_SIZE,
-    CONF_PID,
-    CONF_SERIAL_NUMBER,
-)
+from esphome.components.const import CONF_MANUFACTURER, CONF_MAX_PACKET_SIZE, CONF_PID
 from esphome.components.esp32 import (
     VARIANT_ESP32H4,
     VARIANT_ESP32P4,
@@ -45,6 +40,7 @@ DOMAIN = "usb_host"
 CONF_VID = "vid"
 CONF_PRODUCT = "product"
 CONF_INTERFACE_DESCRIPTION = "interface_description"
+CONF_SERIAL_ID = "serial_id"
 CONF_ENABLE_HUBS = "enable_hubs"
 CONF_MAX_TRANSFER_REQUESTS = "max_transfer_requests"
 CONF_DUAL_HOST = "dual_host"
@@ -301,11 +297,11 @@ def _clients_overlap(first: ConfigType, second: ConfigType) -> bool:
 def validate_usb_clients(configs: list[ConfigType]) -> list[ConfigType]:
     # Fully wildcard entries are excluded: they match by device class, not by these fields.
     constrained = [
-        c for c in configs if CONF_SERIAL_NUMBER in c or not _matches_by_class_only(c)
+        c for c in configs if CONF_SERIAL_ID in c or not _matches_by_class_only(c)
     ]
     for first, second in itertools.combinations(constrained, 2):
-        # An entry with a serial number goes before one without
-        if first.get(CONF_SERIAL_NUMBER) != second.get(CONF_SERIAL_NUMBER):
+        # An entry with a serial id goes before one without
+        if first.get(CONF_SERIAL_ID) != second.get(CONF_SERIAL_ID):
             continue
         if _clients_overlap(first, second):
             raise cv.Invalid(

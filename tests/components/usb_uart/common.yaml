@@ -42,7 +42,7 @@ usb_uart:
         debug_prefix: "[ESP_JTAG] "
   - id: uart_11
     type: cp210x
-    serial_number: "0001"
+    serial_id: "0001"
     channels:
       - id: channel_11_1
         baud_rate: 9600

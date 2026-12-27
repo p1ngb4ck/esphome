@@ -1,12 +1,7 @@
 from collections.abc import Callable
 
 import esphome.codegen as cg
-from esphome.components.const import (
-    CONF_DATA_BITS,
-    CONF_PARITY,
-    CONF_SERIAL_NUMBER,
-    CONF_STOP_BITS,
-)
+from esphome.components.const import CONF_DATA_BITS, CONF_PARITY, CONF_STOP_BITS
 from esphome.components.esp32 import (
     VARIANT_ESP32P4,
     VARIANT_ESP32S31,
@@ -23,6 +18,7 @@ from esphome.components.uart import (
 )
 from esphome.components.usb_host import (
     CONF_PID,
+    CONF_SERIAL_ID,
     CONF_VID,
     USBClient,
     get_max_packet_size,
@@ -350,10 +346,10 @@ def channel_schema(type_: "Type") -> cv.Schema:
     return schema
 
 
-def _serial_number(value) -> str:
+def _serial_id(value) -> str:
     value = cv.string_strict(value)
     if not value.isascii() or not 1 <= len(value) <= 126:
-        raise cv.Invalid("a serial number has 1 to 126 ASCII characters")
+        raise cv.Invalid("a serial id has 1 to 126 ASCII characters")
     return value
 
 
@@ -362,7 +358,7 @@ def _entry_schema(type_: "Type") -> cv.Schema:
     schema = cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(type_.cls),
-            cv.Optional(CONF_SERIAL_NUMBER): _serial_number,
+            cv.Optional(CONF_SERIAL_ID): _serial_id,
         }
     )
     if type_.vid:
@@ -499,7 +495,7 @@ async def to_code(config: ConfigType) -> None:
                 UART_TYPES[device_type.cls_name],
                 lanes,
                 device.get(CONF_CLAIM_COMM_INTERFACE, True),
-                device.get(CONF_SERIAL_NUMBER, cg.nullptr),
+                device.get(CONF_SERIAL_ID, cg.nullptr),
             )
         )
         for index, channel in enumerate(device[CONF_CHANNELS]):

@@ -1,9 +1,9 @@
-"""Tests for the optional serial number that tells adapters of one type apart."""
+"""Tests for the optional serial id that tells adapters of one type apart."""
 
 import pytest
 
-from esphome.components.const import CONF_SERIAL_NUMBER
 from esphome.components.esp32.const import KEY_VARIANT, VARIANT_ESP32P4
+from esphome.components.usb_host import CONF_SERIAL_ID
 from esphome.components.usb_uart import CONFIG_SCHEMA
 import esphome.config_validation as cv
 from esphome.const import (
@@ -23,12 +23,12 @@ def target(set_core_config: SetCoreConfigCallable) -> None:
     )
 
 
-def _adapters(*serial_numbers: object) -> list[dict]:
+def _adapters(*serial_ids: object) -> list[dict]:
     entries = []
-    for number in serial_numbers:
+    for number in serial_ids:
         entry = {CONF_TYPE: "CP210X", CONF_CHANNELS: [{CONF_BAUD_RATE: 9600}]}
         if number is not None:
-            entry[CONF_SERIAL_NUMBER] = number
+            entry[CONF_SERIAL_ID] = number
         entries.append(entry)
     return entries
 
@@ -38,7 +38,7 @@ def _adapters(*serial_numbers: object) -> list[dict]:
 )
 def test_adapters_of_one_type_are_accepted(numbers: tuple) -> None:
     devices = CONFIG_SCHEMA(_adapters(*numbers))[CONF_DEVICES]
-    assert tuple(d.get(CONF_SERIAL_NUMBER) for d in devices) == numbers
+    assert tuple(d.get(CONF_SERIAL_ID) for d in devices) == numbers
 
 
 @pytest.mark.parametrize("numbers", [("0001", "0001"), (None, None)])
@@ -48,6 +48,6 @@ def test_two_entries_for_the_same_adapter_are_rejected(numbers: tuple) -> None:
 
 
 @pytest.mark.parametrize("number", ["", "\u00e41", "x" * 127, 1])
-def test_impossible_serial_number_is_rejected(number: object) -> None:
+def test_impossible_serial_id_is_rejected(number: object) -> None:
     with pytest.raises(cv.Invalid):
         CONFIG_SCHEMA(_adapters(number))
