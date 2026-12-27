@@ -56,11 +56,14 @@ The cores in `esphome/components/emulator/emu` keep their own licence files; tha
   widget (MIT) of the web server's advanced file browser.
 - [Zstandard](https://github.com/facebook/zstd) (Meta Platforms, BSD) - the decoder `store_yaml` uses.
 - [Espressif](https://github.com/espressif) - ESP-IDF, the OV02C10 driver and esp_ipa of esp-video-components
-  (Apache-2.0), esp-sr's echo cancellation, esp_h264, esp_new_jpeg, ESP-Hosted and elf_loader (the loader of
-  `package_manager`'s packages).
+  (Apache-2.0), esp-sr's echo cancellation, esp_h264, esp_new_jpeg and ESP-Hosted.
 - Silead - the GSL3680 firmware and driver notice, kept in `gsl3680`'s files (GPL).
 - [usb_modeswitch](https://www.draisberghof.de/usb_modeswitch/) (Josua Dietze) and BlueZ's `hid2hci` - the mode
   switch methods of `usb_host`'s `mode_switch` follow them.
+- Jes Sorensen and Bitterblue Smith - the Linux driver rtl8xxxu (GPL-2.0-only), whose register tables `usb_wifi` follows
+  ([notice](esphome/components/usb_wifi/NOTICE.md)).
+- Jaikumar - the Linux driver allo-katana-codec (GPL version 2) that `es9038q2m_katana` is ported from
+  ([notice](esphome/components/es9038q2m_katana/NOTICE.md)).
 - Telegram - the TL schema of `mtproto`.
 - [xkeyboard-config](https://gitlab.freedesktop.org/xkeyboard-config/xkeyboard-config) (freedesktop.org) - the
   keyboard layouts of `hid` are generated from its symbols files.

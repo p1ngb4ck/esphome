@@ -6,31 +6,45 @@
 
 `dev` is ESPHome's `dev` branch with every topic repository below merged in: storages and file access, USB host and
 USB devices, Bluetooth, audio, camera and video, displays and touch, HID input, networking, apps for the ESP32-P4 and
-more. Each topic repository holds one area, split into one branch per change, and documents its components.
+more, the package system and its changes to the ESPHome core included. It is the complete state the published ESP32-P4
+builds ([esp32-op4kos](https://github.com/p1ngb4ck/esp32-op4kos)) are made from. Each topic repository holds one area
+with only what it brings or changes itself, documents its components and links the topics it needs.
 
 ## Getting started
 
-Take the components you need from `dev`:
+Everything together: install this branch as your ESPHome.
+
+```
+pip install https://github.com/p1ngb4ck/esphome/archive/dev.zip
+```
+
+Only some components on a stock ESPHome: take them from their topic repositories.
 
 ```yaml
 external_components:
-  - source: github://p1ngb4ck/esphome@dev
-    components: [storage, sd_storage]
+  - source: github://p1ngb4ck/esphome-storage-interface@main
+    components: [storage]
+  - source: github://p1ngb4ck/esphome-storage-drivers@main
+    components: [sd_storage, spi]
+  - source: github://p1ngb4ck/esphome-esp32-platform@main
+    components: [esp32]
 
 storage:
 
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO21
+  miso_pin: GPIO14
+
 sd_storage:
-  clk_pin: GPIO43
-  cmd_pin: GPIO44
-  data0_pin: GPIO39
-  data1_pin: GPIO40
-  data2_pin: GPIO41
-  data3_pin: GPIO42
+  type: sd_spi
+  cs_pin: GPIO13
 ```
 
 Use your board's pins. `external_components` replaces components only; the ESPHome core of the build host stays as
-installed, so use an ESPHome version close to the `dev` this branch is based on. Only one area needed? Take it from
-its topic repository instead (`github://p1ngb4ck/esphome-<topic>@main`).
+installed. A few components need this branch's core as well, for example an SD card on SD-MMC; each topic's README names
+them. The components of this branch contain the package system's part and need this branch's core, so do not mix
+them into a stock ESPHome. Use an ESPHome version close to the `dev` the topic repositories are based on.
 
 Each topic's README starts with the most important steps; its `CONFIGURATION.md` lists every option of every
 component with examples for each variant.
@@ -50,6 +64,7 @@ component with examples for each variant.
 | [esphome-audio](https://github.com/p1ngb4ck/esphome-audio) | AAC, up to eight channels, runtime routing of outputs and microphones, echo cancellation, codec options | [README](https://github.com/p1ngb4ck/esphome-audio#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-audio/blob/main/CONFIGURATION.md) |
 | [esphome-esp-video](https://github.com/p1ngb4ck/esphome-esp-video) | HW JPEG / H.264, MIPI-CSI cameras, the display's video output, AVI player, screen capture, apps, stream receiver | [README](https://github.com/p1ngb4ck/esphome-esp-video#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-esp-video/blob/main/CONFIGURATION.md) |
 | [esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display) | MIPI DSI options, video-only bridges, scanout, LVGL RGB888, touch drivers | [README](https://github.com/p1ngb4ck/esphome-mipi-display#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-mipi-display/blob/main/CONFIGURATION.md) |
+| [esphome-lvgl](https://github.com/p1ngb4ck/esphome-lvgl) | `lvgl` on LVGL 9.6: more widgets, video output, input from HID devices, key bindings, layouts | [README](https://github.com/p1ngb4ck/esphome-lvgl#readme) |
 | [esphome-rpi-7inch-display](https://github.com/p1ngb4ck/esphome-rpi-7inch-display) | the Raspberry Pi 7" Touch Display v1 on the ESP32-P4 | [README](https://github.com/p1ngb4ck/esphome-rpi-7inch-display#readme) |
 | [esphome-dfrobot-dfr0550-display](https://github.com/p1ngb4ck/esphome-dfrobot-dfr0550-display) | the DFRobot DFR0550 5" DSI display on the ESP32-P4: FT5x06 firmware reads, I2C bus recovery | [README](https://github.com/p1ngb4ck/esphome-dfrobot-dfr0550-display#readme) |
 | [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform) | chip revision and flash detection, crash dumps, NVS tools, PSRAM speeds, boards | [README](https://github.com/p1ngb4ck/esphome-esp32-platform#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-esp32-platform/blob/main/CONFIGURATION.md) |
@@ -63,7 +78,7 @@ component with examples for each variant.
 | [esphome-phone](https://github.com/p1ngb4ck/esphome-phone) | SIP phone | [README](https://github.com/p1ngb4ck/esphome-phone#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-phone/blob/main/CONFIGURATION.md) |
 | [esphome-messenger](https://github.com/p1ngb4ck/esphome-messenger) | messenger app with a Telegram client | [README](https://github.com/p1ngb4ck/esphome-messenger#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-messenger/blob/main/CONFIGURATION.md) |
 | [esphome-pool](https://github.com/p1ngb4ck/esphome-pool) | smaller additions: ADC sensors (ACS712, ZMPT101B, ADS1115), select, S/PDIF, LVGL fixes | [README](https://github.com/p1ngb4ck/esphome-pool#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-pool/blob/main/CONFIGURATION.md) |
-| [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager) | packages built with the firmware (`.ipk`), installed, enabled and removed at runtime from a storage or from signed online repositories with one package directory per firmware; HA API, MQTT, web and YAML | [README](https://github.com/p1ngb4ck/esphome-package-manager#readme) - [Configuration](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/CONFIGURATION.md) |
+| [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager) | packages built with the firmware (`.ipk`), installed, enabled and removed at runtime from a storage or from signed online repositories with one package directory per firmware; HA API, MQTT, web and YAML | [README](https://github.com/p1ngb4ck/esphome-package-manager#readme) - [All options](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md) |
 
 ## License
 
