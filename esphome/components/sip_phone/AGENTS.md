@@ -11,4 +11,6 @@ A SIP user agent with RTP media.
   the task works with is a copy (`task_account_`) handed over from the main loop. Triggers and entities are updated
   on the main loop.
 - Ports: `sip_port`, `rtp_port`.
+- For a call view: `sip_phone.call_read` (active, ringing, in_call, name, number, initials, latin, time, mute), conditions
+  `sip_phone.is_ringing` / `is_in_call` / `is_call_active`, `sip_phone.toggle_mute`. `latin` = the name fits a Latin font.
 - No buffers when idle: media buffers exist only during a call.

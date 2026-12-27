@@ -5,9 +5,7 @@
 #include "sdp.h"
 #include "sip_message.h"
 
-#ifdef USE_SIP_PHONE_OPUS
 #include "esphome/components/audio/opus_voice.h"
-#endif
 #include "esphome/components/resampler/microphone/resampler_microphone.h"
 #include "esphome/components/ring_buffer/ring_buffer.h"
 #include "esphome/components/speaker/speaker.h"
@@ -19,9 +17,6 @@
 
 #ifdef USE_NETWORK
 #include "esphome/components/network/network_component.h"
-#endif
-#ifdef USE_API
-#include "esphome/components/api/custom_api_device.h"
 #endif
 #ifdef USE_JSON
 #include "esphome/components/json/json_util.h"
@@ -81,14 +76,18 @@ struct CallRecord {
   uint32_t duration_s;
 };
 
+struct CallInfo {
+  std::string name;
+  std::string number;
+  std::string initials;
+  std::string time;
+  bool latin;
+};
+
 class SipPhone final : public Component
 #if defined(USE_NETWORK) && defined(NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT)
     ,
                        public network::ActiveInterfaceListener
-#endif
-#ifdef USE_API
-    ,
-                       public api::CustomAPIDevice
 #endif
 {
  public:
@@ -121,6 +120,7 @@ class SipPhone final : public Component
     this->opus_bitrate_ = bitrate;
     this->opus_complexity_ = complexity;
   }
+  void set_opus_enabled(bool enabled) { this->opus_enabled_.store(enabled); }
   void set_ptime(uint16_t ptime) { this->ptime_ = ptime; }
   void set_playout_delay(uint16_t ms) { this->playout_ms_ = ms; }
   void set_ring_timeout(uint32_t ms) { this->ring_timeout_ms_ = ms; }
@@ -143,6 +143,7 @@ class SipPhone final : public Component
   void send_dtmf(std::string digits);
   void send_message(std::string destination, std::string text);
   void set_mute(bool mute);
+  void toggle_mute() { this->set_mute(!this->mute_); }
   void set_dnd(bool dnd);
   void set_auto_answer(bool auto_answer);
   void set_account(std::string server, std::string username, std::string password,
@@ -161,6 +162,12 @@ class SipPhone final : public Component
   const char *get_peer_name() const { return this->current_.peer_name; }
   const char *get_codec() const { return this->current_.codec; }
   uint32_t get_call_seconds() const;
+  bool is_ringing() const { return this->state_ == PhoneState::RINGING; }
+  bool is_in_call() const { return this->state_ == PhoneState::IN_CALL; }
+  bool is_call_active() const {
+    return this->is_ringing() || this->is_in_call() || this->state_ == PhoneState::CALLING;
+  }
+  CallInfo get_call_info() const;
   const char *get_registrar() const { return this->account_.server; }
   const Account &get_account() const { return this->account_; }
   const char *get_last_error() const { return this->last_error_; }
@@ -184,6 +191,7 @@ class SipPhone final : public Component
   Trigger<std::string> *get_dtmf_trigger() { return &this->dtmf_trigger_; }
   Trigger<std::string, std::string> *get_message_trigger() { return &this->message_trigger_; }
   Trigger<std::string> *get_state_trigger() { return &this->state_trigger_; }
+  Trigger<> *get_settings_trigger() { return &this->settings_trigger_; }
 
 #if defined(USE_NETWORK) && defined(NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT)
   void on_active_interface(network::NetworkInterface interface) override;
@@ -285,6 +293,8 @@ class SipPhone final : public Component
     uint32_t sdp_session;
     uint32_t sdp_version;
     MediaFormat format;
+    Codec codecs[MAX_CODECS];
+    uint8_t codec_count;
     char vias[MAX_VIAS][160];
     uint8_t via_count;
     char cseq_header[32];
@@ -298,8 +308,10 @@ class SipPhone final : public Component
     char ok_buf[TX_BUFFER];
   };
 
+ public:
   SipPhone() = default;
 
+ protected:
   static void sig_task_entry_(void *param);
   void sig_run_();
   void post_command_(CommandType type, const char *target, const char *text);
@@ -359,10 +371,13 @@ class SipPhone final : public Component
   bool release_media_();
   bool alloc_codec_(uint32_t rate, uint8_t channels);
   void free_media_();
+  uint8_t call_codecs_(Codec *out) const;
+  void opus_check_();
   void on_mic_data_(std::span<const uint8_t> data);
   void queue_dtmf_(const char *digits);
   void drain_rtp_(int fd);
   void start_playout_();
+  void play_pcm_(size_t bytes);
   void handle_rtp_(const uint8_t *packet, size_t len);
   void play_payload_(const uint8_t *payload, size_t len);
   void conceal_(uint16_t frames, const uint8_t *next_payload, size_t next_len);
@@ -386,6 +401,7 @@ class SipPhone final : public Component
   uint8_t codec_count_{0};
   uint32_t opus_bitrate_{64000};
   uint8_t opus_complexity_{2};
+  std::atomic<bool> opus_enabled_{true};
   OpusParams opus_params_;
   uint16_t ptime_{20};
   uint16_t playout_ms_{60};
@@ -471,10 +487,8 @@ class SipPhone final : public Component
   size_t frame_bytes_{0};
   size_t rx_pcm_capacity_{0};
   uint32_t ts_step_{0};
-#ifdef USE_SIP_PHONE_OPUS
   audio::OpusVoiceEncoder opus_encoder_;
   audio::OpusVoiceDecoder opus_decoder_;
-#endif
   G722Encoder *g722_encoder_{nullptr};
   G722Decoder *g722_decoder_{nullptr};
   uint16_t tx_seq_{0};
@@ -513,6 +527,7 @@ class SipPhone final : public Component
   Trigger<std::string> dtmf_trigger_;
   Trigger<std::string, std::string> message_trigger_;
   Trigger<std::string> state_trigger_;
+  Trigger<> settings_trigger_;
 };
 
 }

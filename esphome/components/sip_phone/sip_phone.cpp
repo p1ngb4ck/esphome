@@ -5,7 +5,9 @@
 #include "g711.h"
 #include "g722.h"
 
+#include "esphome/components/json/json_util.h"
 #include "esphome/components/md5/md5.h"
+#include "esphome/core/commands.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
@@ -27,6 +29,171 @@
 namespace esphome::sip_phone {
 
 static const char *const TAG = "sip_phone";
+
+enum class SipRun : uint8_t {
+  CALL,
+  ANSWER,
+  HANGUP,
+  DECLINE,
+  DTMF,
+  MESSAGE,
+  MUTE,
+  DND,
+  AUTO_ANSWER,
+  ACCOUNT,
+  CONTACTS,
+  ADD_CONTACT,
+  REMOVE_CONTACT,
+};
+
+struct SipCommand {
+  const char *name;
+  const char *args[6];
+  uint8_t count;
+  CommandArgType type;
+  SipRun run;
+};
+
+static constexpr SipCommand SIP_COMMANDS[] = {
+    {"sip_phone_call", {"destination"}, 1, COMMAND_ARG_STRING, SipRun::CALL},
+    {"sip_phone_answer", {}, 0, COMMAND_ARG_STRING, SipRun::ANSWER},
+    {"sip_phone_hangup", {}, 0, COMMAND_ARG_STRING, SipRun::HANGUP},
+    {"sip_phone_decline", {}, 0, COMMAND_ARG_STRING, SipRun::DECLINE},
+    {"sip_phone_send_dtmf", {"digits"}, 1, COMMAND_ARG_STRING, SipRun::DTMF},
+    {"sip_phone_send_message", {"destination", "text"}, 2, COMMAND_ARG_STRING, SipRun::MESSAGE},
+    {"sip_phone_mute", {"mute"}, 1, COMMAND_ARG_BOOL, SipRun::MUTE},
+    {"sip_phone_set_dnd", {"dnd"}, 1, COMMAND_ARG_BOOL, SipRun::DND},
+    {"sip_phone_set_auto_answer", {"auto_answer"}, 1, COMMAND_ARG_BOOL, SipRun::AUTO_ANSWER},
+    {"sip_phone_set_account",
+     {"server", "username", "password", "auth_username", "domain", "display_name"},
+     6,
+     COMMAND_ARG_STRING,
+     SipRun::ACCOUNT},
+    {"sip_phone_set_contacts", {"names", "uris"}, 2, COMMAND_ARG_STRING_ARRAY, SipRun::CONTACTS},
+    {"sip_phone_add_contact", {"name", "uri"}, 2, COMMAND_ARG_STRING, SipRun::ADD_CONTACT},
+    {"sip_phone_remove_contact", {"name"}, 1, COMMAND_ARG_STRING, SipRun::REMOVE_CONTACT},
+};
+
+static constexpr uint16_t SIP_COMMAND_COUNT = sizeof(SIP_COMMANDS) / sizeof(SIP_COMMANDS[0]);
+
+static size_t copy_command_text(const char *text, char *buffer, size_t size) {
+  if (size == 0)
+    return 0;
+  const size_t length = std::min<size_t>(std::strlen(text), size - 1);
+  std::memcpy(buffer, text, length);
+  buffer[length] = '\0';
+  return length;
+}
+
+class SipPhoneCommands final : public CommandProvider {
+ public:
+  SipPhone *phone{nullptr};
+
+  uint16_t command_count() const override { return SIP_COMMAND_COUNT; }
+
+  size_t command_name(uint16_t index, char *buffer, size_t size) const override {
+    return copy_command_text(index < SIP_COMMAND_COUNT ? SIP_COMMANDS[index].name : "", buffer, size);
+  }
+
+  uint8_t command_arg_count(uint16_t index) const override {
+    return index < SIP_COMMAND_COUNT ? SIP_COMMANDS[index].count : 0;
+  }
+
+  size_t command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const override {
+    const bool known = index < SIP_COMMAND_COUNT && arg < SIP_COMMANDS[index].count;
+    return copy_command_text(known ? SIP_COMMANDS[index].args[arg] : "", buffer, size);
+  }
+
+  CommandArgType command_arg_type(uint16_t index, uint8_t) const override {
+    return index < SIP_COMMAND_COUNT ? SIP_COMMANDS[index].type : COMMAND_ARG_STRING;
+  }
+
+  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
+                   const char **problem) override {
+    const SipCommand *command = nullptr;
+    for (const SipCommand &candidate : SIP_COMMANDS) {
+      if (std::strcmp(candidate.name, name) == 0) {
+        command = &candidate;
+        break;
+      }
+    }
+    if (command == nullptr)
+      return false;
+    if (this->phone == nullptr) {
+      *problem = "no phone";
+      return false;
+    }
+    JsonDocument document;
+    if (args != nullptr && length != 0)
+      document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
+    const JsonObjectConst root = document.as<JsonObjectConst>();
+    for (uint8_t i = 0; i < command->count; i++) {
+      if (root[command->args[i]].isNull()) {
+        *problem = "missing argument";
+        return false;
+      }
+    }
+    const auto text = [&](uint8_t index) {
+      const char *value = root[command->args[index]].as<const char *>();
+      return std::string(value != nullptr ? value : "");
+    };
+    const auto flag = [&](uint8_t index) { return root[command->args[index]].as<bool>(); };
+    const auto list = [&](uint8_t index) {
+      std::vector<std::string> out;
+      for (const JsonVariantConst item : root[command->args[index]].as<JsonArrayConst>()) {
+        const char *value = item.as<const char *>();
+        out.emplace_back(value != nullptr ? value : "");
+      }
+      return out;
+    };
+    SipPhone *phone = this->phone;
+    switch (command->run) {
+      case SipRun::CALL:
+        phone->call(text(0));
+        break;
+      case SipRun::ANSWER:
+        phone->answer();
+        break;
+      case SipRun::HANGUP:
+        phone->hangup();
+        break;
+      case SipRun::DECLINE:
+        phone->decline();
+        break;
+      case SipRun::DTMF:
+        phone->send_dtmf(text(0));
+        break;
+      case SipRun::MESSAGE:
+        phone->send_message(text(0), text(1));
+        break;
+      case SipRun::MUTE:
+        phone->set_mute(flag(0));
+        break;
+      case SipRun::DND:
+        phone->set_dnd(flag(0));
+        break;
+      case SipRun::AUTO_ANSWER:
+        phone->set_auto_answer(flag(0));
+        break;
+      case SipRun::ACCOUNT:
+        phone->set_account(text(0), text(1), text(2), text(3), text(4), text(5));
+        break;
+      case SipRun::CONTACTS:
+        phone->set_contacts(list(0), list(1));
+        break;
+      case SipRun::ADD_CONTACT:
+        phone->add_contact(text(0), text(1));
+        break;
+      case SipRun::REMOVE_CONTACT:
+        phone->remove_contact(text(0));
+        break;
+    }
+    global_commands.finish(call_id);
+    return true;
+  }
+};
+
+static SipPhoneCommands sip_commands;
 
 static constexpr uint32_t SIG_TASK_STACK = 8192;
 static constexpr uint32_t TX_RING_MS = 100;
@@ -244,22 +411,8 @@ void SipPhone::setup() {
     return;
   }
 
-#if defined(USE_API) && defined(USE_API_CUSTOM_SERVICES)
-  this->register_service(&SipPhone::call, "sip_phone_call", {"destination"});
-  this->register_service(&SipPhone::answer, "sip_phone_answer");
-  this->register_service(&SipPhone::hangup, "sip_phone_hangup");
-  this->register_service(&SipPhone::decline, "sip_phone_decline");
-  this->register_service(&SipPhone::send_dtmf, "sip_phone_send_dtmf", {"digits"});
-  this->register_service(&SipPhone::send_message, "sip_phone_send_message", {"destination", "text"});
-  this->register_service(&SipPhone::set_mute, "sip_phone_mute", {"mute"});
-  this->register_service(&SipPhone::set_dnd, "sip_phone_set_dnd", {"dnd"});
-  this->register_service(&SipPhone::set_auto_answer, "sip_phone_set_auto_answer", {"auto_answer"});
-  this->register_service(&SipPhone::set_account, "sip_phone_set_account",
-                         {"server", "username", "password", "auth_username", "domain", "display_name"});
-  this->register_service(&SipPhone::set_contacts, "sip_phone_set_contacts", {"names", "uris"});
-  this->register_service(&SipPhone::add_contact, "sip_phone_add_contact", {"name", "uri"});
-  this->register_service(&SipPhone::remove_contact, "sip_phone_remove_contact", {"name"});
-#endif
+  sip_commands.phone = this;
+  global_commands.add_provider(&sip_commands);
 
   this->set_state_(PhoneState::UNREGISTERED);
   this->publish_peer_();
@@ -420,6 +573,7 @@ void SipPhone::load_contacts_() {
 }
 
 void SipPhone::save_contacts_() {
+  this->settings_trigger_.trigger();
   RAMAllocator<ContactsPref> allocator(RAMAllocator<ContactsPref>::ALLOC_EXTERNAL);
   ContactsPref *pref = allocator.allocate(1);
   if (pref == nullptr)
@@ -436,12 +590,86 @@ void SipPhone::save_flags_() {
   flags.dnd = this->dnd_ ? 1 : 0;
   flags.auto_answer = this->auto_answer_ ? 1 : 0;
   this->flags_pref_.save(&flags);
+  this->settings_trigger_.trigger();
 }
 
 uint32_t SipPhone::get_call_seconds() const {
   if (this->state_ != PhoneState::IN_CALL)
     return 0;
   return (millis() - this->current_.started) / 1000;
+}
+
+static uint32_t next_code_point(const char *&text) {
+  const uint8_t lead = static_cast<uint8_t>(*text++);
+  if (lead < 0x80)
+    return lead;
+  int more = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : 1;
+  uint32_t code = lead & (0x3F >> more);
+  for (; more > 0 && (static_cast<uint8_t>(*text) & 0xC0) == 0x80; more--)
+    code = (code << 6) | (static_cast<uint8_t>(*text++) & 0x3F);
+  return code;
+}
+
+// Upper case letter of ASCII or Latin-1, 0 for everything else
+static uint32_t initial_of(uint32_t code) {
+  if ((code >= 'a' && code <= 'z') || (code >= 0xE0 && code <= 0xFE && code != 0xF7))
+    code -= 0x20;
+  return (code >= 'A' && code <= 'Z') || (code >= 0xC0 && code <= 0xDE && code != 0xD7) ? code : 0;
+}
+
+static void append_code_point(std::string &text, uint32_t code) {
+  if (code >= 0x80) {
+    text += static_cast<char>(0xC0 | (code >> 6));
+    code = 0x80 | (code & 0x3F);
+  }
+  text += static_cast<char>(code);
+}
+
+CallInfo SipPhone::get_call_info() const {
+  CallInfo info{};
+  info.latin = true;
+  if (!this->is_call_active())
+    return info;
+  const char *uri = this->current_.peer_uri;
+  if (strncasecmp(uri, "sip:", 4) == 0) {
+    uri += 4;
+  } else if (strncasecmp(uri, "sips:", 5) == 0) {
+    uri += 5;
+  }
+  const size_t user = strcspn(uri, "@;");
+  const bool digits = user > 0 && strspn(uri, "+*#0123456789") == user;
+  info.number.assign(uri, digits ? user : strcspn(uri, ";"));
+  info.name = this->current_.peer_name;
+  if (info.name.empty() || info.name == info.number) {
+    info.name = info.number;
+    info.number.clear();
+  }
+  uint32_t first = 0;
+  uint32_t last = 0;
+  bool word_start = true;
+  for (const char *text = info.name.c_str(); *text != '\0';) {
+    const uint32_t code = next_code_point(text);
+    if (code >= 0x180)
+      info.latin = false;
+    const uint32_t initial = word_start ? initial_of(code) : 0;
+    if (initial != 0)
+      (first == 0 ? first : last) = initial;
+    word_start = code == ' ';
+  }
+  if (first != 0 && this->current_.peer_name[0] != '\0') {
+    append_code_point(info.initials, first);
+    if (last != 0)
+      append_code_point(info.initials, last);
+  }
+  const unsigned seconds = this->get_call_seconds();
+  char clock[16];
+  if (seconds >= 3600) {
+    snprintf(clock, sizeof(clock), "%u:%02u:%02u", seconds / 3600, seconds / 60 % 60, seconds % 60);
+  } else {
+    snprintf(clock, sizeof(clock), "%u:%02u", seconds / 60, seconds % 60);
+  }
+  info.time = clock;
+  return info;
 }
 
 const CallRecord *SipPhone::recent(size_t index) const {
@@ -692,6 +920,11 @@ void SipPhone::finish_call_record_(const char *reason) {
 }
 
 void SipPhone::start_media_(const RtpParams &media) {
+  if (this->stopping_.load()) {
+    if (media.socket_fd >= 0)
+      ::close(media.socket_fd);
+    return;
+  }
   if (this->media_running_ || this->media_stopping_) {
     ESP_LOGW(TAG, "Media still busy");
     if (media.socket_fd >= 0)
@@ -785,7 +1018,6 @@ bool SipPhone::release_media_() {
 
 bool SipPhone::alloc_codec_(uint32_t rate, uint8_t channels) {
   switch (this->rtp_format_.codec) {
-#ifdef USE_SIP_PHONE_OPUS
     case Codec::OPUS:
       if (!this->opus_encoder_.start(rate, channels, this->rtp_format_.ptime,
                                      static_cast<int32_t>(this->opus_bitrate_), this->opus_complexity_, true,
@@ -798,7 +1030,6 @@ bool SipPhone::alloc_codec_(uint32_t rate, uint8_t channels) {
         return false;
       }
       return true;
-#endif
     case Codec::G722: {
       G722Encoder *encoder = alloc_external<G722Encoder>(1);
       G722Decoder *decoder = alloc_external<G722Decoder>(1);
@@ -823,10 +1054,8 @@ bool SipPhone::alloc_codec_(uint32_t rate, uint8_t channels) {
 }
 
 void SipPhone::free_media_() {
-#ifdef USE_SIP_PHONE_OPUS
   this->opus_encoder_.stop();
   this->opus_decoder_.stop();
-#endif
   free_external(this->g722_encoder_, 1);
   free_external(this->g722_decoder_, 1);
   free_external(this->tx_packet_, 12 + MAX_PAYLOAD);
@@ -837,6 +1066,23 @@ void SipPhone::free_media_() {
     ::close(this->rtp_fd_);
     this->rtp_fd_ = -1;
   }
+}
+
+uint8_t SipPhone::call_codecs_(Codec *out) const {
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < this->codec_count_; i++) {
+    if (this->codecs_[i] == Codec::OPUS && (!this->opus_enabled_.load() || !audio::opus_voice_available()))
+      continue;
+    out[count++] = this->codecs_[i];
+  }
+  return count;
+}
+
+void SipPhone::opus_check_() {
+  if (!this->opus_encoder_.is_started() || audio::opus_voice_available())
+    return;
+  this->opus_encoder_.stop();
+  this->opus_decoder_.stop();
 }
 
 void SipPhone::on_mic_data_(std::span<const uint8_t> data) {
@@ -876,13 +1122,24 @@ void SipPhone::start_playout_() {
     return;
   this->rx_started_ = true;
   memset(this->rx_pcm_, 0, this->rx_pcm_capacity_ * sizeof(int16_t));
-  size_t silence = static_cast<size_t>(this->rtp_rate_) * this->rtp_channels_ * sizeof(int16_t) *
-                   this->playout_ms_ / 1000;
-  while (silence > 0) {
-    const size_t chunk = std::min<size_t>(silence, this->rx_pcm_capacity_ * sizeof(int16_t));
-    this->speaker_->play(reinterpret_cast<const uint8_t *>(this->rx_pcm_), chunk, 0);
-    silence -= chunk;
+  const size_t total = static_cast<size_t>(this->rtp_rate_) * this->rtp_channels_ * sizeof(int16_t) *
+                       this->playout_ms_ / 1000;
+  for (size_t done = 0; done < total;) {
+    const size_t chunk = std::min<size_t>(total - done, this->rx_pcm_capacity_ * sizeof(int16_t));
+    // Speaker not ready yet: the next packet starts again
+    if (this->speaker_->play(reinterpret_cast<const uint8_t *>(this->rx_pcm_), chunk, 0) == 0 && done == 0) {
+      this->rx_started_ = false;
+      return;
+    }
+    done += chunk;
   }
+}
+
+void SipPhone::play_pcm_(size_t bytes) {
+  // Speaker not running yet: the next packet starts again with the silence
+  if (this->speaker_->play(reinterpret_cast<const uint8_t *>(this->rx_pcm_), bytes, 0) == 0 &&
+      !this->speaker_->is_running())
+    this->rx_started_ = false;
 }
 
 void SipPhone::handle_rtp_(const uint8_t *packet, size_t len) {
@@ -942,16 +1199,17 @@ void SipPhone::handle_rtp_(const uint8_t *packet, size_t len) {
 void SipPhone::play_payload_(const uint8_t *payload, size_t len) {
   size_t samples = 0;
   switch (this->rtp_format_.codec) {
-#ifdef USE_SIP_PHONE_OPUS
     case Codec::OPUS: {
       const int frames =
           this->opus_decoder_.decode(payload, len, this->rx_pcm_, this->rx_pcm_capacity_ / this->rtp_channels_);
-      if (frames <= 0)
+      if (frames <= 0) {
+        if (frames < 0)
+          this->opus_check_();
         return;
+      }
       samples = static_cast<size_t>(frames) * this->rtp_channels_;
       break;
     }
-#endif
     case Codec::G722:
       samples = this->g722_decoder_->decode(payload, len, this->rx_pcm_);
       break;
@@ -968,11 +1226,10 @@ void SipPhone::play_payload_(const uint8_t *payload, size_t len) {
     default:
       return;
   }
-  this->speaker_->play(reinterpret_cast<const uint8_t *>(this->rx_pcm_), samples * sizeof(int16_t), 0);
+  this->play_pcm_(samples * sizeof(int16_t));
 }
 
 void SipPhone::conceal_(uint16_t frames, const uint8_t *next_payload, size_t next_len) {
-#ifdef USE_SIP_PHONE_OPUS
   if (this->rtp_format_.codec != Codec::OPUS)
     return;
   for (uint16_t i = 0; i < frames; i++) {
@@ -980,11 +1237,13 @@ void SipPhone::conceal_(uint16_t frames, const uint8_t *next_payload, size_t nex
     const int decoded = fec ? this->opus_decoder_.decode(next_payload, next_len, this->rx_pcm_,
                                                          this->frame_samples_, true)
                             : this->opus_decoder_.conceal(this->rx_pcm_, this->frame_samples_);
-    if (decoded > 0)
+    if (decoded > 0) {
       this->speaker_->play(reinterpret_cast<const uint8_t *>(this->rx_pcm_),
                            static_cast<size_t>(decoded) * this->rtp_channels_ * sizeof(int16_t), 0);
+    } else if (decoded < 0) {
+      this->opus_check_();
+    }
   }
-#endif
 }
 
 void SipPhone::process_tx_() {
@@ -992,6 +1251,7 @@ void SipPhone::process_tx_() {
     this->tx_ring_->read(this->tx_pcm_, this->frame_bytes_, 0);
     if (!this->rtp_send_.load()) {
       this->tx_ts_ += this->ts_step_;
+      this->opus_check_();
       continue;
     }
     if (this->send_dtmf_frame_())
@@ -1006,15 +1266,16 @@ void SipPhone::send_audio_frame_() {
   uint8_t *payload = this->tx_packet_ + 12;
   size_t len = 0;
   switch (this->rtp_format_.codec) {
-#ifdef USE_SIP_PHONE_OPUS
     case Codec::OPUS: {
       const int bytes = this->opus_encoder_.encode(this->tx_pcm_, payload, MAX_PAYLOAD);
-      if (bytes <= 0)
+      if (bytes <= 0) {
+        if (bytes < 0)
+          this->opus_check_();
         return;
+      }
       len = static_cast<size_t>(bytes);
       break;
     }
-#endif
     case Codec::G722:
       len = this->g722_encoder_->encode(this->tx_pcm_, this->frame_samples_, payload);
       break;
@@ -1127,11 +1388,17 @@ void SipPhone::sig_run_() {
                          .tv_usec = static_cast<suseconds_t>((wait % 1000) * 1000)};
     const int n = ::select(max_fd + 1, &readable, nullptr, nullptr, wait == UINT32_MAX ? nullptr : &tv);
     if (rtp >= 0) {
+      const bool opus = this->opus_encoder_.is_started();
       if (n > 0 && FD_ISSET(rtp, &readable))
         this->drain_rtp_(rtp);
       if (this->media_on_.load(std::memory_order_acquire))
         this->process_tx_();
+      const bool opus_lost = opus && !this->opus_encoder_.is_started();
       this->rtp_users_.fetch_sub(1);
+      if (opus_lost && this->dialog_.active && this->dialog_.established) {
+        this->send_in_dialog_("BYE", nullptr, nullptr, 0);
+        this->end_dialog_("no_codec", true);
+      }
     }
     if (n < 0) {
       if (errno == EINTR)
@@ -1173,6 +1440,9 @@ bool SipPhone::teardown() {
   if (this->media_stopping_ && !this->release_media_())
     return false;
   if (this->sig_task_.is_created() && (!this->sig_parked_.load() || !this->sig_task_.deallocate()))
+    return false;
+  this->stop_media_();
+  if (this->media_running_ || this->media_stopping_)
     return false;
   if (this->sig_fd_ >= 0) {
     ::close(this->sig_fd_);
@@ -1783,9 +2053,14 @@ bool SipPhone::start_call_(const char *target) {
 
 void SipPhone::send_invite_(ClientTx &tx) {
   Dialog &d = this->dialog_;
+  d.codec_count = this->call_codecs_(d.codecs);
+  if (d.codec_count == 0) {
+    this->end_dialog_("no_codec", false);
+    return;
+  }
   SipWriter body(this->scratch_, sizeof(this->scratch_));
-  write_sdp_offer(body, this->local_ip_, d.rtp_port, d.sdp_session, d.sdp_version, this->codecs_,
-                  this->codec_count_, this->opus_params_, this->ptime_, Direction::SENDRECV);
+  write_sdp_offer(body, this->local_ip_, d.rtp_port, d.sdp_session, d.sdp_version, d.codecs, d.codec_count,
+                  this->opus_params_, this->ptime_, Direction::SENDRECV);
   this->new_branch_(tx.branch, sizeof(tx.branch));
   copy_str(tx.method, sizeof(tx.method), "INVITE");
   copy_str(tx.ruri, sizeof(tx.ruri), d.remote_target);
@@ -2118,7 +2393,7 @@ void SipPhone::handle_invite_response_(ClientTx &tx, const SipMessage &msg) {
       this->end_dialog_("no_codec", false);
       return;
     }
-    d.format = choose_format(sdp, this->codecs_, this->codec_count_);
+    d.format = choose_format(sdp, d.codecs, d.codec_count);
     d.format.ptime = sdp.ptime;
     if (d.format.codec == Codec::NONE) {
       this->send_in_dialog_("BYE", nullptr, nullptr, 0);
@@ -2271,7 +2546,7 @@ void SipPhone::handle_request_(const SipMessage &msg, const struct sockaddr_in &
         this->end_dialog_("no_codec", true);
         return;
       }
-      d.format = choose_format(sdp, this->codecs_, this->codec_count_);
+      d.format = choose_format(sdp, d.codecs, d.codec_count);
       d.format.ptime = sdp.ptime;
       Event event{};
       event.type = EventType::ESTABLISHED;
@@ -2380,7 +2655,9 @@ void SipPhone::handle_invite_(const SipMessage &msg, const struct sockaddr_in &f
   Span body = msg.body();
   if (!body.empty()) {
     SdpInfo sdp;
-    if (!parse_sdp(body, sdp) || choose_format(sdp, this->codecs_, this->codec_count_).codec == Codec::NONE) {
+    Codec codecs[MAX_CODECS];
+    const uint8_t codec_count = this->call_codecs_(codecs);
+    if (!parse_sdp(body, sdp) || choose_format(sdp, codecs, codec_count).codec == Codec::NONE) {
       this->respond_(msg, from, 488, "Not Acceptable Here", nullptr, nullptr);
       return;
     }
@@ -2446,19 +2723,27 @@ void SipPhone::answer_call_() {
   }
   d.established = true;
   d.ring_deadline = 0;
+  d.codec_count = this->call_codecs_(d.codecs);
   char *body = this->scratch_;
   SipWriter w(body, TX_BUFFER);
   if (d.late_offer) {
-    write_sdp_offer(w, this->local_ip_, d.rtp_port, d.sdp_session, d.sdp_version, this->codecs_, this->codec_count_,
-                    this->opus_params_, this->ptime_, Direction::SENDRECV);
-  } else {
-    SdpInfo sdp;
-    if (!parse_sdp(Span{d.offer, static_cast<uint16_t>(d.offer_len)}, sdp)) {
+    if (d.codec_count == 0) {
       this->respond_dialog_(488, "Not Acceptable Here", nullptr, 0, false);
       this->end_dialog_("no_codec", false);
       return;
     }
-    d.format = choose_format(sdp, this->codecs_, this->codec_count_);
+    write_sdp_offer(w, this->local_ip_, d.rtp_port, d.sdp_session, d.sdp_version, d.codecs, d.codec_count,
+                    this->opus_params_, this->ptime_, Direction::SENDRECV);
+  } else {
+    SdpInfo sdp;
+    const bool parsed = parse_sdp(Span{d.offer, static_cast<uint16_t>(d.offer_len)}, sdp);
+    if (parsed)
+      d.format = choose_format(sdp, d.codecs, d.codec_count);
+    if (!parsed || d.format.codec == Codec::NONE) {
+      this->respond_dialog_(488, "Not Acceptable Here", nullptr, 0, false);
+      this->end_dialog_("no_codec", false);
+      return;
+    }
     write_sdp_answer(w, this->local_ip_, d.rtp_port, d.sdp_session, d.sdp_version, sdp, d.format, this->opus_params_,
                      answer_direction(sdp.direction));
     if (!w.ok()) {
@@ -2494,7 +2779,7 @@ void SipPhone::handle_reinvite_(const SipMessage &msg, const struct sockaddr_in 
     this->respond_(msg, from, 488, "Not Acceptable Here", nullptr, nullptr);
     return;
   }
-  MediaFormat format = choose_format(sdp, this->codecs_, this->codec_count_);
+  MediaFormat format = choose_format(sdp, d.codecs, d.codec_count);
   if (format.codec != d.format.codec) {
     this->respond_(msg, from, 488, "Not Acceptable Here", nullptr, nullptr);
     return;
