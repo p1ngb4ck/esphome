@@ -100,7 +100,7 @@ UART_FLOW_CONTROL_OPTIONS = (
     .enum("UARTFlowControl")
     .options("NONE", "RTS_CTS", "XON_XOFF", prefix="UART_FLOW_CONTROL_")
 )
-# The drivers whose chips have it; CH34x: ch34x.cpp, CH341_PIDS
+# The drivers whose chips have it
 FLOW_CONTROL_BY_DRIVER = {
     "CH34X": ("NONE", "RTS_CTS"),
     "CH934X": ("NONE", "RTS_CTS"),
@@ -108,7 +108,6 @@ FLOW_CONTROL_BY_DRIVER = {
     "FT23XX": ("NONE", "RTS_CTS", "XON_XOFF"),
     "PL2303": ("NONE", "RTS_CTS", "XON_XOFF"),
 }
-CH34X_FLOW_CONTROL_PIDS = (0x5523, 0x7522, 0x7523)
 CH348Q_MODEM_PORTS = 4
 
 
@@ -396,13 +395,6 @@ CONFIG_SCHEMA = cv.All(
 
 def _line_problem(device: ConfigType, port: int, option: str) -> str | None:
     kind = _TYPES_BY_NAME[device[CONF_TYPE]]
-    if (
-        option == CONF_FLOW_CONTROL
-        and kind.driver == "CH34X"
-        and device[CONF_PID] not in CH34X_FLOW_CONTROL_PIDS
-    ):
-        pids = ", ".join(f"0x{pid:04X}" for pid in CH34X_FLOW_CONTROL_PIDS)
-        return f"'{CONF_FLOW_CONTROL}' works on CH34x only with pid {pids}"
     if kind.name == "CH348Q" and port >= CH348Q_MODEM_PORTS:
         return f"CH348Q has DTR, RTS and CTS only on its first {CH348Q_MODEM_PORTS} channels"
     if option == CONF_DTR and kind.name.startswith("CH9344") and port > 0:

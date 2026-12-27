@@ -30,6 +30,8 @@ Rules:
   `set_modem_control()` meanwhile holds the other side back. Turning it off takes back an RTS that it had switched on,
   unless `set_modem_control()` was called since. With it on any port of a CH9344 at connect, every port sends the mode
   register after its setup, since each port's setup clears it.
+- Flow control of CH34x: RTS/CTS only. CH340 / CH341 (`CH341_PIDS`) have a register for it, all others bit 7 beside DTR and
+  RTS in the modem request (WCH's Linux driver github.com/WCHSoftGroup/ch343ser_linux, GPL-2.0+, no code taken).
 - `status.data` / `status.data_len` of a control reply hold the reply alone: `usb_host` has taken the setup packet off.
 - Register facts of CH934x: WCH's Linux driver github.com/WCHSoftGroup/ch9344ser_linux (V2.3, GPL-2.0+, no code taken),
   pins from the datasheets CH348 1C and CH9344 V1C / V1E.

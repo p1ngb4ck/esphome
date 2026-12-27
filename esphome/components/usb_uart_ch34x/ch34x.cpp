@@ -16,12 +16,18 @@ using namespace bytebuffer;
 static constexpr uint8_t CH341_REQ_MODEM_CTRL = 0xA4;
 static constexpr uint8_t CH341_BIT_DTR = 1 << 5;
 static constexpr uint8_t CH341_BIT_RTS = 1 << 6;
+static constexpr uint8_t CH343_BIT_RTSCTS = 1 << 7;
 
 static constexpr uint8_t CH341_REQ_WRITE_REG = 0x9A;
 static constexpr uint8_t CH341_REG_FLOW_CTL = 0x27;
 static constexpr uint8_t CH341_FLOW_CTL_NONE = 0x00;
 static constexpr uint8_t CH341_FLOW_CTL_RTSCTS = 0x01;
 static constexpr uint16_t CH341_PIDS[] = {0x5523, 0x7522, 0x7523};
+
+// The other chips have flow control as a bit beside DTR and RTS
+static bool has_flow_ctl_reg(uint16_t pid) {
+  return std::find(std::begin(CH341_PIDS), std::end(CH341_PIDS), pid) != std::end(CH341_PIDS);
+}
 
 struct CH34xEntry {
   const char *name;
@@ -106,9 +112,7 @@ void USBUartTypeCH34X::dump_config() {
 
 bool USBUartTypeCH34X::config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok,
                                    const uint8_t *response) {
-  const bool has_flow_ctl_reg =
-      std::find(std::begin(CH341_PIDS), std::end(CH341_PIDS), this->pid_) != std::end(CH341_PIDS);
-  if (!has_flow_ctl_reg && step >= 1)
+  if (!has_flow_ctl_reg(this->pid_) && step >= 1)
     step++;
 
   const uint8_t port = channel->cdc_dev_.device_port;
@@ -180,8 +184,11 @@ void USBUartTypeCH34X::modem_control_transfer(USBUartChannelBase *channel) {
   uint8_t request = CH341_REQ_MODEM_CTRL + port;
   if (port >= 2)
     request += 0xE;
-  const uint8_t control = (channel->dtr_ ? CH341_BIT_DTR : 0) | (channel->rts_ ? CH341_BIT_RTS : 0);
-  ESP_LOGD(TAG, "MODEM_CTRL: DTR=%s RTS=%s", ONOFF(channel->dtr_), ONOFF(channel->rts_));
+  const bool rts_cts =
+      channel->flow_control_ == uart::UART_FLOW_CONTROL_RTS_CTS && !has_flow_ctl_reg(this->pid_);
+  const uint8_t control = (channel->dtr_ ? CH341_BIT_DTR : 0) | (channel->rts_ ? CH341_BIT_RTS : 0) |
+                          (rts_cts ? CH343_BIT_RTSCTS : 0);
+  ESP_LOGD(TAG, "MODEM_CTRL: DTR=%s RTS=%s RTS/CTS=%s", ONOFF(channel->dtr_), ONOFF(channel->rts_), ONOFF(rts_cts));
   this->config_transfer_(USB_VENDOR_DEV | usb_host::USB_DIR_OUT, request, static_cast<uint16_t>(~control), 0);
 }
 
