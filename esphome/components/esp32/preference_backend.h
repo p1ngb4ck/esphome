@@ -4,6 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifdef USE_ESP32_PREFERENCES_STORAGE
+namespace esphome::storage {
+class KeyValueStorage;
+}
+#endif
+
 namespace esphome::esp32 {
 
 enum class PreferenceStorage : uint8_t {
@@ -19,6 +25,9 @@ class ESP32PreferenceBackend final {
   bool sync();
   bool is_valid() const { return this->storage != PreferenceStorage::PREFERENCE_STORAGE_NONE; }
 
+#ifdef USE_ESP32_PREFERENCES_STORAGE
+  storage::KeyValueStorage *kv{nullptr};
+#endif
   uint32_t key{0};
   uint16_t rtc_offset{0};   // RTC path: byte offset into the RTC storage region
   uint8_t length_words{0};  // RTC path: data length in 32-bit words

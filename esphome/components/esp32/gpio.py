@@ -51,7 +51,11 @@ from .gpio_esp32_h4 import ESP32_H4_PIN_SPEC
 from .gpio_esp32_h21 import ESP32_H21_PIN_SPEC
 from .gpio_esp32_p4 import ESP32_P4_PIN_SPEC
 from .gpio_esp32_s2 import ESP32_S2_PIN_SPEC
-from .gpio_esp32_s3 import ESP32_S3_PIN_SPEC, esp32_s3_final_validate_pins
+from .gpio_esp32_s3 import (
+    ESP32_S3_PIN_SPEC,
+    esp32_s3_final_validate_pins,
+    esp32_s3_octal_psram_pins,
+)
 from .gpio_esp32_s31 import ESP32_S31_PIN_SPEC
 
 ESP32InternalGPIOPin = esp32_ns.class_("ESP32InternalGPIOPin", cg.InternalGPIOPin)
@@ -111,6 +115,23 @@ _esp32_pin_specs: dict[str, ESP32PinSpec] = {
 _final_validations: dict[str, Callable[[ConfigType], None]] = {
     VARIANT_ESP32S3: esp32_s3_final_validate_pins,
 }
+
+
+def chip_pins() -> int:
+    variant = CORE.data[KEY_ESP32][KEY_VARIANT]
+    spec = _esp32_pin_specs[variant]
+    mask = 0
+    for number in (
+        *spec.error_pins,
+        *spec.fatal_pins,
+        *spec.warning_pins,
+        *spec.strapping_pins,
+        *spec.usb_jtag_pins,
+        *(esp32_s3_octal_psram_pins(CORE.config or {}) if variant == VARIANT_ESP32S3 else ()),
+    ):
+        if 0 <= number < 64:
+            mask |= 1 << number
+    return mask
 
 
 def gpio_pin_number_validator(value):

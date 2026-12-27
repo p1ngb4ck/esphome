@@ -25,6 +25,15 @@ ESP32_S3_PIN_SPEC = ESP32PinSpec(
 )
 
 
+def esp32_s3_octal_psram_pins(full_config: ConfigType) -> list[int]:
+    from esphome.components.psram import DOMAIN as PSRAM_DOMAIN, TYPE_OCTAL
+
+    psram_config = full_config.get(PSRAM_DOMAIN, {})
+    if psram_config.get(CONF_DISABLED) or psram_config.get(CONF_MODE) != TYPE_OCTAL:
+        return []
+    return list(_ESP32S3R8_PSRAM_PINS)
+
+
 def esp32_s3_final_validate_pins(full_config: ConfigType) -> None:
     """Warn about GPIO33-37 usage, but only when octal PSRAM (which uses them) is set.
 

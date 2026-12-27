@@ -8,13 +8,13 @@
 #include <cstring>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <esp_task.h>
+#include <sdkconfig.h>
 #ifdef USE_ESP32_BOOT_RAM_PROBE
 #include <cinttypes>
 #include <esp_heap_caps.h>
 #include "esphome/core/log.h"
 #endif
-#include <esp_task.h>
-#include <sdkconfig.h>
 
 // esp32/__init__.py takes IDF's 512 B newlib printf allowance back off the task stacks on picolibc;
 // fail if this build uses newlib or IDF no longer adds it, so the trim is removed

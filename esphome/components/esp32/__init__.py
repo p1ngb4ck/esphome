@@ -19,7 +19,6 @@ from esphome.components.const import (
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_ADVANCED,
-    CONF_API,
     CONF_BOARD,
     CONF_COMPONENTS,
     CONF_DISABLED,
@@ -27,7 +26,6 @@ from esphome.const import (
     CONF_ENABLE_OTA_ROLLBACK,
     CONF_ESPHOME,
     CONF_FRAMEWORK,
-    CONF_ID,
     CONF_IGNORE_EFUSE_CUSTOM_MAC,
     CONF_IGNORE_EFUSE_MAC_CRC,
     CONF_LOG_LEVEL,
@@ -56,7 +54,7 @@ from esphome.const import (
     Toolchain,
     __version__,
 )
-from esphome.core import CORE, ID, EsphomeError, HexInt, TimePeriod
+from esphome.core import CORE, EsphomeError, HexInt
 from esphome.core.config import BOARD_MAX_LENGTH
 from esphome.coroutine import CoroPriority, coroutine_with_priority
 from esphome.espidf.component import IDFComponent, generate_idf_components
@@ -65,7 +63,6 @@ from esphome.espidf.toolchain import _get_idf_path
 import esphome.final_validate as fv
 from esphome.helpers import (
     copy_file_if_changed,
-    fnv1_hash,
     path_define_flag,
     rmtree,
     write_file_if_changed,
@@ -123,22 +120,6 @@ from .const import (
 from .gpio import esp32_pin_to_code  # noqa: F401
 
 _LOGGER = logging.getLogger(__name__)
-
-CHIP_REVISION_ACTION = "chip_revision"
-ChipRevisionAction = esp32_ns.class_("ChipRevisionAction")
-NVS_ACTIONS = {
-    "nvs_list": esp32_ns.class_("NvsListAction"),
-    "nvs_erase": esp32_ns.class_("NvsEraseAction"),
-}
-FLASH_ACTIONS = {
-    "flash_info": esp32_ns.class_("FlashInfoAction"),
-    "flash_verify": esp32_ns.class_("FlashVerifyAction"),
-}
-COREDUMP_ACTIONS = {
-    "coredump_info": esp32_ns.class_("CoredumpInfoAction"),
-    "coredump_read": esp32_ns.class_("CoredumpReadAction"),
-    "coredump_erase": esp32_ns.class_("CoredumpEraseAction"),
-}
 
 AUTO_LOAD = ["preferences"]
 CODEOWNERS = ["@esphome/core"]
@@ -1288,9 +1269,6 @@ def add_idf_component(
     ref: str | None = None,
     path: str | None = None,
     override_path: str | None = None,
-    refresh: TimePeriod | None = None,
-    components: list[str] | None = None,
-    submodules: list[str] | None = None,
 ):
     """Add an esp-idf component to the project.
 
@@ -1300,50 +1278,24 @@ def add_idf_component(
         ref: Git ref (tag/branch/commit)
         path: Path within repository
         override_path: Override path for built-in components (to replace ESP-IDF built-in components)
-        refresh: Deprecated
-        components: Deprecated
-        submodules: Deprecated
     """
     if not repo and not ref and not path and not override_path:
         raise ValueError("Requires at least one of repo, ref, path, or override_path")
-    if refresh or submodules or components:
-        _LOGGER.warning(
-            "The refresh, components and submodules parameters in add_idf_component() are "
-            "deprecated and will be removed in ESPHome 2026.1. If you are seeing this, report "
-            "an issue to the external_component author and ask them to update it."
-        )
     components_registry = CORE.data[KEY_ESP32][KEY_COMPONENTS]
-    if components:
-        for comp in components:
-            existing = components_registry.get(comp)
-            if existing and existing.get(KEY_REF) != ref:
-                _LOGGER.warning(
-                    "IDF component %s version conflict %s replaced by %s",
-                    comp,
-                    existing.get(KEY_REF),
-                    ref,
-                )
-            components_registry[comp] = {
-                KEY_REPO: repo,
-                KEY_REF: ref,
-                KEY_PATH: f"{path}/{comp}" if path else comp,
-                KEY_OVERRIDE_PATH: override_path,
-            }
-    else:
-        existing = components_registry.get(name)
-        if existing and existing.get(KEY_REF) != ref:
-            _LOGGER.warning(
-                "IDF component %s version conflict %s replaced by %s",
-                name,
-                existing.get(KEY_REF),
-                ref,
-            )
-        components_registry[name] = {
-            KEY_REPO: repo,
-            KEY_REF: ref,
-            KEY_PATH: path,
-            KEY_OVERRIDE_PATH: override_path,
-        }
+    existing = components_registry.get(name)
+    if existing and existing.get(KEY_REF) != ref:
+        _LOGGER.warning(
+            "IDF component %s version conflict %s replaced by %s",
+            name,
+            existing.get(KEY_REF),
+            ref,
+        )
+    components_registry[name] = {
+        KEY_REPO: repo,
+        KEY_REF: ref,
+        KEY_PATH: path,
+        KEY_OVERRIDE_PATH: override_path,
+    }
 
 
 def get_managed_component_require_names() -> list[str]:
@@ -3308,33 +3260,13 @@ def has_coredump_partition(config: ConfigType) -> bool:
 
 
 @coroutine_with_priority(CoroPriority.FINAL)
-async def _add_api_actions() -> None:
-    if CONF_API not in CORE.config:
+async def _add_commands() -> None:
+    if "json" not in CORE.loaded_integrations:
         return
-    cg.add_define("USE_ESP32_CHIP_REVISION_ACTION")
-    cg.add_define("USE_API_USER_DEFINED_ACTIONS")
-    cg.add_define("USE_API_CUSTOM_SERVICES")
-    cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES")
-    cg.add_define("USE_API_USER_DEFINED_ACTION_RESPONSES_JSON")
-    api = await cg.get_variable(CORE.config[CONF_API][CONF_ID])
-    action = cg.new_Pvariable(
-        ID("esp32_chip_revision_action", True, ChipRevisionAction),
-        fnv1_hash(CHIP_REVISION_ACTION),
-    )
-    cg.add(api.register_user_service(action))
-    cg.add_define("USE_ESP32_FLASH_ACTIONS")
-    for name, action_class in FLASH_ACTIONS.items():
-        action = cg.new_Pvariable(ID(f"esp32_{name}_action", True, action_class), fnv1_hash(name))
-        cg.add(api.register_user_service(action))
-    cg.add_define("USE_ESP32_NVS_ACTIONS")
-    for name, action_class in NVS_ACTIONS.items():
-        action = cg.new_Pvariable(ID(f"esp32_{name}_action", True, action_class), fnv1_hash(name))
-        cg.add(api.register_user_service(action))
+    cg.add_define("USE_ESP32_COMMANDS")
     if has_coredump_partition(CORE.config[PLATFORM_ESP32]):
         cg.add_define("USE_ESP32_COREDUMP_ACTIONS")
-        for name, action_class in COREDUMP_ACTIONS.items():
-            action = cg.new_Pvariable(ID(f"esp32_{name}_action", True, action_class), fnv1_hash(name))
-            cg.add(api.register_user_service(action))
+    cg.add(esp32_ns.register_commands())
 
 
 @coroutine_with_priority(CoroPriority.FINAL)
@@ -4744,6 +4676,9 @@ async def to_code(config):
     # FINAL priority: runs after every network/coexistence request_*() call
     CORE.add_job(_reconcile_network_sdkconfig)
 
+    # FINAL priority: runs after every require_certificate_bundle() call
+    CORE.add_job(_reconcile_certificate_bundle_sdkconfig)
+
     # FINAL priority: patch IDF 6.1.0 Kconfig 'default 0' bool symbols before cmake runs
     CORE.add_job(_patch_idf_kconfig_files)
 
@@ -4809,7 +4744,7 @@ async def to_code(config):
     # esp32_hw_jpeg_required flag and no-ops if nothing requested it.
     CORE.add_job(_init_hw_jpeg)
     CORE.add_job(_init_h264_encoder)
-    CORE.add_job(_add_api_actions)
+    CORE.add_job(_add_commands)
 
     # Write EXCLUDE_COMPONENTS at FINAL priority after all components have had
     # a chance to call include_builtin_idf_component() to re-enable components they need.
@@ -4833,6 +4768,49 @@ _EXFAT_PATCHES = (
     ("FF_USE_TRIM", "0"),
 )
 _EXFAT_MARKER = ".esphome_exfat_override"
+_REGISTRY_MARKER = ".esphome_registry_patch"
+
+
+def sync_registry_component(
+    namespace: str, name: str, version: str, patches: Iterable[tuple[str, str, str]]
+) -> str:
+    import hashlib
+    import io
+    import shutil
+    import zipfile
+
+    from esphome.external_files import compute_local_file_path, download_content
+
+    patches = tuple(patches)
+    url = (
+        f"https://components-file.espressif.com/components/{namespace}/{name}/{version}/"
+        f"{namespace}__{name}-v{version.replace('~', '_')}.zip"
+    )
+    stamp = hashlib.sha256(repr((url, patches)).encode()).hexdigest()
+    dest = Path(CORE.build_path) / "components-src" / f"{namespace}__{name}"
+    marker = dest / _REGISTRY_MARKER
+    if marker.is_file() and marker.read_text() == stamp:
+        return str(dest)
+    archive = download_content(url, compute_local_file_path("esp32", url))
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        zf.extractall(dest)
+    for rel, old, new in patches:
+        target = dest / rel
+        text = target.read_text(encoding="utf-8") if target.is_file() else ""
+        if text.count(old) != 1:
+            raise cv.Invalid(
+                f"{namespace}/{name} {version}: the patch of {rel} does not apply "
+                f"-- the text it replaces is missing or appears more than once"
+            )
+        target.write_text(text.replace(old, new, 1), encoding="utf-8")
+    marker.write_text(stamp)
+    return str(dest)
+
+
+CMAKE_MINIMUM_PATCH = ("cmake_minimum_required(VERSION 3.5)", "cmake_minimum_required(VERSION 3.5...3.10)")
 
 
 def _sync_exfat_fatfs_override(enabled: bool, idf_ver: str, variant: str) -> str | None:
@@ -4933,6 +4911,135 @@ def _sync_exfat_fatfs_override(enabled: bool, idf_ver: str, variant: str) -> str
     return str(dest)
 
 
+_SDMMC_MARKER = ".esphome_sdmmc_auto_stop"
+_SDMMC_TRANS = "src/sd_trans_sdmmc.c"
+_SDMMC_PATCHES = (
+    (
+        "    xSemaphoreTake(slot_ctx->ctlr->mutex, portMAX_DELAY);\n",
+        "    xSemaphoreTake(slot_ctx->ctlr->mutex, portMAX_DELAY);\n"
+        "    const bool auto_stop_wait = cmdinfo->data != NULL && cmd_needs_auto_stop(cmdinfo);\n",
+    ),
+    (
+        "    sd_host_handle_idle_state_events(slot_ctx);\n",
+        "    sd_host_handle_idle_state_events(slot_ctx);\n"
+        "    if (auto_stop_wait) {\n"
+        "        portENTER_CRITICAL(&slot_ctx->ctlr->spinlock);\n"
+        "        sdmmc_ll_clear_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_LL_EVENT_ACD);\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_LL_EVENT_ACD, true);\n"
+        "        portEXIT_CRITICAL(&slot_ctx->ctlr->spinlock);\n"
+        "    }\n",
+    ),
+    (
+        "    slot_ctx->ctlr->is_app_cmd = (ret == ESP_OK && cmdinfo->opcode == MMC_APP_CMD);\n",
+        "    if (auto_stop_wait) {\n"
+        "        uint32_t stop_seen = unhandled_events.sdmmc_status;\n"
+        "        while (ret == ESP_OK && (stop_seen & SDMMC_LL_EVENT_ACD) == 0) {\n"
+        "            sd_host_sdmmc_event_t stop_evt = {};\n"
+        "            if (sd_host_wait_for_event(slot_ctx, cmdinfo->timeout_ms / portTICK_PERIOD_MS, &stop_evt) != ESP_OK) {\n"
+        "                ret = ESP_ERR_TIMEOUT;\n"
+        "                break;\n"
+        "            }\n"
+        "            stop_seen |= stop_evt.sdmmc_status;\n"
+        "        }\n"
+        "    }\n"
+        "    slot_ctx->ctlr->is_app_cmd = (ret == ESP_OK && cmdinfo->opcode == MMC_APP_CMD);\n",
+    ),
+    (
+        "out:\n#if CONFIG_PM_ENABLE\n",
+        "out:\n"
+        "    if (auto_stop_wait) {\n"
+        "        portENTER_CRITICAL(&slot_ctx->ctlr->spinlock);\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_LL_EVENT_ACD, false);\n"
+        "        portEXIT_CRITICAL(&slot_ctx->ctlr->spinlock);\n"
+        "    }\n"
+        "#if CONFIG_PM_ENABLE\n",
+    ),
+    (
+        '        ESP_LOGD(TAG, "%s: error 0x%x  (status=%08"PRIx32")", __func__, err, status);\n',
+        '        ESP_LOGE(TAG, "%s: error 0x%x  (status=%08"PRIx32")", __func__, err, status);\n',
+    ),
+    (
+        '        ESP_LOGD(TAG, "%s: error 0x%x (status=%08"PRIx32")", __func__, cmd->error, status);\n',
+        '        ESP_LOGE(TAG, "%s: error 0x%x (status=%08"PRIx32")", __func__, cmd->error, status);\n',
+    ),
+)
+_SDMMC_HOST = "src/sd_host_sdmmc.c"
+_SDMMC_HOST_PATCHES = (
+    (
+        "    /* Disable SDIO interrupt */\n"
+        "    if (slot_ctx->slot_id == 0) {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT0, false);\n"
+        "        sdmmc_ll_clear_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT0);\n"
+        "    } else {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT1, false);\n"
+        "        sdmmc_ll_clear_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT1);\n"
+        "    }\n",
+        "    /* Disable SDIO interrupt */\n"
+        "    portENTER_CRITICAL(&slot_ctx->ctlr->spinlock);\n"
+        "    if (slot_ctx->slot_id == 0) {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT0, false);\n"
+        "        sdmmc_ll_clear_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT0);\n"
+        "    } else {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT1, false);\n"
+        "        sdmmc_ll_clear_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT1);\n"
+        "    }\n"
+        "    portEXIT_CRITICAL(&slot_ctx->ctlr->spinlock);\n",
+    ),
+    (
+        "    /* Re-enable SDIO interrupt */\n"
+        "    if (slot_ctx->slot_id == 0) {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT0, true);\n"
+        "    } else {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT1, true);\n"
+        "    }\n",
+        "    /* Re-enable SDIO interrupt */\n"
+        "    portENTER_CRITICAL(&slot_ctx->ctlr->spinlock);\n"
+        "    if (slot_ctx->slot_id == 0) {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT0, true);\n"
+        "    } else {\n"
+        "        sdmmc_ll_enable_interrupt(slot_ctx->ctlr->hal.dev, SDMMC_INTMASK_IO_SLOT1, true);\n"
+        "    }\n"
+        "    portEXIT_CRITICAL(&slot_ctx->ctlr->spinlock);\n",
+    ),
+    (
+        "        sdmmc_ll_enable_interrupt(ctlr->hal.dev, sdio_pending, false);\n",
+        "        portENTER_CRITICAL_ISR(&ctlr->spinlock);\n"
+        "        sdmmc_ll_enable_interrupt(ctlr->hal.dev, sdio_pending, false);\n"
+        "        portEXIT_CRITICAL_ISR(&ctlr->spinlock);\n",
+    ),
+)
+
+
+def add_sdmmc_auto_stop_fix() -> None:
+    import shutil
+
+    from esphome.espidf.framework import _get_framework_path, check_esp_idf_install
+
+    idf_ver = str(CORE.data[KEY_ESP32][KEY_IDF_VERSION])
+    src = _get_framework_path(idf_ver) / "components" / "esp_driver_sdmmc"
+    if not src.is_dir():
+        check_esp_idf_install(idf_ver, targets=[get_esp32_variant()])
+    if not (src / _SDMMC_TRANS).is_file():
+        return
+    dest = Path(CORE.build_path) / "components-src" / "esp_driver_sdmmc"
+    marker = dest / _SDMMC_MARKER
+    stamp = f"v3:{idf_ver}"
+    if not (marker.is_file() and marker.read_text() == stamp):
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(src, dest)
+        for name, patches in ((_SDMMC_TRANS, _SDMMC_PATCHES), (_SDMMC_HOST, _SDMMC_HOST_PATCHES)):
+            target = dest / name
+            text = target.read_text() if target.is_file() else ""
+            for old, new in patches:
+                if text.count(old) != 1:
+                    raise cv.Invalid(f"sd_storage: the SDMMC auto stop patch does not fit {name} of IDF {idf_ver}")
+                text = text.replace(old, new, 1)
+            target.write_text(text)
+        marker.write_text(stamp)
+    add_idf_component(name="esp_driver_sdmmc", override_path=str(dest))
+
+
 @dataclass
 class PartitionEntry:
     name: str
@@ -4953,6 +5060,13 @@ EEPROM_SIZE = 0x1000  # Arduino only
 SPIFFS_SIZE = 0xF000  # Arduino only
 ARDUINO_NVS_SIZE = 0x60000
 IDF_NVS_SIZE = 0x70000
+IDF_NVS_SIZE_WITH_EXTERNAL = 0x5000
+
+
+def _idf_nvs_size() -> int:
+    if (CORE.config.get("preferences") or {}).get("external_nvs") is not None:
+        return IDF_NVS_SIZE_WITH_EXTERNAL
+    return IDF_NVS_SIZE
 
 
 def _get_partition_overhead() -> int:
@@ -4968,7 +5082,7 @@ def _get_partition_overhead() -> int:
     if CORE.using_arduino:
         overhead += EEPROM_SIZE + SPIFFS_SIZE + ARDUINO_NVS_SIZE
     else:
-        overhead += IDF_NVS_SIZE
+        overhead += _idf_nvs_size()
     return overhead
 
 
@@ -5088,7 +5202,7 @@ def _partition_entries(app_size: int) -> list[PartitionEntry]:
         )
     else:
         partitions.append(
-            PartitionEntry(name="nvs", type="data", subtype="nvs", size=IDF_NVS_SIZE)
+            PartitionEntry(name="nvs", type="data", subtype="nvs", size=_idf_nvs_size())
         )
     partitions.extend(CORE.data[KEY_ESP32].get(KEY_CUSTOM_PARTITIONS, {}).values())
     return partitions
@@ -5549,6 +5663,12 @@ def process_stacktrace(config, line, backtrace_state):
 
 # ========== Hardware JPEG Decoder/Encoder ==========
 
+JPEGDEC_LIBRARY = (
+    "JPEGDEC",
+    "1.8.4",
+    "https://github.com/esphome-libs/JPEGDEC#1.8.4-esphome.4",
+)
+
 
 def require_hw_jpeg():
     """Register requirement for hardware JPEG codec.
@@ -5591,11 +5711,7 @@ async def _init_hw_jpeg() -> None:
         _LOGGER.info("Enabled esp_new_jpeg codec (ESP32-%s)", variant)
 
     else:
-        cg.add_library(
-            "JPEGDEC",
-            "1.8.4",
-            "https://github.com/esphome-libs/JPEGDEC#1.8.4-esphome.4",
-        )
+        cg.add_library(*JPEGDEC_LIBRARY)
         cg.add_define("USE_JPEGDEC")
         _LOGGER.info("Using JPEGDec library (software, ESP32-%s)", variant)
 
