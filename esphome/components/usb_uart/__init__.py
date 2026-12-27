@@ -1,7 +1,12 @@
 from collections.abc import Callable
 
 import esphome.codegen as cg
-from esphome.components.const import CONF_DATA_BITS, CONF_PARITY, CONF_STOP_BITS
+from esphome.components.const import (
+    CONF_DATA_BITS,
+    CONF_PARITY,
+    CONF_SERIAL_NUMBER,
+    CONF_STOP_BITS,
+)
 from esphome.components.esp32 import (
     VARIANT_ESP32P4,
     VARIANT_ESP32S31,
@@ -345,9 +350,21 @@ def channel_schema(type_: "Type") -> cv.Schema:
     return schema
 
 
+def _serial_number(value) -> str:
+    value = cv.string_strict(value)
+    if not value.isascii() or not 1 <= len(value) <= 126:
+        raise cv.Invalid("a serial number has 1 to 126 ASCII characters")
+    return value
+
+
 def _entry_schema(type_: "Type") -> cv.Schema:
     # An entry names its adapter by vid / pid (the type's by default); no object of its own
-    schema = cv.Schema({cv.GenerateID(): cv.declare_id(type_.cls)})
+    schema = cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(type_.cls),
+            cv.Optional(CONF_SERIAL_NUMBER): _serial_number,
+        }
+    )
     if type_.vid:
         schema = schema.extend(
             {cv.Optional(CONF_VID, default=type_.vid): cv.hex_uint16_t}
@@ -482,6 +499,7 @@ async def to_code(config: ConfigType) -> None:
                 UART_TYPES[device_type.cls_name],
                 lanes,
                 device.get(CONF_CLAIM_COMM_INTERFACE, True),
+                device.get(CONF_SERIAL_NUMBER, cg.nullptr),
             )
         )
         for index, channel in enumerate(device[CONF_CHANNELS]):

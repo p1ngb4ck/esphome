@@ -40,6 +40,12 @@ usb_uart:
         debug: true
         dummy_receiver: true
         debug_prefix: "[ESP_JTAG] "
+  - id: uart_11
+    type: cp210x
+    serial_number: "0001"
+    channels:
+      - id: channel_11_1
+        baud_rate: 9600
   # A CP2105, so it does not share 10C4:EA60 with uart_1 above
   - id: uart_5
     type: cp210x

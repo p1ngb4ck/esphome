@@ -39,6 +39,9 @@ Rules:
   after setup and the read of the interface string, for every type; the channel has no parent while unplugged.
   `load_settings()` without an adapter answers `settings_applied` = false; the settings are kept for the next one.
 - `status.data` / `status.data_len` of a control reply hold the reply alone: `usb_host` has taken the setup packet off.
+- `serial_number` of an entry is optional: with it the entry takes only that adapter and goes before entries without; an
+  adapter no entry fits gets its channels as without entries. The runtime port ids carry the adapter's serial number
+  (`usb_<vid>_<pid>_<serial>_<interface>`), without one a second adapter of the type gets `-2`.
 - Register facts of CH934x: WCH's Linux driver github.com/WCHSoftGroup/ch9344ser_linux (V2.3, GPL-2.0+, no code taken),
   pins from the datasheets CH348 1C and CH9344 V1C / V1E.
 - Transfer callbacks run on the USB task and only move bytes into the ring buffer; consumers read on the main loop.

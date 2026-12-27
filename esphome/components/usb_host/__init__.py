@@ -4,7 +4,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 import esphome.codegen as cg
-from esphome.components.const import CONF_MANUFACTURER, CONF_MAX_PACKET_SIZE, CONF_PID
+from esphome.components.const import (
+    CONF_MANUFACTURER,
+    CONF_MAX_PACKET_SIZE,
+    CONF_PID,
+    CONF_SERIAL_NUMBER,
+)
 from esphome.components.esp32 import (
     VARIANT_ESP32H4,
     VARIANT_ESP32P4,
@@ -295,8 +300,13 @@ def _clients_overlap(first: ConfigType, second: ConfigType) -> bool:
 
 def validate_usb_clients(configs: list[ConfigType]) -> list[ConfigType]:
     # Fully wildcard entries are excluded: they match by device class, not by these fields.
-    constrained = [c for c in configs if not _matches_by_class_only(c)]
+    constrained = [
+        c for c in configs if CONF_SERIAL_NUMBER in c or not _matches_by_class_only(c)
+    ]
     for first, second in itertools.combinations(constrained, 2):
+        # An entry with a serial number goes before one without
+        if first.get(CONF_SERIAL_NUMBER) != second.get(CONF_SERIAL_NUMBER):
+            continue
         if _clients_overlap(first, second):
             raise cv.Invalid(
                 f"USB configs overlap: {first[CONF_ID]}, {second[CONF_ID]}"

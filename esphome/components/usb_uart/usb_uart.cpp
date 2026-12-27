@@ -1090,7 +1090,8 @@ void USBUartClient::loop() {
 void USBUartClient::dump_config() {
   USBClient::dump_config();
   for (const auto &entry : this->entries_) {
-    ESP_LOGCONFIG(TAG, "  Entry %04X:%04X, %u channels", entry.vid, entry.pid,
+    ESP_LOGCONFIG(TAG, "  Entry %04X:%04X %s, %u channels", entry.vid, entry.pid,
+                  entry.serial_number != nullptr ? entry.serial_number : "any serial number",
                   static_cast<unsigned>(entry.channels.size()));
   }
 }
@@ -1115,25 +1116,35 @@ uint32_t USBUartClient::skipped_endpoints_(const usb_device_desc_t *desc, const 
   return skip;
 }
 
-USBUartEntry *USBUartClient::find_entry_(uint16_t vid, uint16_t pid) {
+USBUartEntry *USBUartClient::find_entry_(uint16_t vid, uint16_t pid, const char *serial_number) {
+  USBUartEntry *any = nullptr;
   for (auto &entry : this->entries_) {
     if ((entry.vid != 0 && entry.vid != vid) || (entry.pid != 0 && entry.pid != pid))
+      continue;
+    if (entry.serial_number != nullptr && strcmp(entry.serial_number, serial_number) != 0)
       continue;
     bool free = !entry.channels.empty();
     for (auto *adapter : this->adapters_) {
       if (!adapter->own_channels_ && !adapter->channels_.empty() && adapter->channels_[0] == entry.channels[0])
         free = false;
     }
-    if (free)
+    if (!free)
+      continue;
+    if (entry.serial_number != nullptr)
       return &entry;
+    if (any == nullptr)
+      any = &entry;
   }
-  return nullptr;
+  return any;
 }
 
 void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
   const uint16_t vid = dev.desc->idVendor;
   const uint16_t pid = dev.desc->idProduct;
-  USBUartEntry *entry = this->find_entry_(vid, pid);
+  usb_host::UsbDeviceInfo info{};
+  this->get_device_info(dev, info);
+  ESP_LOGI(TAG, "Adapter %04X:%04X, serial number '%s'", vid, pid, info.serial_number);
+  USBUartEntry *entry = this->find_entry_(vid, pid, info.serial_number);
   UartType type = UartType::CDC_ACM;
   if (entry != nullptr) {
     type = entry->type;
@@ -1167,6 +1178,10 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
   this->read_next_interface_string_();
 }
 
+#ifdef USE_PACKAGE_MANAGER
+static constexpr size_t PORT_NAME_SERIAL_LENGTH = 32;
+#endif
+
 void USBUartClient::report_channel_(USBUartChannelBase *channel) {
   const bool string_pending =
       channel == this->string_channel_ || (!channel->description_read_ && channel->cdc_dev_.in_ep != nullptr);
@@ -1176,11 +1191,24 @@ void USBUartClient::report_channel_(USBUartChannelBase *channel) {
 #ifdef USE_PACKAGE_MANAGER
   const USBUartComponent *adapter = channel->get_parent();
   if (adapter->own_channels_) {
-    const int length = snprintf(channel->port_name_, sizeof(channel->port_name_), "usb_%04x_%04x_%u", adapter->vid_,
-                                adapter->pid_, channel->get_interface_number());
+    char *name = channel->port_name_;
+    constexpr size_t size = sizeof(channel->port_name_);
+    size_t length = snprintf(name, size, "usb_%04x_%04x_", adapter->vid_, adapter->pid_);
+    usb_host::UsbDeviceInfo info{};
+    channel->get_device_info(info);
+    const size_t serial_length = strlen(info.serial_number);
+    if (serial_length != 0) {
+      // The end of a long one, where the devices differ
+      const size_t skip = serial_length > PORT_NAME_SERIAL_LENGTH ? serial_length - PORT_NAME_SERIAL_LENGTH : 0;
+      length += snprintf(name + length, size - length, "%s_", info.serial_number + skip);
+    }
+    length += snprintf(name + length, size - length, "%u", channel->get_interface_number());
     // All ports of a multiplexed adapter are on one interface
     if (adapter->type_ == UartType::CH934X)
-      snprintf(channel->port_name_ + length, sizeof(channel->port_name_) - length, "_%u", channel->get_port_number());
+      length += snprintf(name + length, size - length, "_%u", channel->get_port_number());
+    // Two of a type without a serial number
+    for (uint8_t n = 2; n < 10 && package_manager::query(name, UART_PORT_ID_TYPE) != nullptr; n++)
+      snprintf(name + length, size - length, "-%u", n);
     channel->port_id_ = package_manager::IdEntry{channel->port_name_, channel, UART_PORT_ID_TYPE};
     package_manager::register_ids(channel, &channel->port_id_, 1);
   }
