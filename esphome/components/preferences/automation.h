@@ -34,7 +34,9 @@ using namespace esphome::storage;  // NOLINT(google-build-using-namespace)
 template<typename... Ts> class ExportPreferencesAction : public Action<Ts...> {
  public:
   TEMPLATABLE_VALUE(std::string, path)
-  void set_format(const char *format) { this->format_ = format; }
+  TEMPLATABLE_VALUE(std::string, format)
+  Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
+  Trigger<std::string> *get_error_trigger() { return &this->error_trigger_; }
   void set_raw_target(RawStorage *device, uint32_t address, uint32_t window) {
     this->device_ = device;
     this->address_ = address;
@@ -54,8 +56,12 @@ template<typename... Ts> class ExportPreferencesAction : public Action<Ts...> {
       return;
     }
     const std::string path = this->path_.value(x...);
-    preferences_export_to_storage(path.c_str(), this->format_, this->selection_, this->count_, this->restrict_,
-                                  this->selected_entities_.data(), this->selected_entities_.size());
+    const std::string format = this->format_.has_value() ? this->format_.value(x...) : std::string("kv");
+    if (preferences_export_to_storage(path.c_str(), format.c_str(), this->selection_, this->count_, this->restrict_,
+                                      this->selected_entities_.data(), this->selected_entities_.size()))
+      this->done_trigger_.trigger(path);
+    else
+      this->error_trigger_.trigger(path);
   }
 
  protected:
@@ -71,22 +77,25 @@ template<typename... Ts> class ExportPreferencesAction : public Action<Ts...> {
   RawStorage *device_{nullptr};
   uint32_t address_{0};
   uint32_t window_{0};
-  const char *format_{"kv"};
   const PrefSelection *selection_{nullptr};
   size_t count_{0};
   bool restrict_{false};
   std::vector<esphome::EntityBase *> selected_entities_;
+  Trigger<std::string> done_trigger_;
+  Trigger<std::string> error_trigger_;
 };
 
 template<typename... Ts> class ImportPreferencesAction : public Action<Ts...> {
  public:
   TEMPLATABLE_VALUE(std::string, path)
+  TEMPLATABLE_VALUE(std::string, format)
+  Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
+  Trigger<std::string> *get_error_trigger() { return &this->error_trigger_; }
   void set_raw_target(RawStorage *device, uint32_t address, uint32_t window) {
     this->device_ = device;
     this->address_ = address;
     this->window_ = window;
   }
-  void set_format(const char *format) { this->format_ = format; }
   void set_reboot(bool reboot) { this->reboot_ = reboot; }
   void set_selection(const PrefSelection *selection, size_t count, bool restrict_to_selection) {
     this->selection_ = selection;
@@ -103,8 +112,13 @@ template<typename... Ts> class ImportPreferencesAction : public Action<Ts...> {
       return;
     }
     const std::string path = this->path_.value(x...);
-    preferences_import_from_storage(path.c_str(), this->format_, this->reboot_, this->selection_, this->count_,
-                                    this->restrict_, this->selected_entities_.data(), this->selected_entities_.size());
+    const std::string format = this->format_.has_value() ? this->format_.value(x...) : std::string("kv");
+    if (preferences_import_from_storage(path.c_str(), format.c_str(), this->reboot_, this->selection_, this->count_,
+                                        this->restrict_, this->selected_entities_.data(),
+                                        this->selected_entities_.size()))
+      this->done_trigger_.trigger(path);
+    else
+      this->error_trigger_.trigger(path);
   }
 
  protected:
@@ -120,12 +134,13 @@ template<typename... Ts> class ImportPreferencesAction : public Action<Ts...> {
   RawStorage *device_{nullptr};
   uint32_t address_{0};
   uint32_t window_{0};
-  const char *format_{"kv"};
   bool reboot_{false};
   const PrefSelection *selection_{nullptr};
   size_t count_{0};
   bool restrict_{false};
   std::vector<esphome::EntityBase *> selected_entities_;
+  Trigger<std::string> done_trigger_;
+  Trigger<std::string> error_trigger_;
 };
 
 }  // namespace esphome::preferences

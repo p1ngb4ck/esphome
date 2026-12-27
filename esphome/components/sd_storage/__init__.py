@@ -7,11 +7,12 @@ from esphome.components.esp32.const import (
     VARIANT_ESP32S3,
     VARIANT_ESP32S31,
 )
-from esphome.components.esp_ldo import EspLdo
+from esphome.components.esp_ldo import CHANNELS, EspLdo, validate_ldo_voltage
 from esphome.components.storage import (
     CONF_MOUNT_PATH,
     FILE_SYSTEM_SCHEMA_ENTRY,
     MountableStorage,
+    fatfs_package_libs,
     file_system_to_code,
     final_validate_file_system,
     register_mount_path,
@@ -41,6 +42,25 @@ AUTO_LOAD = ["storage"]
 # Several cards: the SDMMC host's two slots, and SPI cards on their own chip selects.
 MULTI_CONF = True
 
+def _require_fatfs_in_core() -> None:
+    from esphome.components.storage import _esp32_exfat_enabled
+
+    esp32.require_vfs_dir()
+    esp32.require_vfs_select()
+    esp32.require_fatfs(1)
+    esp32.include_builtin_idf_component("fatfs")
+    esp32.include_builtin_idf_component("esp_vfs_fat")
+    if _esp32_exfat_enabled(CORE.config):
+        cg.add_define("USE_STORAGE_FILE_SYSTEM_SELECT")
+
+
+PACKAGE_CORE_REQUIRES = (_require_fatfs_in_core,)
+
+
+def PACKAGE_LIBS() -> list[dict]:
+    return [*fatfs_package_libs(sd_card=True), {"lib": "esp_driver_sdmmc", "may_be_empty": True}]
+
+
 sd_storage_ns = cg.esphome_ns.namespace("sd_storage")
 # MountableStorage parent makes SD ids valid targets for the generic storage.mount /
 # storage.unmount actions (cv.use_id(MountableStorage) checks declared Python parents).
@@ -63,6 +83,10 @@ ListFilesAction = sd_storage_ns.class_("ListFilesAction", automation.Action)
 CardMountedCondition = sd_storage_ns.class_(
     "CardMountedCondition", automation.Condition
 )
+SpiReadAction = sd_storage_ns.class_("SpiReadAction", automation.Action)
+SpiBusUsableCondition = sd_storage_ns.class_(
+    "SpiBusUsableCondition", automation.Condition
+)
 
 CONF_CMD_PIN = "cmd_pin"
 CONF_DATA0_PIN = "data0_pin"
@@ -79,9 +103,29 @@ CONF_FORMAT_ON_MISMATCH = "format_on_mismatch"
 CONF_SPI_INTERFACE = "spi_interface"
 CONF_ASSUME_EXCLUSIVE_BUS = "assume_exclusive_bus"
 CONF_POWER_LDO = "power_ldo"
+CONF_POWER_PIN = "power_pin"
+CONF_POWER_PIN_INVERTED = "power_pin_inverted"
+CONF_POWER_LDO_CHANNEL = "power_ldo_channel"
+CONF_POWER_LDO_VOLTAGE = "power_ldo_voltage"
+CONF_POWER_CYCLE = "power_cycle"
+CONF_AT_BOOT = "at_boot"
+CONF_OFF_TIME = "off_time"
+CONF_SETTLE_TIME = "settle_time"
+CONF_RETRIES = "retries"
+CONF_MHZ = "mhz"
+CONF_ALTERNATIVE_TO = "alternative_to"
+CONF_ALTERNATIVE_PATH = "alternative_mount_path"
+CONF_BUS = "bus"
+CONF_ON_READ = "on_read"
 
 TYPE_SD_MMC = "sd_mmc"
 TYPE_SD_SPI = "sd_spi"
+TYPE_SD_SPI_RUNTIME = "sd_spi_runtime"
+
+def PACKAGE_LIVE_OPTIONS(config):
+    if config.get(CONF_TYPE) != TYPE_SD_SPI_RUNTIME:
+        return ()
+    return (spi.CONF_SPI_ID, CONF_CS_PIN, CONF_MHZ)
 
 
 def validate_spi_cs_config(config):
@@ -137,12 +181,11 @@ def validate_platform_variant(config):
 
 SD_MMC_SCHEMA = cv.Schema(
     {
-        # Only exists together with esp32 enable_exfat -- see storage/__init__.py.
         FILE_SYSTEM_SCHEMA_ENTRY: validate_file_system_value,
         cv.GenerateID(): cv.declare_id(SdMmc),
-        cv.Required(CONF_CLK_PIN): pins.internal_gpio_output_pin_number,
-        cv.Required(CONF_CMD_PIN): pins.internal_gpio_output_pin_number,
-        cv.Required(CONF_DATA0_PIN): pins.internal_gpio_pin_number,
+        cv.Optional(CONF_CLK_PIN): pins.internal_gpio_output_pin_number,
+        cv.Optional(CONF_CMD_PIN): pins.internal_gpio_output_pin_number,
+        cv.Optional(CONF_DATA0_PIN): pins.internal_gpio_pin_number,
         cv.Optional(CONF_DATA1_PIN): pins.internal_gpio_pin_number,
         cv.Optional(CONF_DATA2_PIN): pins.internal_gpio_pin_number,
         cv.Optional(CONF_DATA3_PIN): pins.internal_gpio_pin_number,
@@ -157,6 +200,18 @@ SD_MMC_SCHEMA = cv.Schema(
         cv.Optional(CONF_CD_PIN): pins.gpio_input_pullup_pin_schema,
         cv.Optional(CONF_FORMAT_ON_MISMATCH, default=False): cv.boolean,
         cv.Optional(CONF_POWER_LDO): cv.use_id(EspLdo),
+        cv.Optional(CONF_POWER_LDO_CHANNEL, default=-1): cv.one_of(-1, *CHANNELS, int=True),
+        cv.Optional(CONF_POWER_LDO_VOLTAGE, default="passthrough"): validate_ldo_voltage,
+        cv.Optional(CONF_POWER_PIN): pins.gpio_output_pin_schema,
+        cv.Optional(CONF_POWER_PIN_INVERTED, default=False): cv.boolean,
+        cv.Optional(CONF_POWER_CYCLE, default={}): cv.Schema(
+            {
+                cv.Optional(CONF_AT_BOOT, default=True): cv.boolean,
+                cv.Optional(CONF_OFF_TIME, default="300ms"): cv.positive_time_period_milliseconds,
+                cv.Optional(CONF_SETTLE_TIME, default="0ms"): cv.positive_time_period_milliseconds,
+                cv.Optional(CONF_RETRIES, default=1): cv.int_range(min=0, max=5),
+            }
+        ),
         cv.Optional(CONF_ON_MOUNTED): automation.validate_automation(
             {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(CardMountedTrigger)}
         ),
@@ -172,7 +227,6 @@ SD_MMC_SCHEMA = cv.Schema(
 SD_SPI_SCHEMA = (
     cv.Schema(
         {
-            # Only exists together with esp32 enable_exfat -- see storage/__init__.py.
             FILE_SYSTEM_SCHEMA_ENTRY: validate_file_system_value,
             cv.GenerateID(): cv.declare_id(SdSpi),
             cv.Optional(CONF_CLK_PIN): pins.internal_gpio_output_pin_number,
@@ -186,9 +240,6 @@ SD_SPI_SCHEMA = (
             cv.Optional(CONF_MOUNT_PATH, default="/sdcard"): validate_mount_path,
             cv.Optional(CONF_CD_PIN): pins.gpio_input_pullup_pin_schema,
             cv.Optional(CONF_FORMAT_ON_MISMATCH, default=False): cv.boolean,
-            # Opt in to task-safe I/O when this card is the only device on its SPI bus. Enforced
-            # in FINAL_VALIDATE (Check A: alone on the bus). Off by default; esp32-only because
-            # the background worker task that would use it exists only there.
             cv.Optional(CONF_ASSUME_EXCLUSIVE_BUS, default=False): cv.All(
                 cv.boolean, cv.only_on_esp32
             ),
@@ -212,16 +263,135 @@ SD_SPI_SCHEMA = (
     .extend(cv.COMPONENT_SCHEMA)
 )
 
+def _keep_alternative_path(config):
+    if CONF_ALTERNATIVE_TO in config:
+        config[CONF_ALTERNATIVE_PATH] = config.pop(CONF_MOUNT_PATH)
+    return config
+
+
+SD_SPI_RUNTIME_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            FILE_SYSTEM_SCHEMA_ENTRY: validate_file_system_value,
+            cv.GenerateID(): cv.declare_id(SdSpi),
+            cv.GenerateID(spi.CONF_SPI_ID): cv.use_id(spi.SPIComponent),
+            cv.Optional(CONF_CS_PIN): pins.internal_gpio_output_pin_number,
+            cv.Optional(CONF_MHZ, default=10.0): cv.float_range(min=0.4, max=40.0),
+            cv.Optional(CONF_ALTERNATIVE_TO): cv.use_id(SdMmc),
+            cv.Optional(CONF_MODE_1BIT, default=True): cv.boolean,
+            cv.Optional(CONF_MOUNT_PATH, default="/sdcard"): validate_mount_path,
+            cv.Optional(CONF_CD_PIN): pins.gpio_input_pullup_pin_schema,
+            cv.Optional(CONF_FORMAT_ON_MISMATCH, default=False): cv.boolean,
+            cv.Optional(CONF_ON_MOUNTED): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(CardMountedTrigger)}
+            ),
+            cv.Optional(CONF_ON_REMOVED): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(CardRemovedTrigger)}
+            ),
+            cv.Optional(CONF_ON_INSERTED): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(CardInsertedTrigger)}
+            ),
+        }
+    ).extend(cv.COMPONENT_SCHEMA),
+    validate_spi_mode,
+    cv.only_on_esp32,
+    _keep_alternative_path,
+)
+
+
 CONFIG_SCHEMA = cv.All(
     cv.typed_schema(
         {
             TYPE_SD_MMC: SD_MMC_SCHEMA,
             TYPE_SD_SPI: SD_SPI_SCHEMA,
+            TYPE_SD_SPI_RUNTIME: SD_SPI_RUNTIME_SCHEMA,
         },
         default_type=TYPE_SD_MMC,
     ),
     validate_platform_variant,
 )
+
+
+def _in_package_pass() -> bool:
+    try:
+        from esphome.components.package_manager.build import package_pass
+    except ImportError:
+        return False
+    return package_pass()
+
+
+def _reserved_pin_mask() -> int:
+    from esphome import pins as pin_registry
+    from esphome.components.esp32.gpio import _esp32_pin_specs
+
+    mask = 0
+    spec = _esp32_pin_specs.get(esp32.get_esp32_variant())
+    if spec is not None:
+        for number in range(64):
+            if (
+                number > spec.max_pin
+                or number in spec.fatal_pins
+                or number in spec.error_pins
+                or number in spec.usb_jtag_pins
+                or number in spec.input_only_pins
+            ):
+                mask |= 1 << number
+    for (key, _ref, number), entries in pin_registry.PIN_SCHEMA_REGISTRY.pins_used.items():
+        if key != "esp32" or not isinstance(number, int) or not 0 <= number < 64:
+            continue
+        if any(entry[1] is None for entry in entries):
+            mask |= 1 << number
+    for card in CORE.config.get("sd_storage", []):
+        if card.get(CONF_TYPE) != TYPE_SD_MMC:
+            continue
+        for key in (
+            CONF_CLK_PIN,
+            CONF_CMD_PIN,
+            CONF_DATA0_PIN,
+            CONF_DATA1_PIN,
+            CONF_DATA2_PIN,
+            CONF_DATA3_PIN,
+        ):
+            number = card.get(key)
+            if isinstance(number, int) and 0 <= number < 64:
+                mask |= 1 << number
+    return mask
+
+
+def _final_validate_runtime_spi(config):
+    if config[CONF_TYPE] != TYPE_SD_SPI_RUNTIME:
+        return
+    fconf = fv.full_config.get()
+    if not _in_package_pass():
+        if "preferences" not in fconf:
+            raise cv.Invalid(
+                f"'{TYPE_SD_SPI_RUNTIME}' needs the preferences component (NVS slot sets)"
+            )
+        if not any(
+            spi.CONF_NVS_PINS in bus and spi.CONF_INTERFACE_INDEX in bus
+            for bus in fconf.get(CONF_SPI, [])
+        ):
+            raise cv.Invalid(
+                f"'{TYPE_SD_SPI_RUNTIME}' needs a hardware SPI bus slot (spi: with nvs_pins)"
+            )
+    partner_id = config.get(CONF_ALTERNATIVE_TO)
+    if partner_id is None:
+        return
+    partner = None
+    for other in fconf.get("sd_storage", []):
+        if other[CONF_ID] == partner_id:
+            partner = other
+        elif other is not config and other.get(CONF_ALTERNATIVE_TO) == partner_id:
+            raise cv.Invalid(
+                f"SD card '{partner_id}' already has the alternative '{other[CONF_ID]}'"
+            )
+    if partner is None or partner[CONF_TYPE] != TYPE_SD_MMC:
+        raise cv.Invalid(f"'{CONF_ALTERNATIVE_TO}' must name an sd_mmc card")
+    if partner[CONF_MOUNT_PATH] != config[CONF_ALTERNATIVE_PATH]:
+        raise cv.Invalid(
+            f"'{config[CONF_ID]}' and its alternative '{partner_id}' must use the same mount_path "
+            f"('{config[CONF_ALTERNATIVE_PATH]}' vs '{partner[CONF_MOUNT_PATH]}')"
+        )
 
 
 def _final_validate_spi_interface(config):
@@ -290,23 +460,13 @@ def _count_devices_on_spi_bus(fconf, bus_id):
     return count, names
 
 
-def _final_validate_assume_exclusive_bus(config):
-    """Enforce the assume_exclusive_bus promise for SD-over-SPI.
-
-    The user asserts this card is alone on its SPI bus. We do not believe it blindly -- Check A:
-    no other device may reference the same bus. (SD-SPI is always a hardware bus here, enforced
-    separately by _final_validate_spi_interface, so the hardware-bus check is already covered.)
-    The bus config is only inspected, never changed.
-    """
+def _final_validate_spi_card_alone(config):
     if config[CONF_TYPE] != TYPE_SD_SPI:
-        return
-    if not config.get(CONF_ASSUME_EXCLUSIVE_BUS):
         return
 
     bus_id = config.get(spi.CONF_SPI_ID)
     fconf = fv.full_config.get()
 
-    # --- Check A: this card must be alone on its bus ---
     if bus_id is not None:
         count, others = _count_devices_on_spi_bus(fconf, bus_id)
         if count > 1:
@@ -315,10 +475,9 @@ def _final_validate_assume_exclusive_bus(config):
                 or f"{count - 1} other device(s)"
             )
             raise cv.Invalid(
-                f"'{CONF_ASSUME_EXCLUSIVE_BUS}: true' requires this SD card to be the only "
-                f"device on bus '{bus_id}', but it is shared with: {shared_with}. A background "
-                f"task driving a shared bus would corrupt the other devices' traffic. Give the "
-                f"card its own SPI bus, or remove '{CONF_ASSUME_EXCLUSIVE_BUS}'."
+                f"an SD card in SPI mode must be the only device on its bus '{bus_id}', but it "
+                f"is shared with: {shared_with}. Until the card is in SPI mode it may answer "
+                f"the other devices' transfers. Give the card its own SPI bus."
             )
 
 
@@ -341,8 +500,9 @@ def _final_validate_sdmmc_slot(config):
 
 def _final_validate(config):
     _final_validate_sdmmc_slot(config)
+    _final_validate_runtime_spi(config)
     _final_validate_spi_interface(config)
-    _final_validate_assume_exclusive_bus(config)
+    _final_validate_spi_card_alone(config)
     final_validate_file_system(config)
     return config
 
@@ -365,7 +525,25 @@ async def to_code(config):
     await file_system_to_code(var, config)
 
     card_type = config[CONF_TYPE]
-    if card_type == TYPE_SD_SPI:
+    runtime_spi = card_type == TYPE_SD_SPI_RUNTIME
+    mount_path = config.get(CONF_MOUNT_PATH, config.get(CONF_ALTERNATIVE_PATH))
+    if runtime_spi:
+        cg.add_define("USE_SD_STORAGE_SPI")
+        cg.add_define("USE_SD_STORAGE_SPI_RUNTIME")
+        if not _in_package_pass():
+            from esphome.components.preferences import _enable_backup_engine
+
+            _enable_backup_engine()
+        cg.add(var.set_runtime(True))
+        await cg.add_variable(var.set_spi_parent, config[spi.CONF_SPI_ID])
+        cg.add(var.set_cs_pin_number(config.get(CONF_CS_PIN, -1)))
+        cg.add(var.set_mhz(config[CONF_MHZ]))
+        cg.add(var.set_reserved_pins(_reserved_pin_mask()))
+        if (partner_id := config.get(CONF_ALTERNATIVE_TO)) is not None:
+            partner = await cg.get_variable(partner_id)
+            cg.add(var.set_alternative(partner))
+            cg.add(partner.set_alternative(var))
+    elif card_type == TYPE_SD_SPI:
         cg.add_define("USE_SD_STORAGE_SPI")
 
         await spi.register_spi_device(var, config)
@@ -383,6 +561,7 @@ async def to_code(config):
 
     elif card_type == TYPE_SD_MMC:
         cg.add_define("USE_SD_STORAGE_SDMMC")
+        esp32.add_sdmmc_auto_stop_fix()
 
         mode_1bit = config.get(CONF_MODE_1BIT, False)
         cg.add(var.set_mode_1bit(mode_1bit))
@@ -400,26 +579,48 @@ async def to_code(config):
         if CONF_SLOT in config:
             cg.add(var.set_slot(config[CONF_SLOT]))
 
-        cg.add(var.set_clk_pin(config[CONF_CLK_PIN]))
-        cg.add(var.set_cmd_pin(config[CONF_CMD_PIN]))
-        cg.add(var.set_data0_pin(config[CONF_DATA0_PIN]))
-
-        if not mode_1bit:
-            if CONF_DATA1_PIN in config:
-                cg.add(var.set_data1_pin(config[CONF_DATA1_PIN]))
-            if CONF_DATA2_PIN in config:
-                cg.add(var.set_data2_pin(config[CONF_DATA2_PIN]))
-            if CONF_DATA3_PIN in config:
-                cg.add(var.set_data3_pin(config[CONF_DATA3_PIN]))
+        for key, setter in (
+            (CONF_CLK_PIN, var.set_clk_pin),
+            (CONF_CMD_PIN, var.set_cmd_pin),
+            (CONF_DATA0_PIN, var.set_data0_pin),
+            (CONF_DATA1_PIN, var.set_data1_pin),
+            (CONF_DATA2_PIN, var.set_data2_pin),
+            (CONF_DATA3_PIN, var.set_data3_pin),
+        ):
+            cg.add(setter(config.get(key, -1)))
 
         if power_ldo := config.get(CONF_POWER_LDO):
             cg.add_define("USE_SD_STORAGE_POWER_LDO")
             cg.add(var.set_power_ldo(await cg.get_variable(power_ldo)))
+        elif "esp_ldo" in CORE.loaded_integrations:
+            cg.add_define("USE_SD_STORAGE_POWER_LDO")
+            cg.add(var.set_power_ldo_channel(config[CONF_POWER_LDO_CHANNEL]))
+            voltage = config[CONF_POWER_LDO_VOLTAGE]
+            cg.add(
+                var.set_power_ldo_voltage(
+                    voltage if voltage == "passthrough" else str(int(round(voltage * 1000)))
+                )
+            )
+        cg.add_define("USE_SD_STORAGE_POWER_PIN")
+        if power_pin := config.get(CONF_POWER_PIN):
+            cg.add(var.set_power_pin(await cg.gpio_pin_expression(power_pin)))
+        else:
+            cg.add(var.set_power_pin_number(-1))
+            cg.add(var.set_power_pin_inverted(config[CONF_POWER_PIN_INVERTED]))
+        cycle = config[CONF_POWER_CYCLE]
+        cg.add(
+            var.set_power_cycle(
+                cycle[CONF_AT_BOOT],
+                cycle[CONF_OFF_TIME].total_milliseconds,
+                cycle[CONF_SETTLE_TIME].total_milliseconds,
+                cycle[CONF_RETRIES],
+            )
+        )
 
-    cg.add(var.set_mount_path(config[CONF_MOUNT_PATH]))
+    cg.add(var.set_mount_path(mount_path))
     # Full VFS paths carry the mount point; the storage component sizes its buffers from the
     # paths registered here. Shared by both card types: SdMmc and SdSpi differ in pins only.
-    register_mount_path(config[CONF_MOUNT_PATH])
+    register_mount_path(mount_path)
     cg.add(var.set_id(str(config[CONF_ID])))
 
     if cd_pin := config.get(CONF_CD_PIN):
@@ -430,15 +631,7 @@ async def to_code(config):
     # Bounded by FATFS long filenames, i.e. by CONFIG_FATFS_MAX_LFN -- resolved at codegen
     # time rather than baked in, so a user who lowers it gets a matching API bound.
     request_fatfs_path_length()
-    # SdMmc has a dedicated SDIO controller and is always safe to drive from the worker's
-    # background task. SdSpi shares a general SPI bus, so it is task-safe only when the user has
-    # opted in with assume_exclusive_bus (enforced in FINAL_VALIDATE: alone on the bus).
-    sd_spi_exclusive = card_type == TYPE_SD_SPI and config.get(
-        CONF_ASSUME_EXCLUSIVE_BUS
-    )
-    if sd_spi_exclusive:
-        cg.add(var.set_assume_exclusive_bus(True))
-    request_storage_worker(task_safe=(card_type == TYPE_SD_MMC or sd_spi_exclusive))
+    request_storage_worker(task_safe=True)
 
     for conf in config.get(CONF_ON_MOUNTED, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
@@ -502,3 +695,52 @@ async def sd_storage_list_files_to_code(config, action_id, template_arg, args):
 async def sd_storage_is_mounted_to_code(config, condition_id, template_arg, args):
     parent = await cg.get_variable(config[CONF_ID])
     return cg.new_Pvariable(condition_id, template_arg, parent)
+
+
+SPI_READ_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.Required(CONF_ID): cv.use_id(SdSpi),
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        }
+    ),
+    cv.only_on_esp32,
+)
+
+
+@automation.register_action(
+    "sd_storage.spi_read", SpiReadAction, SPI_READ_SCHEMA, synchronous=True
+)
+async def sd_storage_spi_read_to_code(config, action_id, template_arg, args):
+    parent = await cg.get_variable(config[CONF_ID])
+    var = cg.new_Pvariable(action_id, template_arg, parent)
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [
+            (cg.int_, "card"),
+            (cg.int_, "bus"),
+            (cg.int_, "cs_pin"),
+            (cg.uint32, "frequency"),
+            (cg.bool_, "board_slot"),
+            (cg.std_string, "state"),
+        ],
+        config[CONF_ON_READ],
+    )
+    return var
+
+
+@automation.register_condition(
+    "sd_storage.spi_bus_usable",
+    SpiBusUsableCondition,
+    cv.Schema(
+        {
+            cv.Required(CONF_ID): cv.use_id(SdSpi),
+            cv.Required(CONF_BUS): cv.templatable(cv.int_range(min=0, max=7)),
+        }
+    ),
+)
+async def sd_storage_spi_bus_usable_to_code(config, condition_id, template_arg, args):
+    parent = await cg.get_variable(config[CONF_ID])
+    var = cg.new_Pvariable(condition_id, template_arg, parent)
+    cg.add(var.set_bus(await cg.templatable(config[CONF_BUS], args, cg.int_)))
+    return var

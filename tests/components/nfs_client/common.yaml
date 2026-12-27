@@ -1,0 +1,9 @@
+wifi:
+  ssid: MySSID
+  password: password1
+
+package_manager:
+
+network_shares:
+
+nfs_client:

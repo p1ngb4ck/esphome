@@ -1,6 +1,11 @@
 from esphome import automation
 import esphome.codegen as cg
-from esphome.components.ota import BASE_OTA_SCHEMA, OTAComponent, ota_to_code
+from esphome.components.ota import (
+    BASE_OTA_SCHEMA,
+    OTAComponent,
+    ota_to_code,
+    package_triggers_to_code,
+)
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_PATH
 from esphome.core import CORE, coroutine_with_priority

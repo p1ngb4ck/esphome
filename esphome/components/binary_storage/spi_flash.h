@@ -87,9 +87,8 @@ class SPIFlash : public BinaryStorage,
   void set_data_lines(uint8_t data_lines) { this->data_lines_ = data_lines; }
 
 #ifdef USE_ESP_IDF
-  // esp_partition mode: drive the flash with the IDF esp_flash driver on a dedicated (exclusive)
-  // SPI bus and register its regions as real esp_partitions. Enabled by codegen only on
-  // esp32/esp-idf when the bus is exclusive; the flash is NOT an ESPHome spi_device in this mode.
+  // esp_partition mode: drive the flash with the IDF esp_flash driver and register its regions
+  // as real esp_partitions; the flash is NOT an ESPHome spi_device in this mode.
   struct PartitionRegion {
     uint64_t offset;
     uint64_t size;
@@ -298,9 +297,16 @@ class SPIFlash : public BinaryStorage,
 #endif
   int flash_freq_mhz_{40};
   esp_flash_t *ext_chip_{nullptr};
+  storage::FlashChipNote chip_note_{};
   std::vector<PartitionRegion> partition_regions_;
   bool esp_partition_setup_();  // esp_flash init + register the region partitions; false on failure
   bool install_four_byte_driver_();
+#ifdef USE_BINARY_STORAGE_SPI_NVS_CS
+  bool board_mode_{false};
+  bool board_absent_{false};
+  char board_labels_[2][17]{};
+  void board_layout_();
+#endif
 #endif
 
   //========================================================================

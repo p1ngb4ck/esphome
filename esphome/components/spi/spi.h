@@ -11,6 +11,9 @@
 #ifdef USE_ESP32
 
 #include "driver/spi_master.h"
+#if defined(USE_SPI_NVS_PINS) && defined(USE_PREFERENCES_BACKUP)
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
 
 using SPIInterface = spi_host_device_t;
 
@@ -349,6 +352,10 @@ class SPIComponent final : public Component {
                                GPIOPin *cs_pin, bool release_device, bool write_only);
   void unregister_device(SPIClient *device);
 
+  const char *bus_claim(const void *user, const char *name, bool exclusive);
+  void bus_release(const void *user, bool exclusive);
+  const char *bus_refusal(const void *user, bool exclusive) const;
+
   void set_clk(GPIOPin *clk) { this->clk_pin_ = clk; }
 
   void set_miso(GPIOPin *sdi) { this->sdi_pin_ = sdi; }
@@ -362,20 +369,33 @@ class SPIComponent final : public Component {
   }
 
   SPIInterface get_interface() const { return this->interface_; }
+  bool has_pins() const { return this->clk_pin_ != nullptr; }
 
   void set_interface_name(const char *name) { this->interface_name_ = name; }
 
 #ifdef USE_SPI_NVS_PINS
   void set_nvs_pins(const char *ns, const char *clk_key, const char *mosi_key, const char *miso_key,
-                    const char *data2_key, const char *data3_key, const char *lines_key) {
-    this->nvs_namespace_ = ns;
-    this->nvs_clk_key_ = clk_key;
-    this->nvs_mosi_key_ = mosi_key;
-    this->nvs_miso_key_ = miso_key;
-    this->nvs_data2_key_ = data2_key;
-    this->nvs_data3_key_ = data3_key;
-    this->nvs_lines_key_ = lines_key;
+                    const char *data2_key, const char *data3_key, const char *lines_key);
+  bool is_board_bus() const { return this->nvs_board_; }
+  const char *nvs_namespace() const { return this->nvs_namespace_; }
+  int clk_number() const { return Utility::get_pin_no(this->clk_pin_); }
+  int mosi_number() const { return Utility::get_pin_no(this->sdo_pin_); }
+  int miso_number() const { return Utility::get_pin_no(this->sdi_pin_); }
+  const char *interface_name() const { return this->interface_name_ != nullptr ? this->interface_name_ : ""; }
+  bool is_configured() const { return this->clk_pin_ != nullptr; }
+  bool slot_ready() const {
+    return (this->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION;
   }
+  uint8_t used_pins(int8_t *out, uint8_t max) const;
+  bool device_usable() const;
+  const char *slot_device_claim(const void *user, const char *name, bool exclusive);
+  bool slot_value_allowed(const char *field, long value) const;
+#if defined(USE_ESP32) && defined(USE_PREFERENCES_BACKUP)
+  static uint8_t bus_slots(SPIComponent **out, uint8_t max);
+  const char *bus_save(int clk, int mosi, int miso, preferences::NvsSlotsDone &&done, const void *owner = nullptr);
+  const char *bus_remove(preferences::NvsSlotsDone &&done, const void *owner = nullptr);
+  const char *bus_read(preferences::NvsSlotsDone &&done, const void *owner = nullptr);
+#endif
 #endif
 
   float get_setup_priority() const override { return setup_priority::BUS; }
@@ -398,7 +418,11 @@ class SPIComponent final : public Component {
   SPIInterface interface_{};
   bool using_hw_{false};
   const char *interface_name_{nullptr};
+  const void *exclusive_user_{nullptr};
+  const char *exclusive_name_{nullptr};
+  uint8_t shared_users_{0};
 #ifdef USE_SPI_NVS_PINS
+  const void *slot_device_{nullptr};
   const char *nvs_namespace_{nullptr};
   const char *nvs_clk_key_{nullptr};
   const char *nvs_mosi_key_{nullptr};
@@ -406,6 +430,10 @@ class SPIComponent final : public Component {
   const char *nvs_data2_key_{nullptr};
   const char *nvs_data3_key_{nullptr};
   const char *nvs_lines_key_{nullptr};
+  bool nvs_board_{false};
+  int8_t nvs_cs_{-1};
+  int8_t nvs_data2_{-1};
+  int8_t nvs_data3_{-1};
   void apply_nvs_pins_();
 #endif
 #ifdef USE_ZEPHYR
@@ -458,6 +486,7 @@ class SPIClient {
   bool spi_is_ready() { return this->delegate_->is_ready(); }
   void set_release_device(bool release) { this->release_device_ = release; }
   void set_write_only(bool write_only) { this->write_only_ = write_only; }
+  void set_exclusive_bus(bool exclusive) { this->exclusive_bus_ = exclusive; }
 #ifdef USE_SPI_PSRAM_DMA
   void set_psram_dma(bool enable) { this->psram_dma_ = enable; }
 #endif
@@ -473,6 +502,7 @@ class SPIClient {
   GPIOPin *cs_{nullptr};
   bool release_device_{false};
   bool write_only_{false};
+  bool exclusive_bus_{false};
 #ifdef USE_SPI_PSRAM_DMA
   bool psram_dma_{false};
 #endif

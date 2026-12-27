@@ -18,6 +18,17 @@ static const char *const TAG = "onewire_eeprom";
 void OneWireEEPROM::setup() {
   ESP_LOGCONFIG(TAG, "Setting up OneWire EEPROM '%s'...", this->model_.c_str());
 
+  if (this->page_size_ != 0 && (this->page_size_ < 8 || this->page_size_ > 32)) {
+    ESP_LOGE(TAG, "Invalid page size %" PRIu32 ": not started", static_cast<uint32_t>(this->page_size_));
+    this->mark_failed();
+    return;
+  }
+  if (this->capacity_ != 0 && this->page_size_ == 0) {
+    ESP_LOGE(TAG, "Capacity set without page size: not started");
+    this->mark_failed();
+    return;
+  }
+
   // Setup GPIO pin
   if (this->pin_ == nullptr) {
     ESP_LOGE(TAG, "OneWire pin not configured!");

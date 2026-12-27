@@ -62,8 +62,8 @@ class BinaryStorage : public storage::RawStorage {
   //
   // A user who KNOWS this device is alone on its bus can opt in with assume_exclusive_bus (see
   // set_assume_exclusive_bus / the config key). Only then -- and only on a platform that
-  // actually has the background worker task -- do we advertise STORAGE_CAP_IO_TASK_SAFE. This
-  // is a promise about hardware the driver cannot verify; a wrong promise corrupts the bus.
+  // actually has the background worker task -- do we advertise STORAGE_CAP_IO_TASK_SAFE. An SPI
+  // device claims its bus with it (SPIComponent::bus_claim), which refuses a second device.
   // See .ai/architecture/task-safe-raw-devices.md for the full contract.
   uint8_t get_capabilities() const override {
 #if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
@@ -105,6 +105,10 @@ class BinaryStorage : public storage::RawStorage {
   virtual int block_prog(uint32_t block, uint32_t offset, const void *buffer, uint32_t size);
   virtual int block_erase(uint32_t block);
   virtual int block_sync() { return 0; }
+  virtual bool fs_mount_at_setup() const { return true; }
+  virtual bool fs_acquire() { return true; }
+  virtual bool fs_blank() const { return false; }
+  virtual void fs_release() {}
 #endif  // USE_BINARY_STORAGE_LITTLEFS
 
   //========================================================================

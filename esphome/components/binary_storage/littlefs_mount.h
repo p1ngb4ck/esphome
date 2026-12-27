@@ -56,7 +56,8 @@ class LittleFSMount final : public storage::FilesystemStorage, public storage::M
   // task-safe backing without touching this class.
   uint8_t get_capabilities() const override {
     return this->storage_ != nullptr
-               ? (this->storage_->get_capabilities() & storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE)
+               ? (this->storage_->get_capabilities() & storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE) |
+                     storage::StorageCaps::STORAGE_CAP_RENAME
                : 0;
   }
   storage::StorageError mount() override;

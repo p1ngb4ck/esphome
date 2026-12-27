@@ -21,6 +21,12 @@ void set_external_store(storage::KeyValueStorage *kv);
 // what whole-namespace enumeration (preferences backup/restore) works on. Null only when the
 // internal namespace cannot be opened.
 storage::KeyValueStorage *get_backup_store();
+bool backup_store_ready();
+
+#ifdef USE_ESP32_PREFERENCES_STORAGE
+int open_namespace(const char *ns, bool write, uint32_t *handle);
+storage::KeyValueStorage *settings_store();
+#endif
 
 }  // namespace esphome::preferences
 

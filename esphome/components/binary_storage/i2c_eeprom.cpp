@@ -15,9 +15,27 @@ static const char *const TAG = "i2c_eeprom";
 void I2CEeprom::setup() {
   ESP_LOGCONFIG(TAG, "Setting up I2C EEPROM...");
 
+  const uint32_t page_size = this->page_size_;
+  const uint8_t bits = this->addressing_bits_;
+  const bool page_ok = page_size == 0 || (page_size >= 8 && page_size <= 128);
+  const bool bits_ok = bits == 0 || bits == 8 || bits == 9 || bits == 10 || bits == 11 || bits == 16;
+  if (!page_ok || !bits_ok) {
+    ESP_LOGE(TAG, "Invalid %s %" PRIu32 ": not started", page_ok ? "addressing bits" : "page size",
+             page_ok ? static_cast<uint32_t>(bits) : page_size);
+    this->mark_failed();
+    return;
+  }
+
   // Auto-configure from model string if capacity not set
   if (this->capacity_ == 0) {
     this->auto_configure_from_model_();
+  }
+  if (this->page_size_ == 0 || this->addressing_bits_ == 0) {
+    ESP_LOGE(TAG, "Capacity set without %s: not started",
+             this->page_size_ == 0 ? (this->addressing_bits_ == 0 ? "page size and addressing bits" : "page size")
+                                   : "addressing bits");
+    this->mark_failed();
+    return;
   }
 
   // Verify device is present

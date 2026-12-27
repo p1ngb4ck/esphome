@@ -7,15 +7,21 @@
 
 #include "esphome/components/storage/storage.h"
 #include "esphome/components/socket/socket.h"
+#include "esphome/components/network_shares/network_shares.h"
 #ifdef USE_FTP_CLIENT_TLS
 #include "esphome/components/cert_store/cert_store.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
+#include "mbedtls/build_info.h"
+#if MBEDTLS_VERSION_MAJOR < 4
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #endif
+#endif
 
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -73,35 +79,53 @@ class FtpStream {
 //     random-offset writes are not supported and return NOT_SUPPORTED.
 class FTPClient final : public storage::NetworkStorage, public storage::MountableStorage {
  public:
+  using IdleFn = void (*)(void *ctx, FTPClient *client);
+
   void setup() override;
-  void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+  bool stop(bool wait);
+  void set_idle_listener(IdleFn fn, void *ctx) {
+    this->idle_fn_ = fn;
+    this->idle_ctx_ = ctx;
+  }
 
-  // ---- configuration (username/password arrive via !secret, same as the wifi password) ----
   void set_server(const char *server) { this->server_ = server; }
   void set_port(uint16_t port) { this->port_ = port; }
   void set_username(const char *username) { this->username_ = username; }
   void set_password(const char *password) { this->password_ = password; }
-  // Feeds the inherited PathStorage mount path (resolve_path()/consumers read it from there).
-  void set_mount_path(const char *mount_path) { this->set_mount_path_(mount_path); }
+  void set_base_path(const char *path) {
+    this->base_ = path == nullptr ? "" : path;
+    while (!this->base_.empty() && this->base_.back() == '/')
+      this->base_.pop_back();
+    if (!this->base_.empty() && this->base_[0] != '/')
+      this->base_.insert(this->base_.begin(), '/');
+  }
+  void set_mount_path(const char *mount_path) {
+    std::strncpy(this->mount_, mount_path, sizeof(this->mount_) - 1);
+    this->set_mount_path_(this->mount_);
+  }
   void set_auto_connect(bool auto_connect) { this->auto_connect_ = auto_connect; }
 #ifdef USE_FTP_TFTP_CLIENT
   void set_tftp(bool tftp) { this->tftp_ = tftp; }
 #endif
 #ifdef USE_FTP_CLIENT_TLS
-  // FTPS (AUTH TLS). Off by default. The CA is looked up in the single cert_store
-  // (cert_store::global_cert_store) by entry id and is required when auth_tls is on -- the server
-  // is always verified against it.
   void set_auth_tls(bool auth_tls) { this->auth_tls_ = auth_tls; }
-  void set_tls_refs(const cert_store::TlsRefs &refs) { this->tls_refs_ = refs; }
+  void set_tls_names(const char *ca, const char *client);
+  void set_cert_store(cert_store::CertStore *store) { this->cert_store_ = store; }
 #endif
 
   bool is_mounted() const { return this->connected_; }
 
   // FTP I/O is blocking sockets with no shared mutable state between calls, so it is safe to
   // run on the async transfer worker task.
-  uint8_t get_capabilities() const override { return storage::STORAGE_CAP_IO_TASK_SAFE; }
+  uint8_t get_capabilities() const override {
+#ifdef USE_FTP_TFTP_CLIENT
+    if (this->tftp_)
+      return storage::STORAGE_CAP_IO_TASK_SAFE;
+#endif
+    return storage::STORAGE_CAP_IO_TASK_SAFE | storage::STORAGE_CAP_RENAME;
+  }
 
   // ---- MountableStorage ----
   storage::MountableStorage *as_mountable() override { return this; }
@@ -127,7 +151,7 @@ class FTPClient final : public storage::NetworkStorage, public storage::Mountabl
   storage::StorageError write_done(const char *path, uint64_t size) override;
 
  protected:
-  // Connection lifecycle
+  void start_mount_();
   bool ensure_connected_();
   storage::StorageError do_connect_();
   void do_disconnect_();
@@ -148,11 +172,15 @@ class FTPClient final : public storage::NetworkStorage, public storage::Mountabl
   uint16_t port_{21};
   std::string username_;
   std::string password_;
+  std::string base_;
   bool auto_connect_{true};
 
-  bool connected_{false};
-  bool network_was_connected_{false};
-  bool mount_requested_{false};
+  char mount_[storage::STORAGE_PATH_MAX + 1]{};
+  IdleFn idle_fn_{nullptr};
+  void *idle_ctx_{nullptr};
+  std::atomic<bool> connected_{false};
+  std::atomic<bool> mount_on_worker_{false};
+  std::atomic<bool> stopping_{false};
   uint32_t last_inline_mount_ms_{0};
 
   std::unique_ptr<FtpStream> control_;
@@ -191,20 +219,55 @@ class FTPClient final : public storage::NetworkStorage, public storage::Mountabl
 #endif
 
 #ifdef USE_FTP_CLIENT_TLS
-  // FTPS. The mbedTLS config is built once (setup_tls_) and shared by the control connection and
-  // every data connection; the CA comes from the single cert_store by entry id.
-  bool setup_tls_();
+  enum class TlsState : uint8_t { NONE, LOADING, READY, FAILED };
+  void start_tls_load_();
+  void tls_free_();
   bool auth_tls_{false};
+  cert_store::CertStore *cert_store_{nullptr};
   cert_store::TlsRefs tls_refs_{};
-  bool tls_ready_{false};
+  char tls_ca_name_[cert_store::CertStore::CERT_NAME_MAX + 1]{};
+  char tls_client_name_[cert_store::CertStore::CERT_NAME_MAX + 1]{};
+  std::atomic<TlsState> tls_state_{TlsState::NONE};
+  bool tls_init_{false};
   mbedtls_ssl_config conf_{};
   cert_store::TlsMaterial tls_material_{};
+#if MBEDTLS_VERSION_MAJOR < 4
   mbedtls_ctr_drbg_context drbg_{};
   mbedtls_entropy_context entropy_{};
 #endif
+#endif
 };
 
-}  // namespace ftp
-}  // namespace esphome
+class FtpShares : public Component, public network_shares::ShareType {
+ public:
+  void set_network_shares(network_shares::NetworkShares *shares) { this->shares_ = shares; }
+#ifdef USE_FTP_CLIENT_TLS
+  void set_cert_store(cert_store::CertStore *store) { this->cert_store_ = store; }
+#endif
+  void setup() override;
+  bool teardown() override;
+  void dump_config() override;
+  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
-#endif  // socket impl available
+  bool handles(const char *type) const override;
+  const char *check(network_shares::NetworkShares &shares, const char *share) override;
+  storage::Storage *make(network_shares::NetworkShares &shares, const char *share) override;
+  bool stop(storage::Storage *instance) override;
+  void destroy(storage::Storage *instance) override;
+  bool mounted(storage::Storage *instance) const override {
+    return static_cast<FTPClient *>(instance)->is_mounted();
+  }
+
+ protected:
+  static void idle_(void *ctx, FTPClient *client);
+  network_shares::NetworkShares *shares_{nullptr};
+#ifdef USE_FTP_CLIENT_TLS
+  cert_store::CertStore *cert_store_{nullptr};
+#endif
+  bool registered_{false};
+};
+
+}
+}
+
+#endif

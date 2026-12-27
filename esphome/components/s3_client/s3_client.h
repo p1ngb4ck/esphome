@@ -9,17 +9,24 @@
 #include "esphome/components/network/util.h"
 #include "esphome/components/socket/socket.h"
 #include "esphome/components/storage/storage.h"
+#include "esphome/components/network_shares/network_shares.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 
 #ifdef USE_S3_CLIENT_TLS
+#include "esphome/components/cert_store/cert_store.h"
+#include "mbedtls/build_info.h"
+#if MBEDTLS_VERSION_MAJOR < 4
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
+#endif
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 #endif
 
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace esphome {
@@ -46,10 +53,7 @@ class S3Connection {
  public:
   bool open(const char *host, uint16_t port, uint32_t timeout_ms);
 #ifdef USE_S3_CLIENT_TLS
-  // TLS over the open socket; `ca_pem` must stay valid for the handshake (cert_store owns it).
-  // Applies the CA named by `ca_entry` (empty -> the built-in bundle) via cert_store, then
-  // completes the handshake. cert_store owns the source selection (embedded/storage/bundle).
-  bool start_tls(const char *host, const cert_store::TlsRefs &refs);
+  bool start_tls(const char *host, const mbedtls_ssl_config *conf);
 #endif
   // Fully sends `len` bytes; false on any socket/TLS error.
   bool send_all(const uint8_t *data, size_t len);
@@ -82,10 +86,6 @@ class S3Connection {
 #ifdef USE_S3_CLIENT_TLS
   bool tls_active_{false};
   mbedtls_ssl_context ssl_{};
-  mbedtls_ssl_config conf_{};
-  cert_store::TlsMaterial tls_material_{};
-  mbedtls_ctr_drbg_context ctr_drbg_{};
-  mbedtls_entropy_context entropy_{};
   static int tls_send_(void *ctx, const unsigned char *buf, size_t len);
   static int tls_recv_(void *ctx, unsigned char *buf, size_t len);
 
@@ -106,10 +106,16 @@ class S3Connection {
 // directly again would create an ambiguous (diamond) base.
 class S3Client final : public storage::NetworkStorage, public storage::MountableStorage {
  public:
+  using IdleFn = void (*)(void *ctx, S3Client *client);
+
   void setup() override;
-  void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+  bool stop(bool wait);
+  void set_idle_listener(IdleFn fn, void *ctx) {
+    this->idle_fn_ = fn;
+    this->idle_ctx_ = ctx;
+  }
 
   void set_endpoint(const std::string &endpoint) { this->endpoint_ = endpoint; }
   // Optional path prefix the endpoint sits behind (a reverse proxy exposing the bucket under a
@@ -125,11 +131,14 @@ class S3Client final : public storage::NetworkStorage, public storage::Mountable
   void set_auto_connect(bool v) { this->auto_connect_ = v; }
 #ifdef USE_S3_CLIENT_TLS
   void set_tls(bool v) { this->tls_ = v; }
-  void set_tls_refs(const cert_store::TlsRefs &refs) { this->tls_refs_ = refs; }
+  void set_tls_names(const char *ca, const char *client);
+  void set_cert_store(cert_store::CertStore *store) { this->cert_store_ = store; }
 #endif
 
-  // Feeds the inherited PathStorage mount path -- resolve_path()/consumers read it from there.
-  void set_mount_path(const char *mount_path) { this->set_mount_path_(mount_path); }
+  void set_mount_path(const char *mount_path) {
+    std::strncpy(this->mount_, mount_path, sizeof(this->mount_) - 1);
+    this->set_mount_path_(this->mount_);
+  }
   bool is_mounted() const { return this->mounted_; }
   // No-RTTI downcast hook -- see PathStorage::as_mountable().
   storage::MountableStorage *as_mountable() override { return this; }
@@ -156,17 +165,9 @@ class S3Client final : public storage::NetworkStorage, public storage::Mountable
   storage::StorageError write_chunk(const char *path, const uint8_t *buf, uint64_t offset, size_t len,
                                     size_t *bytes_transferred) override;
   storage::StorageError truncate(const char *path, uint64_t size) override;
+  storage::StorageError write_done(const char *path, uint64_t size) override;
 
  protected:
-  // ---- write episodes ----
-  // S3 objects are immutable; there is no offset write. The storage interface delimits write
-  // episodes for us: truncate(path, 0) always precedes the first chunk (worker copy, raw-to-file,
-  // write streams and the copy() helper all do it), chunks then arrive strictly sequentially, and
-  // the worker's serialization guarantees a single writer per path. The client therefore
-  // accumulates one episode in RAM (PSRAM preferred) and uploads it as a single PUT when the
-  // episode ends: on any other operation touching the key, on a new truncate, on unmount, or
-  // after an idle timeout. A lone out-of-episode chunk at the current object size (append_file)
-  // falls back to one GET + PUT.
   struct WriteEpisode {
     bool active{false};
     char key[storage::STORAGE_PATH_MAX]{};
@@ -175,8 +176,6 @@ class S3Client final : public storage::NetworkStorage, public storage::Mountable
     size_t cap{0};
     uint32_t last_ms{0};
   };
-  static constexpr uint32_t EPISODE_IDLE_FLUSH_MS = 2000;
-
   storage::StorageError flush_episode_();
   void drop_episode_();
   bool episode_matches_(const char *key) const;
@@ -214,21 +213,33 @@ class S3Client final : public storage::NetworkStorage, public storage::Mountable
   bool path_style_{true};
   bool auto_connect_{true};
 #ifdef USE_S3_CLIENT_TLS
-  // Default off: the codegen gateway emits set_tls(true) only for shares with tls enabled
-  // (cert_store and this define exist exactly then); plain-http shares get no call.
+  enum class TlsState : uint8_t { NONE, LOADING, READY, FAILED };
+  void start_tls_load_();
+  void tls_free_();
   bool tls_{false};
+  cert_store::CertStore *cert_store_{nullptr};
   cert_store::TlsRefs tls_refs_{};
+  char tls_ca_name_[cert_store::CertStore::CERT_NAME_MAX + 1]{};
+  char tls_client_name_[cert_store::CertStore::CERT_NAME_MAX + 1]{};
+  std::atomic<TlsState> tls_state_{TlsState::NONE};
+  bool tls_init_{false};
+  mbedtls_ssl_config conf_{};
+  cert_store::TlsMaterial tls_material_{};
+#if MBEDTLS_VERSION_MAJOR < 4
+  mbedtls_ctr_drbg_context drbg_{};
+  mbedtls_entropy_context entropy_{};
+#endif
 #endif
 
-  // mount() is one synchronous blocking probe -- and it never runs on the main loop when a
-  // worker exists: loop()'s auto-connect and ensure_mounted_() route it through the worker's
-  // async_mount() (the async_format shape), so resolve/connect/TLS/probe happen on the worker
-  // task. A direct call remains only as the no-worker fallback.
   bool ensure_mounted_();
-  void request_async_mount_();
+  void start_mount_(bool requested);
 
-  bool mount_pending_{false};  // an async_mount submission is in flight
+  std::atomic<bool> mount_on_worker_{false};
+  std::atomic<bool> stopping_{false};
   bool mounted_{false};
+  char mount_[storage::STORAGE_PATH_MAX + 1]{};
+  IdleFn idle_fn_{nullptr};
+  void *idle_ctx_{nullptr};
 
   // Persistent connection reused across requests to avoid a fresh TCP+TLS handshake every call.
   // Owned here, driven only from the worker context (all S3 ops are serialised through the worker),
@@ -243,7 +254,6 @@ class S3Client final : public storage::NetworkStorage, public storage::Mountable
   mbedtls_ssl_session saved_session_{};
   bool have_session_{false};
 #endif
-  bool was_connected_{false};  // rising-edge tracking for auto_connect (NFS pattern)
   int32_t clock_offset_{0};    // server Date minus local time(), learned at mount()
   char signing_day_[9]{};      // cached key derivation, one HMAC chain per UTC day
   uint8_t signing_key_cache_[32]{};
@@ -251,7 +261,36 @@ class S3Client final : public storage::NetworkStorage, public storage::Mountable
   RAMAllocator<uint8_t> episode_alloc_{};
 };
 
-}  // namespace s3_client
-}  // namespace esphome
+class S3Shares : public Component, public network_shares::ShareType {
+ public:
+  void set_network_shares(network_shares::NetworkShares *shares) { this->shares_ = shares; }
+#ifdef USE_S3_CLIENT_TLS
+  void set_cert_store(cert_store::CertStore *store) { this->cert_store_ = store; }
+#endif
+  void setup() override;
+  bool teardown() override;
+  void dump_config() override;
+  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
-#endif  // USE_ESP_IDF
+  bool handles(const char *type) const override;
+  const char *check(network_shares::NetworkShares &shares, const char *share) override;
+  storage::Storage *make(network_shares::NetworkShares &shares, const char *share) override;
+  bool stop(storage::Storage *instance) override;
+  void destroy(storage::Storage *instance) override;
+  bool mounted(storage::Storage *instance) const override {
+    return static_cast<S3Client *>(instance)->is_mounted();
+  }
+
+ protected:
+  static void idle_(void *ctx, S3Client *client);
+  network_shares::NetworkShares *shares_{nullptr};
+#ifdef USE_S3_CLIENT_TLS
+  cert_store::CertStore *cert_store_{nullptr};
+#endif
+  bool registered_{false};
+};
+
+}
+}
+
+#endif

@@ -6,6 +6,7 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/hal.h"
 #include "esphome/components/storage/storage.h"
+#include "esphome/components/network_shares/network_shares.h"
 
 #if defined(USE_ESP_IDF) || defined(USE_ESP32)
 #include "lwip/sockets.h"
@@ -15,6 +16,7 @@
 #endif
 
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <memory>
@@ -303,10 +305,17 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
   NFSClient() = default;
   ~NFSClient() override;
 
+  using IdleFn = void (*)(void *ctx, NFSClient *client);
+
   void setup() override;
-  void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+  bool mount_settled() const override { return this->mounted_ || this->mount_state_ == MountState::FAILED; }
+  bool stop(bool wait);
+  void set_idle_listener(IdleFn fn, void *ctx) {
+    this->idle_fn_ = fn;
+    this->idle_ctx_ = ctx;
+  }
 
   //========================================================================
   // Configuration
@@ -315,13 +324,12 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
   void set_server(const char *server) { this->server_ = server; }
   void set_port(uint16_t port) { this->port_ = port; }
   void set_export(const char *export_path) { this->export_path_ = export_path; }
-  // Feeds the inherited PathStorage mount path -- resolve_path()/consumers read it from there.
-  // (A private shadow member here previously left PathStorage's copy null, making this device
-  // invisible to path routing despite registering fine.)
-  void set_mount_path(const char *mount_path) { this->set_mount_path_(mount_path); }
+  void set_mount_path(const char *mount_path) {
+    std::strncpy(this->mount_, mount_path, sizeof(this->mount_) - 1);
+    this->set_mount_path_(this->mount_);
+  }
   void set_uid(uint32_t uid) { this->uid_ = uid; }
   void set_gid(uint32_t gid) { this->gid_ = gid; }
-  // Fire one mount attempt on each rising edge of network connectivity (see loop()).
   void set_auto_connect(bool auto_connect) { this->auto_connect_ = auto_connect; }
 
   bool is_mounted() const { return this->mounted_; }
@@ -335,12 +343,10 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
 
   // Calls come from the main loop, the storage worker's task and consumers' own tasks (the
   // audio reader): CallLock takes them one at a time over the one socket and reply buffer.
-  uint8_t get_capabilities() const override { return storage::STORAGE_CAP_IO_TASK_SAFE; }
+  uint8_t get_capabilities() const override {
+    return storage::STORAGE_CAP_IO_TASK_SAFE | storage::STORAGE_CAP_RENAME;
+  }
 
-  // mount() requests one asynchronous mount attempt; loop() carries it out step by step
-  // (never blocking the caller). unmount() tears the mount down synchronously, following
-  // the SD-card safe-eject pattern: unregister (drains async worker traffic per the registry
-  // contract), UMNT + close, re-register as registered-but-unmounted.
   storage::StorageError mount() override;
   storage::StorageError unmount() override;
 
@@ -383,6 +389,7 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
   std::string export_path_;
   uint32_t uid_{0};
   uint32_t gid_{0};
+  bool configured_() const { return !this->server_.empty() && !this->export_path_.empty(); }
 
   //========================================================================
   // Connection State
@@ -419,19 +426,18 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
 
   MountState mount_state_{MountState::IDLE};
   uint32_t last_inline_mount_ms_{0};
-  // Runs the request-edge and one state-machine step (extracted from loop(), which still
-  // drives it every pass); ensure_mounted_() drives it to completion inline so every
-  // data-plane action is self-contained -- see the definition for the reasoning.
   void drive_mount_state_();
   bool ensure_mounted_();
-  // Set by mount()/connect() or the auto-connect edge below; consumed by loop() to start one
-  // mount attempt. No periodic retry exists anymore -- FAILED is terminal until the next
-  // request (users schedule retries themselves via interval:/automations + storage.mount).
-  std::atomic<bool> mount_requested_{false};
-  // Fire one mount attempt on each rising edge of network connectivity (default on). The
-  // boot pass counts as an edge when the network is already up by then.
+  void start_mount_(bool requested);
+  void note_mount_change_();
+  storage::StorageError mount_blocking_();
+  std::atomic<bool> mount_on_worker_{false};
+  std::atomic<bool> mount_changed_{false};
+  std::atomic<bool> stopping_{false};
   bool auto_connect_{true};
-  bool network_was_connected_{false};
+  char mount_[storage::STORAGE_PATH_MAX + 1]{};
+  IdleFn idle_fn_{nullptr};
+  void *idle_ctx_{nullptr};
 
 #if defined(USE_ESP_IDF) || defined(USE_ESP32)
   struct sockaddr_in server_addr_ {};
@@ -520,4 +526,27 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
   std::vector<std::string> split_path_(const std::string &path);
 };
 
-}  // namespace esphome::nfs_client
+class NfsShares : public Component, public network_shares::ShareType {
+ public:
+  void set_network_shares(network_shares::NetworkShares *shares) { this->shares_ = shares; }
+  void setup() override;
+  bool teardown() override;
+  void dump_config() override;
+  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+
+  bool handles(const char *type) const override;
+  const char *check(network_shares::NetworkShares &shares, const char *share) override;
+  storage::Storage *make(network_shares::NetworkShares &shares, const char *share) override;
+  bool stop(storage::Storage *instance) override;
+  void destroy(storage::Storage *instance) override;
+  bool mounted(storage::Storage *instance) const override {
+    return static_cast<NFSClient *>(instance)->is_mounted();
+  }
+
+ protected:
+  static void idle_(void *ctx, NFSClient *client);
+  network_shares::NetworkShares *shares_{nullptr};
+  bool registered_{false};
+};
+
+}

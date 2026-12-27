@@ -10,11 +10,13 @@
 #include "esphome/core/string_ref.h"
 
 #ifdef USE_S3_CLIENT_TLS
-#include "esphome/components/cert_store/cert_store.h"
+#include "esp_crt_bundle.h"
 #endif
 
-#include "mbedtls/md.h"
-#include "mbedtls/sha256.h"
+#include <new>
+
+#include "esphome/components/hmac_sha256/hmac_sha256.h"
+#include "esphome/components/sha256/sha256.h"
 
 #include <cinttypes>
 #include <lwip/netdb.h>
@@ -89,54 +91,10 @@ int S3Connection::tls_recv_(void *ctx, unsigned char *buf, size_t len) {
   return static_cast<int>(n);
 }
 
-bool S3Connection::start_tls(const char *host, const cert_store::TlsRefs &refs) {
+bool S3Connection::start_tls(const char *host, const mbedtls_ssl_config *conf) {
   mbedtls_ssl_init(&this->ssl_);
-  mbedtls_ssl_config_init(&this->conf_);
-  this->tls_material_.init();
-  mbedtls_ctr_drbg_init(&this->ctr_drbg_);
-  mbedtls_entropy_init(&this->entropy_);
-  this->tls_active_ = true;  // from here on, close() must free the contexts
-
-  if (mbedtls_ctr_drbg_seed(&this->ctr_drbg_, mbedtls_entropy_func, &this->entropy_, nullptr, 0) != 0)
-    return false;
-  if (mbedtls_ssl_config_defaults(&this->conf_, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
-                                  MBEDTLS_SSL_PRESET_DEFAULT) != 0)
-    return false;
-
-  // The CA comes from cert_store, which owns the source (embedded flash / storage / built-in
-  // bundle) and streams it through the worker if needed -- we never hold or parse the PEM here.
-  // apply_ca_async is async; we run on the worker task (start_tls is reached only via the
-  // worker-routed mount / data path), so waiting for its one-shot completion here does not block
-  // the main loop. cacert_ lives as long as this connection, which is what mbedTLS needs.
-  if (cert_store::global_cert_store == nullptr) {
-    ESP_LOGE(TAG, "TLS requested but no cert_store configured");
-    return false;
-  }
-  volatile bool ca_done = false;
-  volatile bool ca_ok = false;
-  cert_store::global_cert_store->apply_async(&this->conf_, &this->tls_material_, refs, mbedtls_ctr_drbg_random,
-                                            &this->ctr_drbg_,
-                                                [&ca_done, &ca_ok](storage::StorageError e) {
-                                                  ca_ok = (e == storage::StorageError::STORAGE_ERROR_OK);
-                                                  ca_done = true;
-                                                });
-  // The storage path completes from the worker's stream callbacks, which are pumped by the
-  // component loop; embedded/bundle complete inline (ca_done already true here).
-  uint32_t start = millis();
-  while (!ca_done) {
-    if (millis() - start > 10000) {
-      ESP_LOGE(TAG, "CA application timed out");
-      return false;
-    }
-    App.feed_wdt();
-  }
-  if (!ca_ok) {
-    ESP_LOGE(TAG, "CA application failed");
-    return false;
-  }
-  mbedtls_ssl_conf_authmode(&this->conf_, MBEDTLS_SSL_VERIFY_REQUIRED);
-  mbedtls_ssl_conf_rng(&this->conf_, mbedtls_ctr_drbg_random, &this->ctr_drbg_);
-  if (mbedtls_ssl_setup(&this->ssl_, &this->conf_) != 0)
+  this->tls_active_ = true;
+  if (conf == nullptr || mbedtls_ssl_setup(&this->ssl_, conf) != 0)
     return false;
   if (mbedtls_ssl_set_hostname(&this->ssl_, host) != 0)
     return false;
@@ -215,10 +173,6 @@ void S3Connection::close() {
   if (this->tls_active_) {
     mbedtls_ssl_close_notify(&this->ssl_);
     mbedtls_ssl_free(&this->ssl_);
-    mbedtls_ssl_config_free(&this->conf_);
-    this->tls_material_.free();
-    mbedtls_ctr_drbg_free(&this->ctr_drbg_);
-    mbedtls_entropy_free(&this->entropy_);
     this->tls_active_ = false;
   }
 #endif
@@ -233,19 +187,19 @@ void S3Connection::close() {
 // ---------------------------------------------------------------------------
 
 static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
-  uint8_t digest[32];
-  mbedtls_sha256(data, len, digest, 0);
-  static const char *hexd = "0123456789abcdef";
-  for (int i = 0; i < 32; i++) {
-    out_hex[i * 2] = hexd[digest[i] >> 4];
-    out_hex[i * 2 + 1] = hexd[digest[i] & 0xF];
-  }
-  out_hex[64] = '\0';
+  sha256::SHA256 hash;
+  hash.init();
+  hash.add(data, len);
+  hash.calculate();
+  hash.get_hex(out_hex);
 }
 
 static void hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t msg_len, uint8_t out[32]) {
-  const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  mbedtls_md_hmac(md, key, key_len, msg, msg_len, out);
+  hmac_sha256::HmacSHA256 hmac;
+  hmac.init(key, key_len);
+  hmac.add(msg, msg_len);
+  hmac.calculate();
+  hmac.get_bytes(out);
 }
 
 // "Tue, 03 Jun 2025 10:00:00 GMT" (RFC 7231) -> epoch; 0 on parse failure.
@@ -501,7 +455,7 @@ storage::StorageError S3Client::request_(const char *method, const std::string &
         // Resume a saved TLS session when we have one, for an abbreviated handshake.
         if (this->have_session_)
           conn.set_resume_session(&this->saved_session_);
-        if (!conn.start_tls(host.c_str(), this->tls_refs_)) {
+        if (this->tls_state_.load() != TlsState::READY || !conn.start_tls(host.c_str(), &this->conf_)) {
           conn.close();
           return storage::StorageError::STORAGE_ERROR_NOT_READY;
         }
@@ -1172,31 +1126,33 @@ storage::StorageError S3Client::get_info(storage::StorageInfo *info) {
 bool S3Client::ensure_mounted_() {
   if (this->mounted_)
     return true;
-  // Never block here: control-plane calls (list/stat from the browser) run on the MAIN LOOP,
-  // so an inline probe would freeze it -- the exact failure the async-mount routing exists to
-  // prevent. Kick off one deduplicated background attempt and report not-ready; the caller's
-  // operation returns NOT_READY now, the change feed / next poll sees the share once the mount
-  // lands. Registered-but-unmounted is a normal, queryable state.
-  this->request_async_mount_();
+  this->start_mount_(true);
   return false;
 }
 
-
-void S3Client::request_async_mount_() {
-  if (this->mounted_ || this->mount_pending_)
+void S3Client::start_mount_(bool requested) {
+  if (this->stopping_.load() || this->mounted_ || this->mount_on_worker_.load() ||
+      (!requested && !this->auto_connect_) || !network::is_connected())
     return;
+#ifdef USE_S3_CLIENT_TLS
+  if (this->tls_ && this->tls_state_.load() != TlsState::READY)
+    return;
+#endif
 #ifdef USE_STORAGE_WORKER
   if (storage::global_storage_worker != nullptr) {
-    this->mount_pending_ = true;
-    storage::StorageError sub = storage::global_storage_worker->async_mount(
-        this, [this](storage::StorageError /*err*/) { this->mount_pending_ = false; });
-    if (sub != storage::StorageError::STORAGE_ERROR_OK)
-      this->mount_pending_ = false;
-    return;
+    this->mount_on_worker_ = true;
+    const storage::StorageError submitted =
+        storage::global_storage_worker->async_mount(this, [this](storage::StorageError) {
+          this->mount_on_worker_ = false;
+          if (this->stopping_.load() && this->idle_fn_ != nullptr)
+            this->idle_fn_(this->idle_ctx_, this);
+        });
+    if (submitted == storage::StorageError::STORAGE_ERROR_OK)
+      return;
+    this->mount_on_worker_ = false;
   }
 #endif
-  // No worker in this build: one bounded blocking attempt is the only option (nfs_client-style).
-  this->mount();
+  ESP_LOGW(TAG, "%s: no storage worker, mount not started", this->mount_);
 }
 
 storage::StorageError S3Client::mount() {
@@ -1216,7 +1172,7 @@ storage::StorageError S3Client::mount() {
   }
 #ifdef USE_S3_CLIENT_TLS
   if (this->tls_) {
-    if (!conn.start_tls(this->host_().c_str(), this->tls_refs_))
+    if (this->tls_state_.load() != TlsState::READY || !conn.start_tls(this->host_().c_str(), &this->conf_))
       return storage::StorageError::STORAGE_ERROR_NOT_READY;
   }
 #endif
@@ -1295,31 +1251,154 @@ storage::StorageError S3Client::unmount() {
 }
 
 void S3Client::setup() {
-  // Register with the storage registry now: registered-but-unmounted is the normal state
-  // for a mountable device (see nfs_client/sd_storage). The registry entry, the codegen
-  // mount-path table and every consumer stay consistent from boot on; mount()/unmount()
-  // only toggle the connection state.
-  if (storage::global_storage_registry != nullptr) {
-    if (storage::global_storage_registry->register_storage(this) != storage::StorageError::STORAGE_ERROR_OK) {
-      ESP_LOGE(TAG, "Storage registration failed");
-      this->mark_failed();
-    }
+  if (storage::global_storage_registry != nullptr &&
+      storage::global_storage_registry->register_storage(this) != storage::StorageError::STORAGE_ERROR_OK) {
+    ESP_LOGE(TAG, "%s: storage registration failed", this->mount_);
+    this->mark_failed();
+    return;
   }
+#ifdef USE_S3_CLIENT_TLS
+  if (this->tls_) {
+    this->start_tls_load_();
+    return;
+  }
+#endif
+  this->start_mount_(false);
 }
 
-void S3Client::loop() {
-  // auto_connect: ONE mount attempt per rising edge of network connectivity (NFS pattern).
-  // The attempt goes through the worker's async_mount(), so resolve/connect/TLS/probe run on
-  // the worker task -- the loop only submits. Direct call only without a worker in the build.
-  bool connected = esphome::network::is_connected();
-  if (this->auto_connect_ && connected && !this->was_connected_ && !this->mounted_)
-    this->request_async_mount_();
-  this->was_connected_ = connected;
-  // Idle safety net: an episode nobody ended (e.g. a caller that never reads back) uploads after
-  // a quiet period, so data cannot sit in RAM indefinitely.
-  if (this->episode_.active && millis() - this->episode_.last_ms > EPISODE_IDLE_FLUSH_MS)
-    this->flush_episode_();
+bool S3Client::stop(bool wait) {
+  this->stopping_ = true;
+#ifdef USE_S3_CLIENT_CERT_STORE
+  if (this->cert_store_ != nullptr)
+    this->cert_store_->cancel_idle(this);
+#endif
+#ifdef USE_S3_CLIENT_TLS
+  if (wait && this->tls_state_.load() == TlsState::LOADING)
+    return false;
+#endif
+  if (storage::global_storage_registry != nullptr)
+    storage::global_storage_registry->unregister_storage(this);
+  if (wait && this->mount_on_worker_.load())
+    return false;
+  this->drop_episode_();
+  this->conn_.close();
+  this->conn_valid_ = false;
+#ifdef USE_S3_CLIENT_TLS
+  if (this->have_session_) {
+    mbedtls_ssl_session_free(&this->saved_session_);
+    this->have_session_ = false;
+  }
+  this->tls_free_();
+#endif
+  this->mounted_ = false;
+  return true;
 }
+
+storage::StorageError S3Client::write_done(const char *path, uint64_t size) {
+  (void) size;
+  return this->flush_if_key_(this->key_of_(path).c_str());
+}
+
+#ifdef USE_S3_CLIENT_TLS
+static cert_store::CertRef named_ref(const char *name) {
+  if (name == nullptr || name[0] == '\0')
+    return cert_store::CertRef{};
+  return cert_store::CertRef{cert_store::CertSource::NAMED, name, strlen(name)};
+}
+
+void S3Client::set_tls_names(const char *ca, const char *client) {
+  std::strncpy(this->tls_ca_name_, ca != nullptr ? ca : "", sizeof(this->tls_ca_name_) - 1);
+  std::strncpy(this->tls_client_name_, client != nullptr ? client : "", sizeof(this->tls_client_name_) - 1);
+  this->tls_refs_.ca = named_ref(this->tls_ca_name_);
+  this->tls_refs_.cert = named_ref(this->tls_client_name_);
+  this->tls_refs_.key = named_ref(this->tls_client_name_);
+}
+
+void S3Client::tls_free_() {
+  if (!this->tls_init_)
+    return;
+  this->tls_material_.free();
+  mbedtls_ssl_config_free(&this->conf_);
+#if MBEDTLS_VERSION_MAJOR < 4
+  mbedtls_ctr_drbg_free(&this->drbg_);
+  mbedtls_entropy_free(&this->entropy_);
+#endif
+  this->tls_init_ = false;
+  this->tls_state_ = TlsState::NONE;
+}
+
+void S3Client::start_tls_load_() {
+  if (this->stopping_.load())
+    return;
+  this->tls_free_();
+  mbedtls_ssl_config_init(&this->conf_);
+  this->tls_material_.init();
+#if MBEDTLS_VERSION_MAJOR < 4
+  mbedtls_ctr_drbg_init(&this->drbg_);
+  mbedtls_entropy_init(&this->entropy_);
+#endif
+  this->tls_init_ = true;
+  if (
+#if MBEDTLS_VERSION_MAJOR < 4
+      mbedtls_ctr_drbg_seed(&this->drbg_, mbedtls_entropy_func, &this->entropy_, nullptr, 0) != 0 ||
+#endif
+      mbedtls_ssl_config_defaults(&this->conf_, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                  MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+    ESP_LOGE(TAG, "%s: TLS config failed", this->mount_);
+    this->tls_state_ = TlsState::FAILED;
+    return;
+  }
+#if MBEDTLS_VERSION_MAJOR < 4
+  mbedtls_ssl_conf_rng(&this->conf_, mbedtls_ctr_drbg_random, &this->drbg_);
+#endif
+  mbedtls_ssl_conf_authmode(&this->conf_, MBEDTLS_SSL_VERIFY_REQUIRED);
+  if (this->cert_store_ == nullptr) {
+    if (this->tls_refs_.ca.source != cert_store::CertSource::NONE ||
+        this->tls_refs_.cert.source != cert_store::CertSource::NONE) {
+      ESP_LOGE(TAG, "%s: certificate names set, the certificate store is not installed", this->mount_);
+      this->tls_state_ = TlsState::FAILED;
+      return;
+    }
+    if (esp_crt_bundle_attach(&this->conf_) != ESP_OK) {
+      ESP_LOGE(TAG, "%s: certificate bundle not attached", this->mount_);
+      this->tls_state_ = TlsState::FAILED;
+      return;
+    }
+    this->tls_state_ = TlsState::READY;
+    this->start_mount_(false);
+    return;
+  }
+#ifdef USE_S3_CLIENT_CERT_STORE
+  this->tls_state_ = TlsState::LOADING;
+  this->cert_store_->apply_async(&this->conf_, &this->tls_material_, this->tls_refs_,
+#if MBEDTLS_VERSION_MAJOR < 4
+                                 mbedtls_ctr_drbg_random, &this->drbg_,
+#else
+                                 nullptr, nullptr,
+#endif
+                                 [this](storage::StorageError err) {
+                                   if (err == storage::StorageError::STORAGE_ERROR_NOT_READY && !this->stopping_.load()) {
+                                     this->tls_state_ = TlsState::NONE;
+                                     this->cert_store_->when_idle(this, [this]() { this->start_tls_load_(); });
+                                     return;
+                                   }
+                                   if (this->stopping_.load()) {
+                                     this->tls_state_ = TlsState::NONE;
+                                     if (this->idle_fn_ != nullptr)
+                                       this->idle_fn_(this->idle_ctx_, this);
+                                     return;
+                                   }
+                                   if (err != storage::StorageError::STORAGE_ERROR_OK) {
+                                     ESP_LOGE(TAG, "%s: certificates not applied", this->mount_);
+                                     this->tls_state_ = TlsState::FAILED;
+                                     return;
+                                   }
+                                   this->tls_state_ = TlsState::READY;
+                                   this->start_mount_(false);
+                                 });
+#endif
+}
+#endif
 
 void S3Client::dump_config() {
   ESP_LOGCONFIG(TAG, "S3 client:");
@@ -1332,7 +1411,104 @@ void S3Client::dump_config() {
 #endif
 }
 
-}  // namespace s3_client
-}  // namespace esphome
+void S3Shares::setup() {
+  if (this->shares_ == nullptr) {
+    ESP_LOGE(TAG, "No network shares");
+    return;
+  }
+  this->shares_->register_type(this);
+  this->registered_ = true;
+}
 
-#endif  // USE_ESP_IDF
+bool S3Shares::teardown() {
+  if (!this->registered_ || this->shares_ == nullptr)
+    return true;
+  if (!this->shares_->unregister_type(this))
+    return !package_stopping;
+  this->registered_ = false;
+  return true;
+}
+
+void S3Shares::dump_config() { ESP_LOGCONFIG(TAG, "S3 share driver"); }
+
+bool S3Shares::handles(const char *type) const { return std::strcmp(type, "s3") == 0; }
+
+const char *S3Shares::check(network_shares::NetworkShares &shares, const char *share) {
+  char value[storage::STORAGE_PATH_MAX + 1];
+  if (shares.field(share, "host", value, sizeof(value)) <= 0)
+    return "no host";
+  if (std::strstr(value, "://") != nullptr || std::strchr(value, '/') != nullptr)
+    return "host must be a bare host name";
+  if (shares.field(share, "path", value, sizeof(value)) <= 0)
+    return "no bucket";
+  if (shares.field(share, "user", value, sizeof(value)) <= 0)
+    return "no access key";
+  if (shares.field(share, "secret", value, sizeof(value)) <= 0)
+    return "no secret key";
+  if (shares.field(share, "mount", value, sizeof(value)) <= 0 || value[0] != '/')
+    return "no mount point";
+#ifndef USE_S3_CLIENT_TLS
+  if (shares.flag(share, "tls", true))
+    return "TLS needs ESP-IDF";
+#endif
+  return nullptr;
+}
+
+storage::Storage *S3Shares::make(network_shares::NetworkShares &shares, const char *share) {
+  void *mem = RAMAllocator<S3Client>(RAMAllocator<S3Client>::ALLOC_INTERNAL).allocate(1);
+  if (mem == nullptr)
+    return nullptr;
+  auto *client = new (mem) S3Client();
+  char value[storage::STORAGE_PATH_MAX + 1];
+  const bool tls = shares.flag(share, "tls", true);
+  shares.field(share, "host", value, sizeof(value));
+  client->set_endpoint(value);
+  client->set_port(shares.field(share, "port", value, sizeof(value)) > 0 ? static_cast<uint16_t>(std::atoi(value))
+                                                                        : (tls ? 443 : 80));
+  shares.field(share, "path", value, sizeof(value));
+  client->set_bucket(value);
+  client->set_region(shares.field(share, "region", value, sizeof(value)) > 0 ? value : "us-east-1");
+  shares.field(share, "user", value, sizeof(value));
+  client->set_access_key(value);
+  shares.field(share, "secret", value, sizeof(value));
+  client->set_secret_key(value);
+  client->set_path_style(shares.flag(share, "path_style", true));
+  shares.field(share, "base_path", value, sizeof(value));
+  std::string base = value;
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  if (!base.empty() && base.front() != '/')
+    base.insert(base.begin(), '/');
+  client->set_base_path(base);
+  shares.field(share, "mount", value, sizeof(value));
+  client->set_mount_path(value);
+  client->set_auto_connect(shares.flag(share, "auto", true));
+#ifdef USE_S3_CLIENT_TLS
+  client->set_tls(tls);
+  char ca[cert_store::CertStore::CERT_NAME_MAX + 1];
+  char cl[cert_store::CertStore::CERT_NAME_MAX + 1];
+  shares.field(share, "tls_ca", ca, sizeof(ca));
+  shares.field(share, "tls_client_certificate", cl, sizeof(cl));
+  client->set_tls_names(ca, cl);
+  client->set_cert_store(this->cert_store_);
+#endif
+  client->set_idle_listener(&S3Shares::idle_, &shares);
+  return client;
+}
+
+bool S3Shares::stop(storage::Storage *instance) { return static_cast<S3Client *>(instance)->stop(true); }
+
+void S3Shares::destroy(storage::Storage *instance) {
+  auto *client = static_cast<S3Client *>(instance);
+  client->~S3Client();
+  RAMAllocator<S3Client>(RAMAllocator<S3Client>::ALLOC_INTERNAL).deallocate(client, 1);
+}
+
+void S3Shares::idle_(void *ctx, S3Client *client) {
+  static_cast<network_shares::NetworkShares *>(ctx)->instance_idle(client);
+}
+
+}
+}
+
+#endif

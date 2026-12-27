@@ -8,12 +8,14 @@ import esphome.config_validation as cv
 from esphome.const import (
     CONF_ADDRESS,
     CONF_DEVICE,
+    CONF_FILE,
     CONF_FORMAT,
     CONF_ID,
+    CONF_ON_ERROR,
     CONF_PATH,
     CONF_STORAGE,
 )
-from esphome.core import CORE, ID, coroutine_with_priority
+from esphome.core import CORE, ID, Lambda, coroutine_with_priority
 from esphome.coroutine import CoroPriority
 import esphome.final_validate as fv
 from esphome.helpers import cpp_string_escape
@@ -36,6 +38,8 @@ CONF_EXTERNAL_NVS = "external_nvs"
 CONF_KEEP_EARLY = "keep_early"
 CONF_USE_INTERNAL_NVS = "use_internal_nvs"
 CONF_NVS_BACKUP_DIR = "nvs_backup_dir"
+CONF_INITIAL_SETTINGS = "initial_settings"
+CONF_ON_DONE = "on_done"
 
 
 @dataclass
@@ -52,6 +56,7 @@ class _PrefBackupData:
     # Set when any preferences backup action is used, so the config-taking AUTO_LOAD pulls in the
     # storage + binary_storage components the engine and the NVSStore view depend on.
     backup_used: bool = False
+    initial_settings: bool = False
 
 
 def _get_pref_data() -> _PrefBackupData:
@@ -66,6 +71,13 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
     loads: list[str] = []
     if config and (config.get(CONF_STORAGE_BACKEND) or config.get(CONF_EXTERNAL_NVS)):
         loads += ["storage", "binary_storage"]
+    initial = config.get(CONF_INITIAL_SETTINGS) if config else None
+    if initial:
+        for dep in ("storage", "binary_storage"):
+            if dep not in loads:
+                loads.append(dep)
+        if isinstance(initial, dict) and str(initial.get(CONF_FORMAT, "kv")).lower() == "json":
+            loads.append("json")
     data = CORE.data.get(DOMAIN)
     if data is not None and data.backup_used:
         # The backup engine uses the storage interfaces, and the KeyValueStorage view it reads
@@ -73,9 +85,31 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
         for dep in ("storage", "binary_storage"):
             if dep not in loads:
                 loads.append(dep)
-    if data is not None and data.json_required:
+    if data is not None and data.json_required and "json" not in loads:
         loads.append("json")
     return loads
+
+
+_INITIAL_SETTINGS_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_FILE): cv.string_strict,
+        cv.Optional(CONF_FORMAT, default="kv"): cv.one_of("kv", "json", lower=True),
+    }
+)
+
+
+def _validate_initial_settings(value):
+    if not isinstance(value, dict):
+        value = {CONF_FILE: value}
+    value = _INITIAL_SETTINGS_SCHEMA(value)
+    name = value[CONF_FILE]
+    parts = name.split("/")
+    if not name or len(name) > 96 or not name.isascii() or "" in parts or ".." in parts:
+        raise cv.Invalid(
+            "The initial settings file is a name below a storage's mount point: 1 to 96 ASCII "
+            "characters, no leading or trailing '/', no '..'"
+        )
+    return value
 
 
 CONFIG_SCHEMA = cv.Schema(
@@ -109,6 +143,7 @@ CONFIG_SCHEMA = cv.Schema(
         # bound return defaults. nvs_flash_init() still runs (IDF wifi/BT may need it).
         cv.Optional(CONF_USE_INTERNAL_NVS): cv.All(cv.boolean, cv.only_on_esp32),
         cv.Optional(CONF_NVS_BACKUP_DIR): cv.All(cv.string_strict, cv.Length(min=2, max=96), cv.only_on_esp32),
+        cv.Optional(CONF_INITIAL_SETTINGS): cv.All(_validate_initial_settings, cv.only_on_esp32),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -169,6 +204,20 @@ async def to_code(config: ConfigType) -> None:
         CORE.data.setdefault("binary_storage_device_types", set()).add("nvs")
         store = await cg.get_variable(external)
         cg.add(preferences_ns.set_external_store(store))
+    if (initial := config.get(CONF_INITIAL_SETTINGS)) is not None:
+        data = _get_pref_data()
+        data.backup_used = True
+        data.initial_settings = True
+        _enable_backup_engine()
+        cg.add_define(
+            "USE_PREFERENCES_INITIAL_SETTINGS",
+            cg.RawExpression(cpp_string_escape("/" + initial[CONF_FILE])),
+        )
+        cg.add_define(
+            "PREFERENCES_INITIAL_SETTINGS_FORMAT",
+            cg.RawExpression(cpp_string_escape(initial[CONF_FORMAT])),
+        )
+    CORE.add_job(_add_settings_entry_points)
     await cg.register_component(var, config)
 
 
@@ -316,7 +365,7 @@ _PREFERENCES_ACTION_BASE = {
     cv.Optional(CONF_PATH): cv.templatable(cv.string_strict),
     # No default: the presence of the key is what distinguishes a file target from a raw one
     # (a default would fill it in and make that check meaningless).
-    cv.Optional(CONF_FORMAT): cv.one_of("kv", "json", lower=True),
+    cv.Optional(CONF_FORMAT): cv.templatable(cv.one_of("kv", "json", lower=True)),
     cv.Optional(CONF_DEVICE): cv.use_id(RawStorage),
     # Not templatable on purpose: codegen computes each region's room from these addresses,
     # which a runtime lambda would hide.
@@ -348,15 +397,20 @@ def _validate_preferences_target(config: ConfigType) -> ConfigType:
             raise cv.Invalid("'address' is required when the target is a raw device")
     elif CONF_ADDRESS in config:
         raise cv.Invalid("'address' only applies to a raw device target ('device:')")
-    if config.get(CONF_FORMAT) == "json":
+    if config.get(CONF_FORMAT) == "json" or isinstance(config.get(CONF_FORMAT), Lambda):
         # Tell the config-taking AUTO_LOAD that the json component is needed.
         _get_pref_data().json_required = True
     return config
 
 
+_PREFERENCES_RESULT_TRIGGERS = {
+    cv.Optional(CONF_ON_DONE): automation.validate_automation(single=True),
+    cv.Optional(CONF_ON_ERROR): automation.validate_automation(single=True),
+}
+
 _EXPORT_PREFERENCES_SCHEMA = cv.All(
     cv.only_on(["esp32"]),
-    cv.Schema(_PREFERENCES_ACTION_BASE),
+    cv.Schema({**_PREFERENCES_ACTION_BASE, **_PREFERENCES_RESULT_TRIGGERS}),
     _validate_preferences_target,
 )
 
@@ -365,6 +419,7 @@ _IMPORT_PREFERENCES_SCHEMA = cv.All(
     cv.Schema(
         {
             **_PREFERENCES_ACTION_BASE,
+            **_PREFERENCES_RESULT_TRIGGERS,
             # Preferences are read at boot -- imported values only take effect
             # after a restart. Opt-in convenience.
             cv.Optional(CONF_REBOOT, default=False): cv.boolean,
@@ -374,12 +429,6 @@ _IMPORT_PREFERENCES_SCHEMA = cv.All(
 )
 
 
-# Per-type version constants of EntityBase::make_entity_preference_() callers.
-# Keep in sync: fan/fan.cpp, climate/climate.cpp; every other core entity uses
-# the default version 0. template text is special-cased (trait-salted key).
-# (module, class, version, EntityKind) -- kinds map to real-struct codecs in
-# preferences_backup.cpp; anything not matched below registers as RAW (named,
-# hex value). datetime template platforms carry their own versions.
 # Container arithmetic, used to catch overlapping regions at config time. Layout is fixed by
 # preferences_backup.cpp: a 16-byte header plus {key u32, len u16, blob} per entry.
 _RAW_PREF_HEADER = 16
@@ -464,17 +513,10 @@ def _register_raw_pref_region(
         )
 
 
-async def _build_preferences_action(
-    config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args: list
-):
-    var = cg.new_Pvariable(action_id, template_arg)
+def _enable_backup_engine() -> None:
     cg.add_define("USE_PREFERENCES_BACKUP")
-    # The active preferences store the engine reads/writes through (preferences::get_backup_store())
-    # is a binary_storage NVSStore -- make sure that class is compiled and kept in the build even
-    # when no `type: nvs` device or storage-backed preferences path pulls it in on its own.
     cg.add_define("USE_BINARY_STORAGE_NVS")
     CORE.data.setdefault("binary_storage_device_types", set()).add("nvs")
-    # Once per build, not per action: naming is a property of the node, not of the action.
     data = _get_pref_data()
     if not data.sensor_pref_job_queued:
         data.sensor_pref_job_queued = True
@@ -484,10 +526,57 @@ async def _build_preferences_action(
         CORE.add_job(
             coroutine_with_priority(CoroPriority.FINAL)(_register_component_prefs)
         )
+
+
+def _selection_entry(name: str, tag: str, count: int) -> str:
+    key = _global_nvs_key(name)
+    return f'{{"{name}", {key}UL, esphome::preferences::PrefType::{tag}, {count}}}'
+
+
+@coroutine_with_priority(CoroPriority.FINAL)
+async def _add_settings_entry_points() -> None:
+    data = _get_pref_data()
+    if not CORE.is_esp32 or not data.backup_used:
+        return
+    entries = []
+    for reg_id in CORE.variables:
+        parsed = _pref_type_from_class(str(reg_id.type))
+        if parsed is not None:
+            entries.append(_selection_entry(reg_id.id, *parsed))
+    entries.append("{nullptr, 0, esphome::preferences::PrefType::HEX_FALLBACK, 0}")
+    cg.add_define("USE_PREFERENCES_SETTINGS_SELECTION")
+    cg.add_global(
+        cg.RawExpression(
+            "const esphome::preferences::PrefSelection "
+            "esphome::preferences::SETTINGS_SELECTION[] = {" + ", ".join(entries) + "}"
+        )
+    )
+    if data.initial_settings:
+        with CORE.codegen_unit(("storage", None)):
+            cg.add(preferences_ns.setup_initial_settings())
+    if "json" in CORE.loaded_integrations:
+        cg.add_define("USE_PREFERENCES_COMMANDS")
+        cg.add(preferences_ns.register_commands())
+
+
+async def _build_preferences_action(
+    config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args: list
+):
+    var = cg.new_Pvariable(action_id, template_arg)
+    _enable_backup_engine()
     if CONF_PATH in config:
         template_ = await cg.templatable(config[CONF_PATH], args, cg.std_string)
         cg.add(var.set_path(template_))
-        cg.add(var.set_format(config.get(CONF_FORMAT, "kv")))
+        format_ = await cg.templatable(config.get(CONF_FORMAT, "kv"), args, cg.std_string)
+        cg.add(var.set_format(format_))
+    if done_conf := config.get(CONF_ON_DONE):
+        await automation.build_automation(
+            var.get_done_trigger(), [(cg.std_string, "path")], done_conf
+        )
+    if error_conf := config.get(CONF_ON_ERROR):
+        await automation.build_automation(
+            var.get_error_trigger(), [(cg.std_string, "path")], error_conf
+        )
 
     def _bake(entries, restrict):
         # entity-only selections produce zero table entries: emitting
@@ -508,8 +597,7 @@ async def _build_preferences_action(
         cg.add(var.set_selection(cg.RawExpression(arr), len(entries), restrict))
 
     def _entry(name, tag, count):
-        key = _global_nvs_key(name)
-        return f'{{"{name}", {key}UL, esphome::preferences::PrefType::{tag}, {count}}}'
+        return _selection_entry(name, tag, count)
 
     if selection := config.get(CONF_PREFERENCES):
         # get_variable_with_full_id is a coroutine: it suspends until the

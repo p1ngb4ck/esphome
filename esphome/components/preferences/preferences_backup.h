@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace esphome {
 class EntityBase;  // fwd -- full definition pulled in by the .cpp only
@@ -79,7 +80,7 @@ bool preferences_import_from_raw(storage::RawStorage *device, uint64_t address, 
 // ---- runtime entity name registry (baked registration calls) ----
 // Codegen enumerates entity IDs in its coroutine and emits one registration
 // call per restoring entity into setup(); the KEY comes from the entity
-// object itself at runtime (get_preference_hash() ^ per-type version), so no
+// object itself at runtime (entity key ^ device id ^ per-type version), so no
 // hash recipe is replicated at codegen time. Values stay hex (component-
 // private restore structs); this registry provides the NAMES.
 // What the entity's restore blob IS -- codegen picks this from the declared
@@ -130,6 +131,44 @@ void register_key_pref(uint32_t key, const char *name, EntityKind kind);
 // preferences_backup.cpp (App entity lists + per-type version constants);
 // codegen contributes only the globals table and, for listed entity IDs,
 // the object pointers handed to the actions.
+
+struct SettingsSection {
+  const char *name;
+  void (*write)(void *ctx, std::string &out, bool json);
+  bool (*read)(void *ctx, const char *section, const char *key, size_t key_len, const char *value, size_t value_len);
+  void (*end)(void *ctx);
+  void *ctx;
+};
+void register_settings_section(const SettingsSection *section);
+
+bool preferences_import_from_buffer(const uint8_t *data, size_t size, const char *format, bool reboot,
+                                    const PrefSelection *selection, size_t count, bool restrict_to_selection,
+                                    esphome::EntityBase *const *selected_entities, size_t selected_entity_count);
+
+using SettingsDone = void (*)(uint32_t token, bool success, const char *error);
+using SettingsRestart = void (*)();
+bool settings_export_start(const char *path, const char *format, SettingsDone done, uint32_t token,
+                           const char **problem);
+bool settings_import_start(const char *path, const char *format, SettingsDone done, uint32_t token,
+                           const char **problem, bool restart = false);
+bool settings_import_text(const char *text, size_t length, const char *format, const char **problem,
+                          bool restart = false);
+bool settings_job_running();
+void settings_restart(SettingsRestart restart);
+void settings_restart_cancel();
+
+#ifdef USE_PREFERENCES_SETTINGS_SELECTION
+extern const PrefSelection SETTINGS_SELECTION[];
+#endif
+
+#ifdef USE_PREFERENCES_COMMANDS
+void register_commands();
+#endif
+
+#ifdef USE_PREFERENCES_INITIAL_SETTINGS
+void setup_initial_settings();
+void initial_settings_job_idle();
+#endif
 
 }  // namespace esphome::preferences
 

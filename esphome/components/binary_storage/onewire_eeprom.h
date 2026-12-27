@@ -43,6 +43,10 @@ class OneWireEEPROM : public BinaryStorage {
    * @param pin GPIO pin for OneWire bus
    */
   void set_pin(InternalGPIOPin *pin) { this->pin_ = pin; }
+  void set_pin_number(int number) {
+    if (InternalGPIOPin *pin = internal_pin_from_number(number, gpio::FLAG_OUTPUT))
+      this->pin_ = pin;
+  }
 
   /**
    * @brief Set EEPROM model/type

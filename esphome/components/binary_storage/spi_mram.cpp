@@ -15,7 +15,18 @@ static const char *const TAG = "spi_mram";
 //========================================================================
 
 void SPIMRAM::setup() {
+  if (this->cs_ == nullptr) {
+    ESP_LOGW(TAG, "No CS pin set: not set up");
+    this->mark_failed();
+    return;
+  }
+  this->set_exclusive_bus(this->assume_exclusive_bus_);
   this->spi_setup();
+  if (!this->spi_is_ready()) {
+    ESP_LOGE(TAG, "SPI bus not available");
+    this->mark_failed();
+    return;
+  }
 
   ESP_LOGCONFIG(TAG, "Setting up SPI MRAM '%s'...", this->model_.c_str());
 

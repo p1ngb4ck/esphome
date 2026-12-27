@@ -51,10 +51,10 @@ class FlashPartition : public storage::FilesystemStorage, public storage::Mounta
   // sense -- the device is statically registered and mounted at boot. The mount()/unmount()
   // implementations below are interface machinery only (format() remount path, quiesce-
   // protected), never offered to consumers.
-  // esp_littlefs guards every lfs operation with an internal mutex and esp_partition
-  // read/write/erase are task-safe in ESP-IDF, so the data plane may run on the async
-  // worker task (calls per instance are externally serialized by the caller anyway).
-  uint8_t get_capabilities() const override { return storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE; }
+  uint8_t get_capabilities() const override {
+    return (storage::flash_chip_task_safe(this->flash_chip_) ? storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE : 0) |
+           storage::StorageCaps::STORAGE_CAP_RENAME;
+  }
   storage::StorageError mount() override;
   storage::StorageError unmount() override;
 
@@ -102,6 +102,7 @@ class FlashPartition : public storage::FilesystemStorage, public storage::Mounta
 
  protected:
   const char *partition_label_{nullptr};
+  const void *flash_chip_{nullptr};
   const char *storage_id_{nullptr};
   const char *storage_name_{nullptr};
   bool auto_format_{true};

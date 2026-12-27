@@ -12,7 +12,14 @@
 #endif
 #ifdef USE_SPI_NVS_PINS
 #include <nvs.h>
+#include <driver/gpio.h>
+#include <cstdio>
+#include <cstring>
 #include "esphome/components/esp32/gpio.h"
+#include "esphome/core/gpio.h"
+#ifdef USE_PREFERENCES_BACKUP
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
 #endif
 
 namespace esphome::spi {
@@ -51,12 +58,161 @@ uint8_t nvs_data_lines(const char *ns, const char *lines_key, const char *data2_
   return lines == 1 ? 1 : 0;
 }
 
+#ifdef USE_PREFERENCES_BACKUP
+static constexpr const char *const NVS_SPI_KEYS[] = {"clk",  "mosi", "miso", "lines", "d2", "d3",   "cs",
+                                                     "mhz",  "excl", "fmt",  "pkg",   "fs", "board"};
+static uint8_t nvs_spi_pins(const void *slot, int8_t *out, uint8_t max) {
+  return static_cast<const SPIComponent *>(slot)->used_pins(out, max);
+}
+
+static bool nvs_spi_accept(const void *slot, const char *field, long value) {
+  return static_cast<const SPIComponent *>(slot)->slot_value_allowed(field, value);
+}
+
+static preferences::NvsSlots nvs_spi_buses{.name = "spi_buses",
+                                           .keys = NVS_SPI_KEYS,
+                                           .key_count = 13,
+                                           .u32_key = "pkg fs",
+                                           .written = nullptr,
+                                           .pins = nvs_spi_pins,
+                                           .accept = nvs_spi_accept};
+
+const char *SPIComponent::bus_save(int clk, int mosi, int miso, preferences::NvsSlotsDone &&done, const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a bus slot";
+  if (!this->slot_ready())
+    return "bus not started";
+  if (this->nvs_board_)
+    return "board bus";
+  if (clk < 0 || mosi < 0 || clk >= GPIO_NUM_MAX || mosi >= GPIO_NUM_MAX || miso >= GPIO_NUM_MAX ||
+      !GPIO_IS_VALID_OUTPUT_GPIO(clk) || !GPIO_IS_VALID_OUTPUT_GPIO(mosi) || (miso >= 0 && !GPIO_IS_VALID_GPIO(miso)))
+    return "invalid pin";
+  if (clk == mosi || clk == miso || (miso >= 0 && mosi == miso))
+    return "same pin";
+  if (preferences::nvs_slots_pin_in_use(clk, this) || preferences::nvs_slots_pin_in_use(mosi, this) ||
+      preferences::nvs_slots_pin_in_use(miso, this))
+    return "pin in use";
+  char clk_text[4];
+  char mosi_text[4];
+  char miso_text[4];
+  snprintf(clk_text, sizeof(clk_text), "%d", clk);
+  snprintf(mosi_text, sizeof(mosi_text), "%d", mosi);
+  snprintf(miso_text, sizeof(miso_text), "%d", miso < 0 ? -1 : miso);
+  const char *values[13] = {};
+  values[0] = clk_text;
+  values[1] = mosi_text;
+  values[2] = miso_text;
+  return preferences::nvs_slots_save(&nvs_spi_buses, this, values, std::move(done), owner);
+}
+
+const char *SPIComponent::bus_remove(preferences::NvsSlotsDone &&done, const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a bus slot";
+  if (!this->slot_ready())
+    return "bus not started";
+  if (this->nvs_board_)
+    return "board bus";
+  return preferences::nvs_slots_clear(&nvs_spi_buses, this, std::move(done), owner);
+}
+
+const char *SPIComponent::bus_read(preferences::NvsSlotsDone &&done, const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a bus slot";
+  return preferences::nvs_slots_load(&nvs_spi_buses, this, std::move(done), owner);
+}
+
+uint8_t SPIComponent::bus_slots(SPIComponent **out, uint8_t max) {
+  if (out == nullptr)
+    return 0;
+  void *slots[preferences::NvsSlots::MAX_SLOTS];
+  const uint8_t found =
+      preferences::nvs_slots_list(nvs_spi_buses.name, slots, nullptr, preferences::NvsSlots::MAX_SLOTS);
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < found && count < max; i++) {
+    if (slots[i] != nullptr)
+      out[count++] = static_cast<SPIComponent *>(slots[i]);
+  }
+  return count;
+}
+#endif
+
+bool SPIComponent::device_usable() const {
+  return this->slot_ready() && this->is_configured() && !this->is_failed() && this->using_hw_ &&
+         Utility::get_pin_no(this->sdi_pin_) >= 0;
+}
+
+const char *SPIComponent::slot_device_claim(const void *user, const char *name, bool exclusive) {
+  const char *refusal = this->bus_claim(user, name, exclusive);
+  if (refusal == nullptr)
+    this->slot_device_ = user;
+  return refusal;
+}
+
+bool SPIComponent::slot_value_allowed(const char *field, long value) const {
+  const bool own_exclusive = this->slot_device_ != nullptr && this->exclusive_user_ == this->slot_device_;
+  const bool own_shared = this->slot_device_ != nullptr && !own_exclusive;
+  const bool other_exclusive = this->exclusive_user_ != nullptr && !own_exclusive;
+  const bool others = other_exclusive || this->shared_users_ > (own_shared ? 1 : 0);
+  const auto stored = static_cast<int8_t>(value);
+  bool allowed = true;
+  if (strcmp(field, "cs") == 0 && stored >= 0)
+    allowed = !other_exclusive && !(others && nvs_pin(this->nvs_namespace_, "excl") == 1);
+  else if (strcmp(field, "excl") == 0 && stored == 1)
+    allowed = !others;
+  if (!allowed)
+    ESP_LOGW(TAG, "%s.%s=%d not taken: other devices use the bus", this->nvs_namespace_, field, stored);
+  return allowed;
+}
+
+uint8_t SPIComponent::used_pins(int8_t *out, uint8_t max) const {
+  if (this->nvs_namespace_ == nullptr || !this->slot_ready())
+    return 0;
+  uint8_t count = 0;
+  for (GPIOPin *pin : {this->clk_pin_, this->sdo_pin_, this->sdi_pin_}) {
+    const int number = Utility::get_pin_no(pin);
+    if (number >= 0 && count < max)
+      out[count++] = static_cast<int8_t>(number);
+  }
+  for (int8_t number : {this->nvs_data2_, this->nvs_data3_, this->nvs_cs_}) {
+    if (number >= 0 && count < max)
+      out[count++] = number;
+  }
+  return count;
+}
+
+void SPIComponent::set_nvs_pins(const char *ns, const char *clk_key, const char *mosi_key, const char *miso_key,
+                                const char *data2_key, const char *data3_key, const char *lines_key) {
+  this->nvs_namespace_ = ns;
+  this->nvs_clk_key_ = clk_key;
+  this->nvs_mosi_key_ = mosi_key;
+  this->nvs_miso_key_ = miso_key;
+  this->nvs_data2_key_ = data2_key;
+  this->nvs_data3_key_ = data3_key;
+  this->nvs_lines_key_ = lines_key;
+#ifdef USE_PREFERENCES_BACKUP
+  preferences::nvs_slots_add(&nvs_spi_buses, ns, this);
+#endif
+}
+
+static void nvs_bus_pin(GPIOPin *&pin, int number, gpio::Flags flags) {
+  if (pin == nullptr) {
+    if (number >= 0 && number < GPIO_NUM_MAX)
+      pin = internal_pin_from_number(number, flags);
+    return;
+  }
+  override_pin(pin, number);
+}
+
 void SPIComponent::apply_nvs_pins_() {
   if (this->nvs_namespace_ == nullptr)
     return;
-  override_pin(this->clk_pin_, nvs_pin(this->nvs_namespace_, this->nvs_clk_key_));
-  override_pin(this->sdo_pin_, nvs_pin(this->nvs_namespace_, this->nvs_mosi_key_));
-  override_pin(this->sdi_pin_, nvs_pin(this->nvs_namespace_, this->nvs_miso_key_));
+  this->nvs_board_ = nvs_pin(this->nvs_namespace_, "board") > 0;
+  this->nvs_cs_ = static_cast<int8_t>(nvs_pin(this->nvs_namespace_, "cs"));
+  this->nvs_data2_ = static_cast<int8_t>(nvs_pin(this->nvs_namespace_, this->nvs_data2_key_));
+  this->nvs_data3_ = static_cast<int8_t>(nvs_pin(this->nvs_namespace_, this->nvs_data3_key_));
+  nvs_bus_pin(this->clk_pin_, nvs_pin(this->nvs_namespace_, this->nvs_clk_key_), gpio::FLAG_OUTPUT);
+  nvs_bus_pin(this->sdo_pin_, nvs_pin(this->nvs_namespace_, this->nvs_mosi_key_), gpio::FLAG_OUTPUT);
+  nvs_bus_pin(this->sdi_pin_, nvs_pin(this->nvs_namespace_, this->nvs_miso_key_), gpio::FLAG_INPUT);
   const uint8_t lines =
       nvs_data_lines(this->nvs_namespace_, this->nvs_lines_key_, this->nvs_data2_key_, this->nvs_data3_key_);
   if (lines == 4 && this->sdo_pin_ != nullptr && this->sdi_pin_ != nullptr) {

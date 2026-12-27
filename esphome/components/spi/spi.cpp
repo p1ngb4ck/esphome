@@ -17,8 +17,13 @@ SPIDelegate *SPIComponent::register_device(SPIClient *device, SPIMode mode, SPIB
     ESP_LOGE(TAG, "Device already registered");
     return device->delegate_;
   }
-  if (!this->is_ready()) {
+  if (!this->is_ready() || !this->has_pins()) {
     return SPIDelegate::NULL_DELEGATE;  // the bus failed in setup(); the device stays not ready
+  }
+  const char *refusal = this->bus_claim(device, "an SPI device has the bus alone", device->exclusive_bus_);
+  if (refusal != nullptr) {
+    ESP_LOGE(TAG, "Device not registered: %s", refusal);
+    return SPIDelegate::NULL_DELEGATE;
   }
 #ifdef USE_SPI_SOFTWARE
   if (!this->using_hw_) {
@@ -26,7 +31,10 @@ SPIDelegate *SPIComponent::register_device(SPIClient *device, SPIMode mode, SPIB
                                   this->sdi_pin_);
   }
 #endif
-  return this->new_hw_delegate_(data_rate, bit_order, mode, cs_pin, release_device, write_only);
+  SPIDelegate *delegate = this->new_hw_delegate_(data_rate, bit_order, mode, cs_pin, release_device, write_only);
+  if (delegate == SPIDelegate::NULL_DELEGATE)
+    this->bus_release(device, device->exclusive_bus_);
+  return delegate;
 }
 
 void SPIComponent::unregister_device(SPIClient *device) {
@@ -38,11 +46,57 @@ void SPIComponent::unregister_device(SPIClient *device) {
   }
   delete device->delegate_;  // NOLINT
   device->delegate_ = SPIDelegate::NULL_DELEGATE;
+  this->bus_release(device, device->exclusive_bus_);
+}
+
+const char *SPIComponent::bus_refusal(const void *user, bool exclusive) const {
+  if (this->exclusive_user_ != nullptr && this->exclusive_user_ != user)
+    return this->exclusive_name_;
+  if (exclusive && this->exclusive_user_ != user && this->shared_users_ > 0)
+    return "other devices use the bus";
+  return nullptr;
+}
+
+const char *SPIComponent::bus_claim(const void *user, const char *name, bool exclusive) {
+  const char *refusal = this->bus_refusal(user, exclusive);
+  if (refusal != nullptr)
+    return refusal;
+  if (exclusive) {
+    this->exclusive_user_ = user;
+    this->exclusive_name_ = name;
+  } else {
+    this->shared_users_++;
+  }
+  return nullptr;
+}
+
+void SPIComponent::bus_release(const void *user, bool exclusive) {
+  if (exclusive) {
+    if (this->exclusive_user_ == user) {
+      this->exclusive_user_ = nullptr;
+      this->exclusive_name_ = nullptr;
+#ifdef USE_SPI_NVS_PINS
+      if (this->slot_device_ == user)
+        this->slot_device_ = nullptr;
+#endif
+    }
+    return;
+  }
+  if (this->shared_users_ > 0)
+    this->shared_users_--;
+#ifdef USE_SPI_NVS_PINS
+  if (this->slot_device_ == user)
+    this->slot_device_ = nullptr;
+#endif
 }
 
 void SPIComponent::setup() {
 #ifdef USE_SPI_NVS_PINS
   this->apply_nvs_pins_();
+  if (this->nvs_namespace_ != nullptr && this->clk_pin_ == nullptr) {
+    ESP_LOGD(TAG, "%s: no bus configured", this->nvs_namespace_);
+    return;
+  }
 #endif
   if (this->sdo_pin_ == nullptr)
     this->sdo_pin_ = NullPin::NULL_PIN;

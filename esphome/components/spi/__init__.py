@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
-from esphome import pins
+from esphome import automation, pins
 import esphome.codegen as cg
 from esphome.components.esp32 import (
     KEY_ESP32,
@@ -35,6 +35,7 @@ from esphome.const import (
     CONF_MISO_PIN,
     CONF_MOSI_PIN,
     CONF_NUMBER,
+    CONF_ON_ERROR,
     CONF_SPI_ID,
     KEY_CORE,
     KEY_TARGET_PLATFORM,
@@ -45,7 +46,8 @@ from esphome.const import (
     PLATFORM_RP2,
     PlatformFramework,
 )
-from esphome.core import CORE, CoroPriority, coroutine_with_priority
+from esphome.core import CORE, ID, CoroPriority, coroutine_with_priority
+from esphome.cpp_generator import MockObj
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
@@ -165,6 +167,7 @@ CONF_INTERFACE = "interface"
 CONF_INTERFACE_INDEX = "interface_index"
 CONF_RELEASE_DEVICE = "release_device"
 CONF_PSRAM_DMA = "psram_dma"
+CONF_RX_DELAY = "rx_delay"
 CONF_NVS_PINS = "nvs_pins"
 CONF_NVS_NAMESPACE = "namespace"
 CONF_NVS_DATA2_PIN = "data2_pin"
@@ -187,7 +190,44 @@ NVS_PINS_SCHEMA = cv.All(
     ),
     cv.only_on_esp32,
 )
-CONF_RX_DELAY = "rx_delay"
+CONF_ON_SAVED = "on_saved"
+CONF_ON_REMOVED = "on_removed"
+CONF_ON_READ = "on_read"
+CONF_CLK = "clk"
+CONF_MOSI = "mosi"
+CONF_MISO = "miso"
+CONF_BUS = "bus"
+BusSaveAction = spi_ns.class_("BusSaveAction", automation.Action)
+BusRemoveAction = spi_ns.class_("BusRemoveAction", automation.Action)
+BusReadAction = spi_ns.class_("BusReadAction", automation.Action)
+
+_BUS_ACTION_BASE = {
+    cv.Required(CONF_BUS): cv.valid_name,
+    cv.Optional(CONF_ON_ERROR): automation.validate_automation(single=True),
+}
+BUS_SAVE_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            **_BUS_ACTION_BASE,
+            cv.Required(CONF_CLK): cv.templatable(cv.int_range(min=0, max=63)),
+            cv.Required(CONF_MOSI): cv.templatable(cv.int_range(min=0, max=63)),
+            cv.Optional(CONF_MISO, default=-1): cv.templatable(cv.int_range(min=-1, max=63)),
+            cv.Optional(CONF_ON_SAVED): automation.validate_automation(single=True),
+        }
+    ),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+BUS_REMOVE_SCHEMA = cv.All(
+    cv.Schema({**_BUS_ACTION_BASE, cv.Optional(CONF_ON_REMOVED): automation.validate_automation(single=True)}),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+BUS_READ_SCHEMA = cv.All(
+    cv.Schema({**_BUS_ACTION_BASE, cv.Optional(CONF_ON_READ): automation.validate_automation(single=True)}),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
 TYPE_SINGLE = "single"
 TYPE_QUAD = "quad"
 TYPE_OCTAL = "octal"
@@ -309,6 +349,8 @@ def get_spi_index(name: str) -> int:
 # \param index the selected hw interface number, -1 if not yet known
 # TODO verify that the pins are internal
 def validate_hw_pins(spi: ConfigType, index: int = -1) -> bool:
+    if CONF_CLK_PIN not in spi:
+        return get_target_platform() == PLATFORM_ESP32 and CONF_NVS_PINS in spi
     clk_pin = spi[CONF_CLK_PIN]
     if clk_pin[CONF_INVERTED]:
         return False
@@ -430,11 +472,21 @@ def get_spi_interface(index: int) -> str:
     return "new SPIClass(HSPI)"
 
 
+def _pins_or_nvs_pins(config: ConfigType) -> ConfigType:
+    if CONF_NVS_PINS in config:
+        return config
+    if CONF_CLK_PIN not in config:
+        raise cv.Invalid(f"'{CONF_CLK_PIN}' is required without '{CONF_NVS_PINS}'")
+    if CONF_MISO_PIN not in config and CONF_MOSI_PIN not in config:
+        raise cv.Invalid(f"At least one of '{CONF_MISO_PIN}', '{CONF_MOSI_PIN}' is required")
+    return config
+
+
 SPI_SINGLE_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(SPIComponent),
-            cv.Required(CONF_CLK_PIN): pins.gpio_output_pin_schema,
+            cv.Optional(CONF_CLK_PIN): pins.gpio_output_pin_schema,
             cv.Optional(CONF_MISO_PIN): pins.gpio_input_pin_schema,
             cv.Optional(CONF_MOSI_PIN): pins.gpio_output_pin_schema,
             cv.Optional(CONF_FORCE_SW): cv.invalid(
@@ -449,7 +501,7 @@ SPI_SINGLE_SCHEMA = cv.All(
             cv.Optional(CONF_NVS_PINS): NVS_PINS_SCHEMA,
         }
     ),
-    cv.has_at_least_one_key(CONF_MISO_PIN, CONF_MOSI_PIN),
+    _pins_or_nvs_pins,
     cv.only_on([PLATFORM_ESP32, PLATFORM_ESP8266, PLATFORM_NRF52, PLATFORM_RP2]),
 )
 
@@ -553,7 +605,7 @@ async def to_code(configs: list[ConfigType]) -> None:
         cg.add_library("SPI", None)
     for spi in configs:
         var = await cg.new_component(spi)
-        await cg.add_pin(var.set_clk, spi[CONF_CLK_PIN])
+        await cg.add_pin(var.set_clk, spi.get(CONF_CLK_PIN))
         await cg.add_pin(var.set_miso, spi.get(CONF_MISO_PIN))
         await cg.add_pin(var.set_mosi, spi.get(CONF_MOSI_PIN))
         if data_pins := spi.get(CONF_DATA_PINS):
@@ -586,6 +638,70 @@ async def to_code(configs: list[ConfigType]) -> None:
                         re.sub(r"\W", "", interface.replace("new SPIClass", ""))
                     )
                 )
+
+
+_BUS_SLOT_KEYS = {CONF_CLK_PIN: CONF_CLK, CONF_MOSI_PIN: CONF_MOSI, CONF_MISO_PIN: CONF_MISO}
+
+
+def _bus_slot_config(bus_name: str) -> ConfigType:
+    for conf in CORE.config.get(DOMAIN, []):
+        if conf[CONF_ID].id != bus_name:
+            continue
+        nvs_pins = conf.get(CONF_NVS_PINS)
+        if nvs_pins is None:
+            raise cv.Invalid(f"SPI bus '{bus_name}' has no nvs_pins: it is no bus slot")
+        for key, slot_key in _BUS_SLOT_KEYS.items():
+            if nvs_pins[key] != slot_key:
+                raise cv.Invalid(
+                    f"SPI bus '{bus_name}': nvs_pins {key} must be '{slot_key}' for the bus actions (the bus slot keys)"
+                )
+        return conf
+    raise cv.Invalid(f"SPI bus '{bus_name}' not found")
+
+
+async def _bus_action(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments) -> MockObj:
+    bus_conf = _bus_slot_config(config[CONF_BUS])
+    var = cg.new_Pvariable(action_id, template_arg, bus_conf[CONF_NVS_PINS][CONF_NVS_NAMESPACE])
+    if error_conf := config.get(CONF_ON_ERROR):
+        await automation.build_automation(var.get_error_trigger(), [(cg.std_string, "error")], error_conf)
+    return var
+
+
+@automation.register_action("spi.bus_save", BusSaveAction, BUS_SAVE_SCHEMA, synchronous=False)
+async def bus_save_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    cg.add(var.set_clk(await cg.templatable(config[CONF_CLK], args, cg.int_)))
+    cg.add(var.set_mosi(await cg.templatable(config[CONF_MOSI], args, cg.int_)))
+    cg.add(var.set_miso(await cg.templatable(config[CONF_MISO], args, cg.int_)))
+    if saved_conf := config.get(CONF_ON_SAVED):
+        await automation.build_automation(var.get_saved_trigger(), [], saved_conf)
+    return var
+
+
+@automation.register_action("spi.bus_remove", BusRemoveAction, BUS_REMOVE_SCHEMA, synchronous=False)
+async def bus_remove_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    if removed_conf := config.get(CONF_ON_REMOVED):
+        await automation.build_automation(var.get_removed_trigger(), [], removed_conf)
+    return var
+
+
+@automation.register_action("spi.bus_read", BusReadAction, BUS_READ_SCHEMA, synchronous=False)
+async def bus_read_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    if read_conf := config.get(CONF_ON_READ):
+        await automation.build_automation(
+            var.get_read_trigger(),
+            [
+                (cg.int_, "clk"),
+                (cg.int_, "mosi"),
+                (cg.int_, "miso"),
+                (cg.bool_, "board"),
+                (cg.bool_, "configured"),
+            ],
+            read_conf,
+        )
+    return var
 
 
 def spi_device_schema(

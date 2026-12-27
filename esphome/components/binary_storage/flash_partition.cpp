@@ -27,6 +27,14 @@ FlashPartition::~FlashPartition() {
 }
 
 void FlashPartition::setup() {
+  const esp_partition_t *found =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, this->partition_label_);
+  if (this->mountable_ && found == nullptr) {
+    ESP_LOGD(TAG, "No partition '%s': not set up", this->partition_label_);
+    return;
+  }
+  if (found != nullptr)
+    this->flash_chip_ = found->flash_chip;
   ESP_LOGCONFIG(TAG, "Setting up LittleFS partition '%s'...", this->partition_label_);
 
   esp_vfs_littlefs_conf_t conf = {

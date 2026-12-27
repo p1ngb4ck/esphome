@@ -505,7 +505,7 @@ void LittleFSMount::setup() {
     return;
   }
 
-  if (this->mount() != storage::StorageError::STORAGE_ERROR_OK) {
+  if (this->storage_->fs_mount_at_setup() && this->mount() != storage::StorageError::STORAGE_ERROR_OK) {
     ESP_LOGE(TAG, "Failed to mount LittleFS!");
     this->mark_failed();
     return;
@@ -579,8 +579,18 @@ storage::StorageError LittleFSMount::mount() {
   if (this->mounted_)
     return storage::StorageError::STORAGE_ERROR_OK;
 
-  if (!this->mount_lfs_())
+  if (!this->storage_->fs_acquire())
+    return storage::StorageError::STORAGE_ERROR_NO_SPACE;
+
+  if (this->storage_->fs_blank() && lfs_format(lfs_cast(this->lfs_), cfg_cast(this->lfs_cfg_)) != LFS_ERR_OK) {
+    this->storage_->fs_release();
+    return storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
+  }
+
+  if (!this->mount_lfs_()) {
+    this->storage_->fs_release();
     return storage::StorageError::STORAGE_ERROR_READ_ERROR;
+  }
 
   this->register_with_vfs_();
 
@@ -601,6 +611,7 @@ storage::StorageError LittleFSMount::unmount() {
     return storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
 
   this->unregister_from_vfs_();
+  this->storage_->fs_release();
 
   return storage::StorageError::STORAGE_ERROR_OK;
 }

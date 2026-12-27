@@ -4,10 +4,14 @@
 #include "esphome/core/application.h"
 #include "esphome/components/network/util.h"
 #include "esphome/core/main_task.h"
+#ifdef USE_STORAGE_WORKER
+#include "esphome/components/storage/storage_worker.h"
+#endif
 
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <algorithm>
 
 #if defined(USE_ESP_IDF) || defined(USE_ESP32)
@@ -369,8 +373,42 @@ NFSClient::CallLock::~CallLock() {
 }
 
 NFSClient::~NFSClient() {
-  this->unmount_();
   free(this->rpc_buf_);  // NOLINT(cppcoreguidelines-no-malloc)
+}
+
+bool NFSClient::stop(bool wait) {
+  if (!this->stopping_.exchange(true)) {
+#if defined(USE_ESP_IDF) || defined(USE_ESP32)
+    const int sock = this->socket_;
+    if (sock >= 0)
+      ::shutdown(sock, SHUT_RDWR);
+#endif
+  }
+  if (storage::global_storage_registry != nullptr)
+    storage::global_storage_registry->unregister_storage(this);
+  if (wait && this->mount_on_worker_.load())
+    return false;
+#ifdef USE_ESP32
+  if (this->lock_ != nullptr && xSemaphoreTakeRecursive(this->lock_, 0) != pdTRUE)
+    return false;
+#endif
+  this->close_connection_();
+  this->root_fh_.data.clear();
+  this->set_mounted_(false);
+  this->mount_state_ = MountState::IDLE;
+#ifdef USE_ESP32
+  if (this->lock_ != nullptr)
+    xSemaphoreGiveRecursive(this->lock_);
+#endif
+  this->note_mount_change_();
+  return true;
+}
+
+void NFSClient::note_mount_change_() {
+#ifdef USE_STORAGE_CHANGE_FEED
+  if (this->mount_changed_.exchange(false) && storage::global_storage_registry != nullptr)
+    storage::global_storage_registry->note_dir_changed("");
+#endif
 }
 
 void NFSClient::setup() {
@@ -387,94 +425,71 @@ void NFSClient::setup() {
 
   this->mount_state_ = MountState::IDLE;
 
-  // Register before any mount attempt, not only on success -- get_info() reports is_mounted
-  // correctly either way, and this lets the device (and storage.mount/unmount actions, the
-  // web file browser, path routing) see the share even while it is unmounted. Same pattern
-  // as sd_storage: registered-but-unmounted is the normal state for a mountable device.
-  if (storage::global_storage_registry != nullptr) {
-    if (storage::global_storage_registry->register_storage(this) != storage::StorageError::STORAGE_ERROR_OK) {
-      // Registry full = codegen/runtime device-count mismatch: the device would be invisible
-      // to resolve_path()/consumers. Fatal -- do not run with a silently missing device.
-      ESP_LOGE(TAG, "Storage registration failed");
-      this->mark_failed();
-    }
+  if (storage::global_storage_registry != nullptr &&
+      storage::global_storage_registry->register_storage(this) != storage::StorageError::STORAGE_ERROR_OK) {
+    ESP_LOGE(TAG, "%s: storage registration failed", this->mount_);
+    this->mark_failed();
+    return;
   }
+  this->start_mount_(false);
 }
 
 bool NFSClient::ensure_mounted_() {
   if (this->mounted_)
     return true;
-#ifdef USE_ESP32
-  // Mounting touches main-loop state (the change feed, the watchdog): another task gets
-  // NOT_READY until the main loop has mounted (auto-connect, an action, a listing).
-  if (xTaskGetCurrentTaskHandle() != esphome_main_task_handle)
+  if (this->stopping_.load() || this->mount_on_worker_.load() || !this->configured_())
     return false;
-#endif
-  // Every file-api and browser action is self-contained: none may assume that some earlier
-  // action (a listing, a poll) has already brought the share up. So the action itself
-  // mounts, inline and synchronously -- the state machine's steps are all synchronous RPCs,
-  // loop() merely spreads them out; here they run back to back. Rate-limited so a dead
-  // server does not turn every knock into a fresh stack of RPC timeouts.
-  uint32_t now = millis();
+  const uint32_t now = millis();
   if (now - this->last_inline_mount_ms_ < 3000)
     return false;
   this->last_inline_mount_ms_ = now;
-  ESP_LOGD(TAG, "Action against unmounted share -- mounting inline");
-  this->mount_requested_ = true;
-  const uint32_t deadline = now + 8000;  // hard cap; each RPC has its own shorter timeout
-  while (!this->mounted_ && millis() < deadline) {
-    MountState before = this->mount_state_;
-    this->drive_mount_state_();
-    if (this->mount_state_ == MountState::FAILED)
-      break;
-    if (this->mount_state_ == before && (before == MountState::IDLE || before == MountState::MOUNTED))
-      break;  // nothing left to drive
-    App.feed_wdt();
+#ifdef USE_ESP32
+  if (xTaskGetCurrentTaskHandle() == esphome_main_task_handle) {
+    this->start_mount_(true);
+    return false;
   }
-  if (!this->mounted_)
-    ESP_LOGW(TAG, "Inline mount failed -- action answers NOT_READY");
-  return this->mounted_;
+#endif
+  return this->mount_blocking_() == storage::StorageError::STORAGE_ERROR_OK;
 }
 
-void NFSClient::loop() {
-  // Auto-connect: fire ONE mount attempt on each rising edge of network connectivity.
-  // network::is_connected() covers wifi, ethernet, modem and openthread alike, so no
-  // per-stack wiring is needed; the check costs a flag read per pass and the attempt starts
-  // within one main-loop pass of the network coming up (event-edge, never periodic). The
-  // first pass after boot counts as an edge when the network is already up by then, and a
-  // network drop re-arms the edge so a reconnect remounts an unmounted share automatically.
-  const bool net_connected = network::is_connected();
-  if (this->auto_connect_ && net_connected && !this->network_was_connected_ && !this->mounted_) {
-    ESP_LOGD(TAG, "Network up -- auto-connect requests NFS mount");
-    this->mount_requested_ = true;
+void NFSClient::start_mount_(bool requested) {
+  if (this->stopping_.load() || this->mounted_ || this->mount_on_worker_.load() || !this->configured_() ||
+      (!requested && !this->auto_connect_) || !network::is_connected())
+    return;
+  ESP_LOGD(TAG, "Starting NFS mount attempt for %s:%s", this->server_.c_str(), this->export_path_.c_str());
+#ifdef USE_STORAGE_WORKER
+  if (storage::global_storage_worker != nullptr) {
+    this->mount_on_worker_ = true;
+    const storage::StorageError submitted =
+        storage::global_storage_worker->async_mount(this, [this](storage::StorageError) {
+          this->mount_on_worker_ = false;
+          this->note_mount_change_();
+          if (this->stopping_.load() && this->idle_fn_ != nullptr)
+            this->idle_fn_(this->idle_ctx_, this);
+        });
+    if (submitted == storage::StorageError::STORAGE_ERROR_OK)
+      return;
+    this->mount_on_worker_ = false;
   }
-  this->network_was_connected_ = net_connected;
+#endif
+  ESP_LOGW(TAG, "%s: no storage worker, mount not started", this->mount_);
+}
 
-  // mount_state_ changes on the main loop only (here, ensure_mounted_(), unmount()).
-  const MountState state = this->mount_state_;
-  if (!this->mount_requested_ && (state == MountState::IDLE || state == MountState::FAILED))
-    return;
-  if (state == MountState::MOUNTED) {
-    this->mount_requested_ = false;
-    return;
+storage::StorageError NFSClient::mount_blocking_() {
+  this->mount_state_ = MountState::CONNECTING_PMAP;
+  while (this->mount_state_ != MountState::MOUNTED && this->mount_state_ != MountState::FAILED) {
+    CallLock lock(this);
+    this->drive_mount_state_();
   }
-  CallLock lock(this);
-  this->drive_mount_state_();
+  return this->mount_state_ == MountState::MOUNTED ? storage::StorageError::STORAGE_ERROR_OK
+                                                   : storage::StorageError::STORAGE_ERROR_NOT_READY;
 }
 
 void NFSClient::drive_mount_state_() {
-  // A pending request only starts a new attempt from a resting state; FAILED is terminal
-  // otherwise (no periodic retry -- retries are the user's decision via interval:/automations
-  // calling storage.mount, the next network-up edge above, or an action mounting inline
-  // through ensure_mounted_()).
-  if (this->mount_requested_ && (this->mount_state_ == MountState::IDLE || this->mount_state_ == MountState::FAILED)) {
-    this->mount_requested_ = false;
-    ESP_LOGD(TAG, "Starting NFS mount attempt for %s:%s", this->server_.c_str(), this->export_path_.c_str());
-    this->mount_state_ = MountState::CONNECTING_PMAP;
-  }
-
   switch (this->mount_state_) {
     case MountState::IDLE:
+    case MountState::MOUNTED:
+    case MountState::FAILED:
       break;
 
     case MountState::CONNECTING_PMAP:
@@ -544,20 +559,11 @@ void NFSClient::drive_mount_state_() {
       this->close_connection_();
       this->finish_mount_();
       break;
-
-    case MountState::MOUNTED:
-      // A request that arrived mid-attempt has reached its target state -- drop it so it
-      // cannot restart the pipeline after a later manual unmount.
-      this->mount_requested_ = false;
-      break;
-
-    case MountState::FAILED:
-      break;
   }
 }
 
 void NFSClient::finish_mount_() {
-  this->mount_state_ = MountState::MOUNTED;  // from here connect_tcp_() reaches the NFS service
+  this->mount_state_ = MountState::MOUNTED;
   this->query_fsinfo_();
   this->set_mounted_(true);
 }
@@ -611,7 +617,6 @@ void NFSClient::dump_config() {
 //========================================================================
 
 storage::StorageError NFSClient::get_info(storage::StorageInfo *info) {
-  CallLock lock(this);
   if (info == nullptr) {
     return storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
   }
@@ -629,6 +634,7 @@ storage::StorageError NFSClient::get_info(storage::StorageInfo *info) {
   info->free_bytes = 0;
 
   if (this->mounted_) {
+    CallLock lock(this);
     uint64_t total = 0, free_b = 0;
     this->get_space_info(total, free_b);
     info->total_bytes = total;
@@ -641,9 +647,15 @@ storage::StorageError NFSClient::mount() {
   // Already mounted -> target state reached, no error.
   if (this->mounted_)
     return storage::StorageError::STORAGE_ERROR_OK;
-  // Request one asynchronous attempt; loop() runs the pipeline one step per pass. A request
-  // arriving while an attempt is already in flight simply coalesces with it.
-  this->mount_requested_ = true;
+  if (!this->configured_())
+    return storage::StorageError::STORAGE_ERROR_NOT_READY;
+#ifdef USE_ESP32
+  if (xTaskGetCurrentTaskHandle() != esphome_main_task_handle)
+    return this->mount_blocking_();
+#endif
+  if (this->mount_on_worker_.load())
+    return this->mount_blocking_();
+  this->start_mount_(true);
   return storage::StorageError::STORAGE_ERROR_OK;
 }
 
@@ -664,6 +676,7 @@ storage::StorageError NFSClient::unmount() {
   this->set_mounted_(false);
   this->mount_state_ = MountState::IDLE;
   ESP_LOGI(TAG, "NFS unmounted");
+  this->note_mount_change_();
 
   return storage::StorageError::STORAGE_ERROR_OK;
 }
@@ -1187,6 +1200,8 @@ bool NFSClient::connect_tcp_() {
   if (this->connected_) {
     return true;
   }
+  if (this->stopping_.load())
+    return false;
 
   uint16_t target_port;
   const char *service_name;
@@ -1302,12 +1317,7 @@ void NFSClient::set_mounted_(bool mounted) {
   if (this->mounted_ == mounted)
     return;  // no real change -- notify nobody
   this->mounted_ = mounted;
-#ifdef USE_STORAGE_CHANGE_FEED
-  // Mount state is part of the roots listing: whoever flipped it (mount action, auto-connect,
-  // network loss, unmount), the browser's change poll must see it.
-  if (storage::global_storage_registry != nullptr)
-    storage::global_storage_registry->note_dir_changed("");
-#endif
+  this->mount_changed_ = true;
 }
 
 void NFSClient::unmount_() {
@@ -1589,6 +1599,10 @@ bool NFSClient::unmount_export_(const std::string &export_path) {
   // the local unmount.
   if (!this->mount_port_discovered_) {
     ESP_LOGD(TAG, "MOUNT port unknown -- skipping advisory UMNT");
+    return false;
+  }
+  if (!network::is_connected()) {
+    ESP_LOGD(TAG, "No network -- skipping advisory UMNT");
     return false;
   }
   this->close_connection_();
@@ -2240,4 +2254,70 @@ bool NFSClient::nfs_readdir_(const NFSFileHandle &dir_fh, std::vector<NFSDirEntr
   return true;
 }
 
-}  // namespace esphome::nfs_client
+void NfsShares::setup() {
+  if (this->shares_ == nullptr) {
+    ESP_LOGE(TAG, "No network shares");
+    return;
+  }
+  this->shares_->register_type(this);
+  this->registered_ = true;
+}
+
+bool NfsShares::teardown() {
+  if (!this->registered_ || this->shares_ == nullptr)
+    return true;
+  if (!this->shares_->unregister_type(this))
+    return !package_stopping;
+  this->registered_ = false;
+  return true;
+}
+
+void NfsShares::dump_config() { ESP_LOGCONFIG(TAG, "NFS share driver"); }
+
+bool NfsShares::handles(const char *type) const { return std::strcmp(type, "nfs") == 0; }
+
+const char *NfsShares::check(network_shares::NetworkShares &shares, const char *share) {
+  char value[storage::STORAGE_PATH_MAX + 1];
+  if (shares.field(share, "host", value, sizeof(value)) <= 0)
+    return "no host";
+  if (shares.field(share, "path", value, sizeof(value)) <= 0 || value[0] != '/')
+    return "no export path";
+  if (shares.field(share, "mount", value, sizeof(value)) <= 0 || value[0] != '/')
+    return "no mount point";
+  return nullptr;
+}
+
+storage::Storage *NfsShares::make(network_shares::NetworkShares &shares, const char *share) {
+  void *mem = RAMAllocator<NFSClient>(RAMAllocator<NFSClient>::ALLOC_INTERNAL).allocate(1);
+  if (mem == nullptr)
+    return nullptr;
+  auto *client = new (mem) NFSClient();
+  char value[storage::STORAGE_PATH_MAX + 1];
+  shares.field(share, "host", value, sizeof(value));
+  client->set_server(value);
+  client->set_port(shares.field(share, "port", value, sizeof(value)) > 0 ? static_cast<uint16_t>(std::atoi(value))
+                                                                        : NFS_DEFAULT_PORT);
+  shares.field(share, "path", value, sizeof(value));
+  client->set_export(value);
+  shares.field(share, "mount", value, sizeof(value));
+  client->set_mount_path(value);
+  client->set_uid(shares.field(share, "uid", value, sizeof(value)) > 0 ? std::strtoul(value, nullptr, 10) : 0);
+  client->set_gid(shares.field(share, "gid", value, sizeof(value)) > 0 ? std::strtoul(value, nullptr, 10) : 0);
+  client->set_auto_connect(shares.flag(share, "auto", true));
+  client->set_idle_listener(&NfsShares::idle_, &shares);
+  return client;
+}
+
+bool NfsShares::stop(storage::Storage *instance) { return static_cast<NFSClient *>(instance)->stop(true); }
+
+void NfsShares::destroy(storage::Storage *instance) {
+  auto *client = static_cast<NFSClient *>(instance);
+  client->~NFSClient();
+  RAMAllocator<NFSClient>(RAMAllocator<NFSClient>::ALLOC_INTERNAL).deallocate(client, 1);
+}
+
+void NfsShares::idle_(void *ctx, NFSClient *client) {
+  static_cast<network_shares::NetworkShares *>(ctx)->instance_idle(client);
+}
+
+}

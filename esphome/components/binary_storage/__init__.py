@@ -50,6 +50,12 @@ DEPENDENCIES = []
 AUTO_LOAD = ["storage"]
 DOMAIN = "binary_storage"
 MULTI_CONF = True
+MULTI_CONF_NO_DEFAULT = True
+PACKAGE_CORE_DEFINES = (
+    "USE_BINARY_STORAGE_I2C_EEPROM",
+    "USE_BINARY_STORAGE_I2C_FRAM",
+    "USE_BINARY_STORAGE_ONEWIRE_EEPROM",
+)
 
 # Namespaces
 binary_storage_ns = cg.esphome_ns.namespace("binary_storage")
@@ -229,6 +235,18 @@ def _add_littlefs_sdkconfig():
     add_idf_sdkconfig_option("CONFIG_LITTLEFS_PAGE_SIZE", 256)
 
 
+def _require_littlefs(custom_block_device: bool) -> None:
+    if custom_block_device:
+        add_idf_sdkconfig_option("CONFIG_LITTLEFS_CUSTOM_BLOCK_DEVICE", True)
+    _add_littlefs_sdkconfig()
+    add_idf_component(
+        name="p1ngb4ck/esphome_esp_littlefs",
+        repo="https://github.com/p1ngb4ck/esphome_esp_littlefs.git",
+        ref="main",
+    )
+    require_vfs_dir()
+
+
 # Opt-in shared by the bus-attached raw devices (SPI + I2C). The user asserts this device is
 # alone on its bus and the bus is a real hardware bus, making its data-plane I/O safe to run
 # on the async worker task. This is NOT believed blindly: FINAL_VALIDATE enforces the promise
@@ -310,8 +328,8 @@ EEPROM_SCHEMA = (
             cv.GenerateID(): cv.declare_id(I2CEeprom),
             cv.Optional(CONF_MODEL, default="AT24C256"): cv.string,
             cv.Optional(CONF_CAPACITY): validate_bytes,
-            cv.Optional(CONF_PAGE_SIZE): cv.int_range(min=8, max=128),
-            cv.Optional(CONF_ADDRESSING_BITS): cv.one_of(8, 9, 10, 11, 16, int=True),
+            cv.Optional(CONF_PAGE_SIZE): cv.Any(cv.one_of(0, int=True), cv.int_range(min=8, max=128)),
+            cv.Optional(CONF_ADDRESSING_BITS): cv.one_of(0, 8, 9, 10, 11, 16, int=True),
             cv.Optional(CONF_REGIONS): cv.ensure_list(REGION_SCHEMA),
             cv.Optional(CONF_STORAGE_NAME): cv.string,
             # Whether this device gets its own node in the file browser. Defaults to on when a
@@ -402,7 +420,7 @@ _SPI_FLASH_BASE_SCHEMA = (
 
 _SPI_FLASH_SCHEMAS = {
     bus_mode: _SPI_FLASH_BASE_SCHEMA.extend(
-        spi.spi_device_schema(cs_pin_required=True, mode=bus_mode)
+        spi.spi_device_schema(cs_pin_required=False, mode=bus_mode)
     )
     for bus_mode in spi.TYPE_CLASS
 }
@@ -449,7 +467,7 @@ SPI_FRAM_SCHEMA = (
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
-    .extend(spi.spi_device_schema(cs_pin_required=True))
+    .extend(spi.spi_device_schema(cs_pin_required=False))
     .extend(_ASSUME_EXCLUSIVE_BUS_SCHEMA)
 )
 
@@ -474,7 +492,7 @@ SPI_MRAM_SCHEMA = (
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
-    .extend(spi.spi_device_schema(cs_pin_required=True))
+    .extend(spi.spi_device_schema(cs_pin_required=False))
     .extend(_ASSUME_EXCLUSIVE_BUS_SCHEMA)
 )
 
@@ -482,15 +500,26 @@ SPI_MRAM_SCHEMA = (
 ONEWIRE_EEPROM_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(OneWireEEPROM),
-        cv.Required(CONF_PIN): pins.internal_gpio_output_pin_schema,
+        cv.Optional(CONF_PIN): pins.internal_gpio_output_pin_schema,
         cv.Optional(CONF_MODEL, default="DS2431"): cv.string,
         cv.Optional(CONF_CAPACITY): validate_bytes,
-        cv.Optional(CONF_PAGE_SIZE): cv.int_range(min=8, max=32),
+        cv.Optional(CONF_PAGE_SIZE): cv.Any(cv.one_of(0, int=True), cv.int_range(min=8, max=32)),
         cv.Optional(CONF_ADDRESS): cv.hex_uint64_t,
         cv.Optional(CONF_REGIONS): cv.ensure_list(REGION_SCHEMA),
         cv.Optional(CONF_STORAGE_NAME): cv.string,
     }
 ).extend(cv.COMPONENT_SCHEMA)
+
+def request_psram_disk(mount_path: str) -> None:
+    CORE.data.setdefault("binary_storage_device_types", set()).add("psram_disk")
+    cg.add_define("USE_BINARY_STORAGE_PSRAM")
+    cg.add_define("USE_BINARY_STORAGE_LITTLEFS")
+    _require_littlefs(custom_block_device=True)
+    register_mount_path(mount_path)
+    request_storage_device()
+    request_path_length(256)
+    request_storage_worker()
+
 
 # Flash Partition Configuration Schema
 FLASH_PARTITION_SCHEMA = cv.Schema(
@@ -597,6 +626,7 @@ DEVICE_SOURCE_FILES = {
     "flash_partition": ["flash_partition.cpp"],
     "nvs": ["nvs_store.cpp"],
     "inplace_kv": ["inplace_kv.cpp"],
+    "psram_disk": ["psram_disk.cpp"],
 }
 
 # Raw media only: flash_partition is a filesystem and shows up as a mount point, not a node.
@@ -660,6 +690,14 @@ def _esp_partition_active(config):
     )
 
 
+def _board_flash(config):
+    return (
+        config[CONF_TYPE].upper() in ("SPI_FLASH", "FLASH")
+        and CONF_CS_PIN not in config
+        and CONF_NVS_CS_PIN in config
+    )
+
+
 def _region_id(region):
     return region.get(CONF_ID) or region.get(CONF_MOUNT_ID)
 
@@ -674,6 +712,22 @@ def _validate_regions(config):
     order; at most one may use size: remaining (= capacity minus the explicit sizes). The resolved
     offset and size are stored back on each region for to_code()."""
     regions = config.get(CONF_REGIONS)
+    if _board_flash(config):
+        if not _esp_partition_active(config):
+            raise cv.Invalid(
+                f"a flash without '{CONF_CS_PIN}' takes its wiring from '{CONF_NVS_CS_PIN}' (the board data) "
+                f"and needs '{CONF_ASSUME_EXCLUSIVE_BUS}: true'"
+            )
+        for region in regions or []:
+            if region[CONF_FORMAT] != FORMAT_LITTLEFS:
+                raise cv.Invalid(
+                    "a flash from the board data carries a littlefs region slot only; its packages partition "
+                    "and every size come from the board data"
+                )
+            region["_label"] = region.get(CONF_LABEL) or _derive_partition_label(region)
+            region[CONF_SIZE] = 0
+            region["_offset"] = 0
+        return config
     if not regions:
         return config  # a bare device is whole-device raw (see to_code)
     internal_type = TYPE_TO_DEVICE.get(config[CONF_TYPE].upper())
@@ -825,7 +879,11 @@ def _validate_assume_exclusive_bus(config, fconf):
         )
 
     # --- Check A: this device must be alone on its bus ---
-    count, others = _count_devices_on_bus(fconf, bus_key, bus_id)
+    count, others = (
+        (1, [])
+        if _board_flash(config)
+        else _count_devices_on_bus(fconf, bus_key, bus_id)
+    )
     if count > 1:
         shared_with = ", ".join(n for n in others if n != str(config.get(CONF_ID))) or (
             f"{count - 1} other device(s)"
@@ -989,25 +1047,10 @@ def _stage_prefill(label: str, prefill: list) -> None:
 async def to_code(config):
     device_type = config[CONF_TYPE].upper()
 
-    if CORE.is_esp32 and not CORE.using_arduino:
-        # LittleFS sdkconfig options and library only needed on ESP32-IDF
-        _add_littlefs_sdkconfig()
-        add_idf_component(
-            name="p1ngb4ck/esphome_esp_littlefs",
-            repo="https://github.com/p1ngb4ck/esphome_esp_littlefs.git",
-            ref="main",
-        )
-
     # Handle FLASH_PARTITION
     if device_type in ["FLASH_PARTITION", "PARTITION"]:
-        require_vfs_dir()
         cg.add_define("USE_BINARY_STORAGE_LITTLEFS")
-        _add_littlefs_sdkconfig()
-        add_idf_component(
-            name="p1ngb4ck/esphome_esp_littlefs",
-            repo="https://github.com/p1ngb4ck/esphome_esp_littlefs.git",
-            ref="main",
-        )
+        _require_littlefs(custom_block_device=False)
 
         var = cg.new_Pvariable(config[CONF_ID])
         await cg.register_component(var, config)
@@ -1051,8 +1094,7 @@ async def to_code(config):
         # LittleFS name limit: 255 characters plus the terminator.
         request_path_length(256)
         # Path-based driver -> async worker. task_safe: esp_littlefs serializes internally
-        # and esp_partition flash I/O is task-safe in IDF for every instance of this driver
-        # (see FlashPartition::get_capabilities()).
+        # and esp_partition I/O on the chip's own flash is task-safe in IDF.
         request_storage_worker(task_safe=True)
         return
 
@@ -1091,8 +1133,7 @@ async def to_code(config):
 
     # Custom block device support required for external memory LittleFS
     if any(r[CONF_FORMAT] == FORMAT_LITTLEFS for r in regions):
-        add_idf_sdkconfig_option("CONFIG_LITTLEFS_CUSTOM_BLOCK_DEVICE", True)
-        require_vfs_dir()
+        _require_littlefs(custom_block_device=True)
         cg.add_define("USE_BINARY_STORAGE_LITTLEFS")
 
     var = cg.new_Pvariable(config[CONF_ID])
@@ -1116,15 +1157,16 @@ async def to_code(config):
                 )
             )
         if _esp_partition_active(config):
-            # esp_partition mode: esp_flash owns the exclusive bus, so the flash is NOT registered
-            # as an ESPHome spi_device (esp_flash and spi_device cannot share a bus).
+            # esp_partition mode: esp_flash drives the flash, so it is NOT registered as an
+            # ESPHome spi_device; it claims its bus at setup (SPIComponent::bus_claim).
             _LOGGER.warning(
                 "binary_storage '%s': esp_partition mode is experimental (testing stage). A wiring "
                 "or hardware fault on the flash can crash or bootloop the device at runtime.",
                 config[CONF_ID],
             )
+            cg.add(var.set_spi_parent(await cg.get_variable(config[CONF_SPI_ID])))
             host = spi.get_spi_interface(config["_esp_flash_host_index"])
-            cs_num = config[CONF_CS_PIN][CONF_NUMBER]
+            cs_num = config[CONF_CS_PIN][CONF_NUMBER] if CONF_CS_PIN in config else -1
             freq_mhz = int(config.get(CONF_DATA_RATE, 40_000_000) // 1_000_000) or 40
             cg.add(var.enable_esp_partition_mode(cg.RawExpression(host), cs_num, freq_mhz))
             if (data_lines := IO_MODE_DATA_LINES[config[CONF_IO_MODE]]) != 1:
@@ -1135,6 +1177,8 @@ async def to_code(config):
                     cg.add_define(f"USE_BINARY_STORAGE_FLASH_CHIP_{chip.upper()}")
         else:
             await spi.register_spi_device(var, config)
+            if CONF_CS_PIN not in config and device_type in ["SPI_FRAM", "SPI_MRAM", "MRAM"]:
+                cg.add(var.set_cs_pin_number(-1))
         if device_type in ["SPI_FLASH", "FLASH"]:
             cg.add_define("USE_BINARY_STORAGE_SPI_FLASH")
         elif device_type == "SPI_FRAM":
@@ -1144,8 +1188,11 @@ async def to_code(config):
     elif is_onewire:
         cg.add_define("USE_BINARY_STORAGE_ONEWIRE")
         cg.add_define("USE_BINARY_STORAGE_ONEWIRE_EEPROM")
-        pin = await cg.gpio_pin_expression(config[CONF_PIN])
-        cg.add(var.set_pin(pin))
+        if CONF_PIN in config:
+            pin = await cg.gpio_pin_expression(config[CONF_PIN])
+            cg.add(var.set_pin(pin))
+        else:
+            cg.add(var.set_pin_number(-1))
         if (addr := config.get(CONF_ADDRESS)) is not None:
             cg.add(var.set_address(addr))
     else:

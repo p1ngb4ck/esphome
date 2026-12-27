@@ -19,6 +19,13 @@ static constexpr uint8_t FRAM_SLEEP_CMD = 0x86;  //
 void I2CFram::setup() {
   ESP_LOGCONFIG(TAG, "Setting up I2C FRAM...");
 
+  const uint8_t bits = this->addressing_bits_;
+  if (bits != 9 && bits != 11 && bits != 16 && bits != 32) {
+    ESP_LOGE(TAG, "Invalid addressing bits %u: not started", bits);
+    this->mark_failed();
+    return;
+  }
+
   // Try to auto-detect size from metadata if not configured
   if (this->capacity_ == 0) {
     uint16_t density = this->get_density();
@@ -29,6 +36,11 @@ void I2CFram::setup() {
     } else {
       ESP_LOGW(TAG, "Could not auto-detect size, set it in config!");
     }
+  }
+  if (this->capacity_ == 0) {
+    ESP_LOGE(TAG, "FRAM capacity not set: not started");
+    this->mark_failed();
+    return;
   }
 
   // Verify device is present

@@ -9,6 +9,12 @@
 
 #ifdef USE_ESP_IDF
 #include "esphome/core/helpers.h"
+#ifdef USE_BINARY_STORAGE_SPI_NVS_CS
+#include <cstring>
+#include <nvs.h>
+#include <esp_private/spi_common_internal.h>
+#include "esp_flash_partitions.h"
+#endif
 extern "C" {
 #if __has_include(<esp_flash_chips/spi_flash_chip_driver.h>)
 #include <esp_flash_chips/spi_flash_chip_driver.h>
@@ -79,7 +85,33 @@ void SPIFlash::setup() {
   ESP_LOGCONFIG(TAG, "Setting up SPI Flash...");
 
 #ifdef USE_BINARY_STORAGE_SPI_NVS_CS
+  this->board_mode_ = this->esp_partition_mode_ && this->cs_pin_num_ < 0;
+#if defined(USE_ESP32) && defined(USE_PREFERENCES_BACKUP)
+  if (this->board_mode_) {
+    spi::SPIComponent *buses[preferences::NvsSlots::MAX_SLOTS];
+    const uint8_t count = spi::SPIComponent::bus_slots(buses, preferences::NvsSlots::MAX_SLOTS);
+    for (uint8_t i = 0; i < count; i++) {
+      if (spi::nvs_pin(buses[i]->nvs_namespace(), this->nvs_cs_key_) < 0)
+        continue;
+      if (!buses[i]->device_usable()) {
+        ESP_LOGE(TAG, "%s: the flash needs a hardware SPI bus that is set up", buses[i]->nvs_namespace());
+        this->board_absent_ = true;
+        return;
+      }
+      this->parent_ = buses[i];
+      this->nvs_cs_namespace_ = buses[i]->nvs_namespace();
+      this->spi_host_ = static_cast<uint8_t>(buses[i]->get_interface());
+      break;
+    }
+  }
+#endif
   int nvs_cs = spi::nvs_pin(this->nvs_cs_namespace_, this->nvs_cs_key_);
+  if (this->board_mode_ &&
+      (nvs_cs < 0 || spi_bus_get_attr(static_cast<spi_host_device_t>(this->spi_host_)) == nullptr)) {
+    this->board_absent_ = true;
+    ESP_LOGD(TAG, "%s: no flash or no bus configured", this->nvs_cs_namespace_);
+    return;
+  }
   if (nvs_cs >= 0) {
     this->cs_pin_num_ = nvs_cs;
     spi::override_pin(this->cs_, nvs_cs);
@@ -89,15 +121,41 @@ void SPIFlash::setup() {
       spi::nvs_data_lines(this->nvs_cs_namespace_, this->nvs_lines_key_, this->nvs_data2_key_, this->nvs_data3_key_);
   if (this->esp_partition_mode_ && lines != 0)
     this->data_lines_ = lines;
+  if (this->board_mode_) {
+    const int mhz = spi::nvs_pin(this->nvs_cs_namespace_, "mhz");
+    if (mhz > 0)
+      this->flash_freq_mhz_ = mhz;
+    this->set_assume_exclusive_bus(spi::nvs_pin(this->nvs_cs_namespace_, "excl") == 1);
+  }
 #endif
 #endif
 
 #ifdef USE_ESP_IDF
   if (this->esp_partition_mode_) {
+    if (this->parent_ != nullptr) {
+      const char *refusal;
+#ifdef USE_BINARY_STORAGE_SPI_NVS_CS
+      if (this->board_mode_)
+        refusal = this->parent_->slot_device_claim(this, "the external flash has the bus alone",
+                                                   this->assume_exclusive_bus_);
+      else
+#endif
+        refusal = this->parent_->bus_claim(this, "an SPI flash has the bus alone", this->assume_exclusive_bus_);
+      if (refusal != nullptr) {
+        ESP_LOGE(TAG, "SPI bus not available: %s", refusal);
+        this->mark_failed();
+        return;
+      }
+    }
     if (!this->esp_partition_setup_()) {
+      if (this->parent_ != nullptr && this->ext_chip_ == nullptr)
+        this->parent_->bus_release(this, this->assume_exclusive_bus_);
       this->mark_failed();
       return;
     }
+    this->chip_note_.chip = this->ext_chip_;
+    this->chip_note_.task_safe = this->assume_exclusive_bus_;
+    storage::note_flash_chip(&this->chip_note_);
     // Regions are registered as esp_partitions; littlefs/nvs consumers mount by label. The raw
     // side, if any, registers here as usual (BinaryStorage::setup()).
     BinaryStorage::setup();
@@ -106,7 +164,13 @@ void SPIFlash::setup() {
   }
 #endif
 
+  this->set_exclusive_bus(this->assume_exclusive_bus_);
   this->spi_setup();
+  if (!this->spi_is_ready()) {
+    ESP_LOGE(TAG, "SPI bus not available");
+    this->mark_failed();
+    return;
+  }
 
   // Read JEDEC ID for device identification
   this->jedec_id_ = this->read_jedec_id();
@@ -148,6 +212,12 @@ void SPIFlash::setup() {
 }
 
 void SPIFlash::dump_config() {
+#ifdef USE_BINARY_STORAGE_SPI_NVS_CS
+  if (this->board_absent_) {
+    ESP_LOGCONFIG(TAG, "SPI Flash: not configured");
+    return;
+  }
+#endif
   ESP_LOGCONFIG(TAG, "SPI Flash:");
   LOG_PIN("  CS Pin: ", this->cs_);
   ESP_LOGCONFIG(TAG, "  Model: %s", this->model_.c_str());
@@ -384,8 +454,7 @@ bool SPIFlash::esp_partition_setup_() {
     return false;
   err = esp_flash_init(this->ext_chip_);
   if (err != ESP_OK) {
-    ESP_LOGE(TAG, "esp_flash_init failed: %s -- flash not reachable on the exclusive bus?",
-             esp_err_to_name(err));
+    ESP_LOGE(TAG, "esp_flash_init failed: %s -- flash not reachable on its bus?", esp_err_to_name(err));
     return false;
   }
   uint32_t chip_size = 0;
@@ -395,6 +464,10 @@ bool SPIFlash::esp_partition_setup_() {
     this->four_byte_mode_ = chip_size > (1UL << 24);
     ESP_LOGCONFIG(TAG, "  esp_flash chip size: %" PRIu32 " bytes", chip_size);
   }
+#ifdef USE_BINARY_STORAGE_SPI_NVS_CS
+  if (this->board_mode_)
+    this->board_layout_();
+#endif
   for (auto &region : this->partition_regions_) {
     const esp_partition_t *part = nullptr;
     err = esp_partition_register_external(this->ext_chip_, static_cast<size_t>(region.offset),
@@ -442,6 +515,109 @@ bool SPIFlash::install_four_byte_driver_() {
   ESP_LOGCONFIG(TAG, "  esp_flash chip driver: %s, 4-byte addressing", base->name);
   return true;
 }
+
+#ifdef USE_BINARY_STORAGE_SPI_NVS_CS
+static constexpr uint32_t TABLE_SECTOR = 0x1000;
+static constexpr uint8_t BOARD_PARTITIONS = 2;
+static constexpr int FORMAT_KEEP_IF_MATCH = 0;
+static constexpr int FORMAT_ALWAYS = 1;
+static constexpr int FORMAT_NEVER = 2;
+
+static uint32_t board_kb(const char *ns, const char *key) {
+  nvs_handle_t handle;
+  if (nvs_open(ns, NVS_READONLY, &handle) != ESP_OK)
+    return 0;
+  uint32_t value = 0;
+  if (nvs_get_u32(handle, key, &value) != ESP_OK)
+    value = 0;
+  nvs_close(handle);
+  return value;
+}
+
+void SPIFlash::board_layout_() {
+  const char *ns = this->nvs_cs_namespace_;
+  const char *fs_label = "ext_fs";
+  for (const auto &region : this->partition_regions_) {
+    if (region.subtype == ESP_PARTITION_SUBTYPE_DATA_LITTLEFS)
+      fs_label = region.label;
+  }
+  const struct {
+    const char *label;
+    uint8_t subtype;
+    uint32_t kb;
+  } wanted[BOARD_PARTITIONS] = {
+      {"ext_packages", ESP_PARTITION_SUBTYPE_DATA_UNDEFINED, board_kb(ns, "pkg")},
+      {fs_label, ESP_PARTITION_SUBTYPE_DATA_LITTLEFS, board_kb(ns, "fs")},
+  };
+  esp_partition_info_t want[BOARD_PARTITIONS];
+  std::memset(want, 0, sizeof(want));
+  uint8_t count = 0;
+  uint32_t at = TABLE_SECTOR;
+  for (const auto &part : wanted) {
+    const uint32_t size = part.kb * 1024 / this->sector_size_ * this->sector_size_;
+    if (size == 0)
+      continue;
+    if (static_cast<uint64_t>(at) + size > this->capacity_) {
+      ESP_LOGW(TAG, "Partition '%s' (%" PRIu32 " KB) does not fit on the flash", part.label, part.kb);
+      continue;
+    }
+    esp_partition_info_t &entry = want[count++];
+    entry.magic = ESP_PARTITION_MAGIC;
+    entry.type = ESP_PARTITION_TYPE_DATA;
+    entry.subtype = part.subtype;
+    entry.pos.offset = at;
+    entry.pos.size = size;
+    std::strncpy(reinterpret_cast<char *>(entry.label), part.label, sizeof(entry.label));
+    at += size;
+  }
+  esp_partition_info_t have[BOARD_PARTITIONS];
+  uint8_t have_count = 0;
+  if (esp_flash_read(this->ext_chip_, have, 0, sizeof(have)) == ESP_OK) {
+    while (have_count < BOARD_PARTITIONS && have[have_count].magic == ESP_PARTITION_MAGIC)
+      have_count++;
+  }
+  int format = spi::nvs_pin(ns, "fmt");
+  if (format < 0)
+    format = FORMAT_KEEP_IF_MATCH;
+  if (count == 0 && format != FORMAT_ALWAYS)
+    format = FORMAT_NEVER;
+  const bool match = have_count == count && std::memcmp(have, want, count * sizeof(esp_partition_info_t)) == 0;
+  const esp_partition_info_t *table = want;
+  uint8_t table_count = count;
+  if (format == FORMAT_NEVER) {
+    table = have;
+    table_count = have_count;
+  } else if (!match || format == FORMAT_ALWAYS) {
+    ESP_LOGI(TAG, "Writing the partition table: %u partitions", static_cast<unsigned>(count));
+    bool ok = esp_flash_erase_region(this->ext_chip_, 0, TABLE_SECTOR) == ESP_OK &&
+              (count == 0 || esp_flash_write(this->ext_chip_, want, 0, count * sizeof(esp_partition_info_t)) == ESP_OK);
+    for (uint8_t i = 0; ok && i < count; i++) {
+      if (format != FORMAT_ALWAYS && i < have_count && std::memcmp(&have[i], &want[i], sizeof(esp_partition_info_t)) == 0)
+        continue;
+      const uint32_t head = std::min<uint32_t>(want[i].pos.size, 2 * this->sector_size_);
+      ok = esp_flash_erase_region(this->ext_chip_, want[i].pos.offset, head) == ESP_OK;
+    }
+    if (!ok) {
+      ESP_LOGE(TAG, "Partition table not written");
+      table_count = 0;
+    } else if (format == FORMAT_ALWAYS) {
+      nvs_handle_t handle;
+      if (nvs_open(ns, NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_i8(handle, "fmt", FORMAT_KEEP_IF_MATCH);
+        nvs_commit(handle);
+        nvs_close(handle);
+      }
+    }
+  }
+  this->partition_regions_.clear();
+  for (uint8_t i = 0; i < table_count; i++) {
+    std::memcpy(this->board_labels_[i], table[i].label, sizeof(table[i].label));
+    this->board_labels_[i][16] = '\0';
+    this->partition_regions_.push_back(
+        PartitionRegion{table[i].pos.offset, table[i].pos.size, this->board_labels_[i], table[i].subtype});
+  }
+}
+#endif
 #endif  // USE_ESP_IDF
 
 storage::StorageError SPIFlash::read_physical(uint64_t offset, uint8_t *buf, size_t len, size_t *bytes_transferred) {

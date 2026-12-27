@@ -6,6 +6,12 @@
 #include "esphome/core/log.h"
 #include "esphome/core/string_ref.h"
 #include "esphome/components/network/util.h"
+#ifdef USE_STORAGE_WORKER
+#include "esphome/components/storage/storage_worker.h"
+#endif
+#ifdef USE_FTP_CLIENT_TLS
+#include "esp_crt_bundle.h"
+#endif
 
 // DNS: ESPHome has no portable resolver, so use each socket backend's own facility (same choice
 // the other network components make). bsd_sockets and lwip_sockets provide getaddrinfo; lwip_tcp
@@ -23,7 +29,9 @@
 #include <sys/time.h>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace esphome {
 namespace ftp {
@@ -85,34 +93,64 @@ void ftp_dns_found(const char *name, const ip_addr_t *ipaddr, void *arg) {
 // ---------------------------------------------------------------------------
 
 void FTPClient::setup() {
-  ESP_LOGCONFIG(TAG, "Setting up FTP client...");
-  ESP_LOGCONFIG(TAG, "  Server: %s:%u", this->server_.c_str(), this->port_);
-  ESP_LOGCONFIG(TAG, "  Mount path: %s", this->get_mount_path());
-
-  // Register before the first connect, like nfs_client/sd_storage: the device is visible to
-  // path routing and the mount/unmount actions even while unmounted (get_info() reports the
-  // mounted state).
-  if (storage::global_storage_registry != nullptr) {
-    if (storage::global_storage_registry->register_storage(this) != storage::StorageError::STORAGE_ERROR_OK) {
-      ESP_LOGE(TAG, "Storage registration failed");
-      this->mark_failed();
-    }
+  if (storage::global_storage_registry != nullptr &&
+      storage::global_storage_registry->register_storage(this) != storage::StorageError::STORAGE_ERROR_OK) {
+    ESP_LOGE(TAG, "%s: storage registration failed", this->mount_);
+    return;
   }
+#ifdef USE_FTP_CLIENT_TLS
+  if (this->auth_tls_) {
+    this->start_tls_load_();
+    return;
+  }
+#endif
+  this->start_mount_();
 }
 
-void FTPClient::loop() {
-  // Auto-connect on each rising edge of network connectivity, same event-edge pattern as
-  // nfs_client -- no periodic retry.
-  const bool net_connected = network::is_connected();
-  if (this->auto_connect_ && net_connected && !this->network_was_connected_ && !this->connected_) {
-    this->mount_requested_ = true;
+void FTPClient::start_mount_() {
+  if (this->stopping_.load() || !this->auto_connect_ || this->connected_ || this->mount_on_worker_.load() ||
+      !network::is_connected())
+    return;
+#ifdef USE_STORAGE_WORKER
+  if (storage::global_storage_worker != nullptr) {
+    this->mount_on_worker_ = true;
+    const storage::StorageError submitted = storage::global_storage_worker->async_mount(
+        this, [this](storage::StorageError) {
+          this->mount_on_worker_ = false;
+          if (this->stopping_.load() && this->idle_fn_ != nullptr)
+            this->idle_fn_(this->idle_ctx_, this);
+        });
+    if (submitted == storage::StorageError::STORAGE_ERROR_OK)
+      return;
+    this->mount_on_worker_ = false;
   }
-  this->network_was_connected_ = net_connected;
+#endif
+  ESP_LOGW(TAG, "No storage worker, mount not started");
+}
 
-  if (this->mount_requested_ && !this->connected_) {
-    this->mount_requested_ = false;
-    this->mount();
-  }
+bool FTPClient::stop(bool wait) {
+  this->stopping_ = true;
+#ifdef USE_FTP_CLIENT_CERT_STORE
+  if (this->cert_store_ != nullptr)
+    this->cert_store_->cancel_idle(this);
+#endif
+#ifdef USE_FTP_CLIENT_TLS
+  if (wait && this->tls_state_.load() == TlsState::LOADING)
+    return false;
+#endif
+  if (storage::global_storage_registry != nullptr)
+    storage::global_storage_registry->unregister_storage(this);
+  if (wait && this->mount_on_worker_.load())
+    return false;
+#ifdef USE_FTP_TFTP_CLIENT
+  this->tftp_close_();
+#endif
+  this->control_close_();
+  this->connected_ = false;
+#ifdef USE_FTP_CLIENT_TLS
+  this->tls_free_();
+#endif
+  return true;
 }
 
 void FTPClient::dump_config() {
@@ -329,59 +367,103 @@ static std::unique_ptr<FtpStream> make_ftp_stream(std::unique_ptr<socket::Socket
 }
 
 #ifdef USE_FTP_CLIENT_TLS
-bool FTPClient::setup_tls_() {
-  if (this->tls_ready_)
-    return true;
-  // If a CA is configured, fetch it from the single cert_store before allocating anything -- so
-  // waiting for it to load from storage is a cheap no-op retry, not a leak.
-  if (cert_store::global_cert_store == nullptr) {
-    ESP_LOGW(TAG, "auth_tls needs a cert_store, none is configured");
-    return false;
-  }
+static cert_store::CertRef named_ref(const char *name) {
+  if (name == nullptr || name[0] == '\0')
+    return cert_store::CertRef{};
+  return cert_store::CertRef{cert_store::CertSource::NAMED, name, strlen(name)};
+}
+
+void FTPClient::set_tls_names(const char *ca, const char *client) {
+  std::strncpy(this->tls_ca_name_, ca != nullptr ? ca : "", sizeof(this->tls_ca_name_) - 1);
+  std::strncpy(this->tls_client_name_, client != nullptr ? client : "", sizeof(this->tls_client_name_) - 1);
+  this->tls_refs_.ca = named_ref(this->tls_ca_name_);
+  this->tls_refs_.cert = named_ref(this->tls_client_name_);
+  this->tls_refs_.key = named_ref(this->tls_client_name_);
+}
+
+void FTPClient::tls_free_() {
+  if (!this->tls_init_)
+    return;
+  this->tls_material_.free();
+  mbedtls_ssl_config_free(&this->conf_);
+#if MBEDTLS_VERSION_MAJOR < 4
+  mbedtls_ctr_drbg_free(&this->drbg_);
+  mbedtls_entropy_free(&this->entropy_);
+#endif
+  this->tls_init_ = false;
+  this->tls_state_ = TlsState::NONE;
+}
+
+void FTPClient::start_tls_load_() {
+  if (this->stopping_.load())
+    return;
+  this->tls_free_();
   mbedtls_ssl_config_init(&this->conf_);
   this->tls_material_.init();
+#if MBEDTLS_VERSION_MAJOR < 4
   mbedtls_ctr_drbg_init(&this->drbg_);
   mbedtls_entropy_init(&this->entropy_);
-
-  if (mbedtls_ctr_drbg_seed(&this->drbg_, mbedtls_entropy_func, &this->entropy_, nullptr, 0) != 0) {
-    ESP_LOGE(TAG, "RNG seed failed");
-    return false;
-  }
-  if (mbedtls_ssl_config_defaults(&this->conf_, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+#endif
+  this->tls_init_ = true;
+  if (
+#if MBEDTLS_VERSION_MAJOR < 4
+      mbedtls_ctr_drbg_seed(&this->drbg_, mbedtls_entropy_func, &this->entropy_, nullptr, 0) != 0 ||
+#endif
+      mbedtls_ssl_config_defaults(&this->conf_, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                   MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
     ESP_LOGE(TAG, "TLS config failed");
-    return false;
+    this->tls_state_ = TlsState::FAILED;
+    return;
   }
+#if MBEDTLS_VERSION_MAJOR < 4
   mbedtls_ssl_conf_rng(&this->conf_, mbedtls_ctr_drbg_random, &this->drbg_);
-
-  // The CA comes from cert_store, which owns the source (embedded flash / storage / built-in
-  // bundle) and streams it through the worker if needed -- no PEM held or parsed here. A null/empty
-  // ca_entry means "use the built-in bundle". apply_ca_async is async; setup_tls_() is retry-driven
-  // from ensure_connected_, but for a storage-sourced CA the load runs to completion here (the
-  // stream callbacks are pumped by loop()), so we wait for the one-shot result before proceeding.
-  volatile bool ca_done = false;
-  volatile bool ca_ok = false;
-  cert_store::global_cert_store->apply_async(&this->conf_, &this->tls_material_, this->tls_refs_,
-                                            mbedtls_ctr_drbg_random, &this->drbg_,
-                                                [&ca_done, &ca_ok](storage::StorageError e) {
-                                                  ca_ok = (e == storage::StorageError::STORAGE_ERROR_OK);
-                                                  ca_done = true;
-                                                });
-  uint32_t start = millis();
-  while (!ca_done) {
-    if (millis() - start > 10000) {
-      ESP_LOGE(TAG, "CA application timed out");
-      return false;
-    }
-    App.feed_wdt();
-  }
-  if (!ca_ok) {
-    ESP_LOGE(TAG, "CA application failed");
-    return false;
-  }
+#endif
   mbedtls_ssl_conf_authmode(&this->conf_, MBEDTLS_SSL_VERIFY_REQUIRED);
-  this->tls_ready_ = true;
-  return true;
+  if (this->cert_store_ == nullptr) {
+    if (this->tls_refs_.ca.source != cert_store::CertSource::NONE ||
+        this->tls_refs_.cert.source != cert_store::CertSource::NONE) {
+      ESP_LOGE(TAG, "Certificate names set, the certificate store is not installed");
+      this->tls_state_ = TlsState::FAILED;
+      return;
+    }
+    if (esp_crt_bundle_attach(&this->conf_) != ESP_OK) {
+      ESP_LOGE(TAG, "Certificate bundle not attached");
+      this->tls_state_ = TlsState::FAILED;
+      return;
+    }
+    this->tls_state_ = TlsState::READY;
+    this->start_mount_();
+    return;
+  }
+#ifdef USE_FTP_CLIENT_CERT_STORE
+  this->tls_state_ = TlsState::LOADING;
+  this->cert_store_->apply_async(&this->conf_, &this->tls_material_, this->tls_refs_,
+#if MBEDTLS_VERSION_MAJOR < 4
+                                 mbedtls_ctr_drbg_random, &this->drbg_,
+#else
+                                 nullptr, nullptr,
+#endif
+                                 [this](storage::StorageError err) {
+                                   if (err == storage::StorageError::STORAGE_ERROR_NOT_READY && !this->stopping_.load()) {
+                                     this->tls_state_ = TlsState::NONE;
+                                     this->cert_store_->when_idle(this, [this]() { this->start_tls_load_(); });
+                                     return;
+                                   }
+                                   if (this->stopping_.load()) {
+                                     this->tls_state_ = TlsState::NONE;
+                                     if (this->idle_fn_ != nullptr)
+                                       this->idle_fn_(this->idle_ctx_, this);
+                                     return;
+                                   }
+                                   if (err != storage::StorageError::STORAGE_ERROR_OK) {
+                                     ESP_LOGE(TAG, "Certificates not applied");
+                                     this->tls_state_ = TlsState::FAILED;
+                                     return;
+                                   }
+                                   this->tls_state_ = TlsState::READY;
+                                   this->start_mount_();
+                                 });
+#endif
 }
 #endif
 
@@ -392,8 +474,8 @@ storage::StorageError FTPClient::do_connect_() {
     return storage::StorageError::STORAGE_ERROR_NOT_READY;
 
 #ifdef USE_FTP_CLIENT_TLS
-  if (this->auth_tls_ && !this->setup_tls_())
-    return storage::StorageError::STORAGE_ERROR_NOT_READY;  // e.g. the CA is not loaded from storage yet
+  if (this->auth_tls_ && this->tls_state_.load() != TlsState::READY)
+    return storage::StorageError::STORAGE_ERROR_NOT_READY;
 #endif
 
   this->control_ = make_ftp_stream(this->open_tcp_(this->server_, this->port_));
@@ -597,6 +679,8 @@ std::string FTPClient::remote_path_(const char *vfs_path) const {
     full = "/";
   else if (full[0] != '/')
     full.insert(full.begin(), '/');
+  if (!this->base_.empty())
+    full = full == "/" ? this->base_ : this->base_ + full;
   return full;
 }
 
@@ -955,7 +1039,104 @@ storage::StorageError FTPClient::rename(const char *old_path, const char *new_pa
   return c == 250 ? storage::StorageError::STORAGE_ERROR_OK : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
 }
 
-}  // namespace ftp
-}  // namespace esphome
+void FtpShares::setup() {
+  if (this->shares_ == nullptr) {
+    ESP_LOGE(TAG, "No network shares");
+    return;
+  }
+  this->shares_->register_type(this);
+  this->registered_ = true;
+}
 
-#endif  // socket impl available
+bool FtpShares::teardown() {
+  if (!this->registered_ || this->shares_ == nullptr)
+    return true;
+  if (!this->shares_->unregister_type(this))
+    return !package_stopping;
+  this->registered_ = false;
+  return true;
+}
+
+void FtpShares::dump_config() { ESP_LOGCONFIG(TAG, "FTP / TFTP share driver"); }
+
+bool FtpShares::handles(const char *type) const {
+  return std::strcmp(type, "ftp") == 0 || std::strcmp(type, "tftp") == 0;
+}
+
+const char *FtpShares::check(network_shares::NetworkShares &shares, const char *share) {
+  char value[storage::STORAGE_PATH_MAX + 1];
+  if (shares.field(share, "host", value, sizeof(value)) <= 0)
+    return "no host";
+  if (shares.field(share, "mount", value, sizeof(value)) <= 0 || value[0] != '/')
+    return "no mount point";
+  char type[8];
+  shares.field(share, "type", type, sizeof(type));
+  const bool tls = shares.flag(share, "tls", false);
+  if (std::strcmp(type, "tftp") == 0) {
+#ifndef USE_FTP_TFTP_CLIENT
+    return "TFTP needs the ESP32";
+#endif
+    if (tls)
+      return "TFTP has no TLS";
+  }
+#ifndef USE_FTP_CLIENT_TLS
+  if (tls)
+    return "TLS needs ESP-IDF";
+#endif
+  return nullptr;
+}
+
+storage::Storage *FtpShares::make(network_shares::NetworkShares &shares, const char *share) {
+  void *mem = RAMAllocator<FTPClient>(RAMAllocator<FTPClient>::ALLOC_INTERNAL).allocate(1);
+  if (mem == nullptr)
+    return nullptr;
+  auto *client = new (mem) FTPClient();
+  char value[storage::STORAGE_PATH_MAX + 1];
+  char type[8];
+  shares.field(share, "type", type, sizeof(type));
+  const bool tftp = std::strcmp(type, "tftp") == 0;
+  shares.field(share, "host", value, sizeof(value));
+  client->set_server(value);
+  client->set_port(shares.field(share, "port", value, sizeof(value)) > 0 ? static_cast<uint16_t>(std::atoi(value))
+                                                                        : (tftp ? 69 : 21));
+  shares.field(share, "user", value, sizeof(value));
+  client->set_username(value);
+  shares.field(share, "secret", value, sizeof(value));
+  client->set_password(value);
+  shares.field(share, "path", value, sizeof(value));
+  client->set_base_path(value);
+  shares.field(share, "mount", value, sizeof(value));
+  client->set_mount_path(value);
+  client->set_auto_connect(shares.flag(share, "auto", true));
+#ifdef USE_FTP_TFTP_CLIENT
+  client->set_tftp(tftp);
+#endif
+#ifdef USE_FTP_CLIENT_TLS
+  client->set_auth_tls(shares.flag(share, "tls", false));
+  char ca[cert_store::CertStore::CERT_NAME_MAX + 1];
+  char cl[cert_store::CertStore::CERT_NAME_MAX + 1];
+  shares.field(share, "tls_ca", ca, sizeof(ca));
+  shares.field(share, "tls_client_certificate", cl, sizeof(cl));
+  client->set_tls_names(ca, cl);
+  client->set_cert_store(this->cert_store_);
+#endif
+  client->set_idle_listener(&FtpShares::idle_, &shares);
+  return client;
+}
+
+bool FtpShares::stop(storage::Storage *instance) { return static_cast<FTPClient *>(instance)->stop(true); }
+
+void FtpShares::destroy(storage::Storage *instance) {
+  auto *client = static_cast<FTPClient *>(instance);
+  client->~FTPClient();
+  RAMAllocator<FTPClient>(RAMAllocator<FTPClient>::ALLOC_INTERNAL).deallocate(client, 1);
+}
+
+void FtpShares::idle_(void *ctx, FTPClient *client) {
+  static_cast<network_shares::NetworkShares *>(ctx)->instance_idle(client);
+}
+
+}
+}
+
+#endif

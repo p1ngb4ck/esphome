@@ -16,15 +16,22 @@ template<typename... Ts> class ExportToStorageAction : public Action<Ts...> {
   explicit ExportToStorageAction(StoreYamlComponent *parent) : parent_(parent) {}
   TEMPLATABLE_VALUE(std::string, path)
   void set_raw(bool raw) { this->raw_ = raw; }
+  Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
+  Trigger<std::string> *get_error_trigger() { return &this->error_trigger_; }
 
   void play(Ts... x) override {
     const std::string path = this->path_.value(x...);
-    this->parent_->export_to_storage(path.c_str(), this->raw_);
+    if (this->parent_ != nullptr && this->parent_->export_to_storage(path.c_str(), this->raw_))
+      this->done_trigger_.trigger(path);
+    else
+      this->error_trigger_.trigger(path);
   }
 
  protected:
   StoreYamlComponent *parent_;
   bool raw_{false};
+  Trigger<std::string> done_trigger_;
+  Trigger<std::string> error_trigger_;
 };
 
 }  // namespace esphome::store_yaml

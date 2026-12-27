@@ -12,6 +12,10 @@ class PathStorage;
 }  // namespace esphome::storage
 #endif  // USE_STORE_YAML_EXPORT
 
+namespace esphome::api {
+extern const uint8_t STORE_YAML_DATA[] PROGMEM;
+}
+
 namespace esphome::store_yaml {
 
 // "zstd" — published in GetYamlResponse.encoding so clients know how to decompress.

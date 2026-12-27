@@ -19,16 +19,23 @@ from esphome.const import (
     CONF_API,
     CONF_DEFAULTS,
     CONF_ID,
+    CONF_ON_ERROR,
     CONF_PACKAGES,
-    CONF_RAW_DATA_ID,
+    CONF_PATH,
+    CONF_RAW,
     CONF_SSID,
     CONF_SUBSTITUTIONS,
 )
-from esphome.core import CORE, EsphomeError, HexInt, Lambda
+from esphome.core import CORE, EsphomeError, Lambda
 from esphome.expression import SUBSTITUTION_VARIABLE_PROG
 import esphome.final_validate as fv
 from esphome.git import URL_USERINFO_RE
-from esphome.helpers import ensure_unique_string, list_starts_with, zstd_module
+from esphome.helpers import (
+    ensure_unique_string,
+    list_starts_with,
+    write_file_if_changed,
+    zstd_module,
+)
 from esphome.types import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,9 +45,11 @@ DOMAIN = "store_yaml"
 
 CONF_INCLUDE_SECRETS = "include_secrets"
 CONF_ALLOW_UNENCRYPTED = "allow_unencrypted"
+CONF_ON_DONE = "on_done"
 
 store_yaml_ns = cg.esphome_ns.namespace("store_yaml")
 StoreYamlComponent = store_yaml_ns.class_("StoreYamlComponent", cg.Component)
+ExportToStorageAction = store_yaml_ns.class_("ExportToStorageAction", automation.Action)
 
 # 22 is the max and gives ~70-90% reduction on YAML.
 ZSTD_LEVEL = 22
@@ -94,7 +103,6 @@ _URL_USERINFO_RE = re.compile(r"(?<!(?<![\w+.$}-])gfonts)" + URL_USERINFO_RE.pat
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(StoreYamlComponent),
-        cv.GenerateID(CONF_RAW_DATA_ID): cv.declare_id(cg.uint8),
         cv.Optional(CONF_INCLUDE_SECRETS, default=False): cv.boolean,
         cv.Optional(CONF_ALLOW_UNENCRYPTED, default=False): cv.boolean,
     }
@@ -104,9 +112,7 @@ CONFIG_SCHEMA = cv.Schema(
 def _final_validate(config: ConfigType) -> None:
     """Require an API encryption key unless ``allow_unencrypted`` is set."""
     full = fv.full_config.get()
-    if CONF_API not in full:
-        return config
-    if noise.static_encryption_key(full.get(CONF_API, {})) is not None:
+    if CONF_API not in full or noise.static_encryption_key(full.get(CONF_API, {})) is not None:
         return
     if config.get(CONF_ALLOW_UNENCRYPTED):
         _LOGGER.warning(
@@ -764,6 +770,8 @@ def write_recovered_files(files: dict[str, bytes], out_dir: Path) -> list[Path]:
 
 async def to_code(config: ConfigType) -> None:
     cg.add_define("USE_STORE_YAML")
+    if "package_manager" in CORE.loaded_integrations and "storage" in CORE.loaded_integrations:
+        cg.add_define("USE_STORE_YAML_EXPORT")
 
     # A fresh parse captures only user files and refills the secret registry.
     discovered = yaml_util.discover_user_yaml_files(CORE.config_path)
@@ -794,25 +802,18 @@ async def to_code(config: ConfigType) -> None:
         100.0 * len(compressed) / len(envelope),
     )
 
-    if CONF_API in CORE.config:
-        prog_arr = cg.extern_progmem_array(
-            "esphome::api::STORE_YAML_DATA", cg.uint8, list(compressed)
-        )
-    else:
-        prog_arr = cg.progmem_array(
-            config[CONF_RAW_DATA_ID], [HexInt(b) for b in compressed]
-        )
-    cg.add_define("STORE_YAML_DATA_SIZE", len(compressed))
+    data = cg.extern_progmem_array(
+        "esphome::api::STORE_YAML_DATA", cg.uint8, list(compressed)
+    )
+    write_file_if_changed(
+        CORE.relative_src_path("store_yaml_size.h"),
+        f"#pragma once\n#define STORE_YAML_DATA_SIZE {len(compressed)}\n",
+    )
 
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
-    cg.add(var.set_data(prog_arr, len(compressed), len(envelope)))
+    cg.add(var.set_data(data, len(compressed), len(envelope)))
 
-
-CONF_PATH = "path"
-CONF_RAW = "raw"
-
-ExportToStorageAction = store_yaml_ns.class_("ExportToStorageAction", automation.Action)
 
 EXPORT_ACTION_SCHEMA = cv.All(
     cv.only_on(["esp32", "host"]),
@@ -822,6 +823,8 @@ EXPORT_ACTION_SCHEMA = cv.All(
             cv.GenerateID(): cv.use_id(StoreYamlComponent),
             cv.Required(CONF_PATH): cv.templatable(cv.string_strict),
             cv.Optional(CONF_RAW, default=False): cv.boolean,
+            cv.Optional(CONF_ON_DONE): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_ERROR): automation.validate_automation(single=True),
         }
     ),
 )
@@ -840,4 +843,12 @@ async def store_yaml_export_to_code(config, action_id, template_arg, args):
     cg.add(var.set_path(template_))
     cg.add(var.set_raw(config[CONF_RAW]))
     cg.add_define("USE_STORE_YAML_EXPORT")
+    if done_conf := config.get(CONF_ON_DONE):
+        await automation.build_automation(
+            var.get_done_trigger(), [(cg.std_string, "path")], done_conf
+        )
+    if error_conf := config.get(CONF_ON_ERROR):
+        await automation.build_automation(
+            var.get_error_trigger(), [(cg.std_string, "path")], error_conf
+        )
     return var

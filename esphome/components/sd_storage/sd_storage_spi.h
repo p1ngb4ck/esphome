@@ -28,6 +28,8 @@ class SdSpi : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARIT
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void on_shutdown() override;
+  bool teardown() override;
   float get_setup_priority() const override { return setup_priority::HARDWARE; }
 
   void set_mode_1bit(bool mode_1bit) { this->mode_1bit_ = mode_1bit; }
@@ -35,24 +37,81 @@ class SdSpi : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARIT
   void set_data1_pin(GPIOPin *pin) { this->data1_pin_ = pin; }
   void set_data2_pin(GPIOPin *pin) { this->data2_pin_ = pin; }
 
-  // Unlike SdMmc (dedicated SDIO controller, always task-safe), an SD card in SPI mode sits on
-  // a general SPI bus that other main-loop-driven devices may share, so it is NOT task-safe by
-  // default. A user who KNOWS this card is alone on its bus can opt in with assume_exclusive_bus
-  // (config key + FINAL_VALIDATE contract). Only then -- and only where the background worker
-  // task actually exists -- do we advertise STORAGE_CAP_IO_TASK_SAFE.
-  void set_assume_exclusive_bus(bool assume) { this->assume_exclusive_bus_ = assume; }
   uint8_t get_capabilities() const override {
 #if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
-    if (this->assume_exclusive_bus_)
-      return storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE;
+    return storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE | storage::StorageCaps::STORAGE_CAP_RENAME;
+#else
+    return storage::StorageCaps::STORAGE_CAP_RENAME;
 #endif
-    return 0;
   }
 
   storage::StorageError mount() override;
   storage::StorageError unmount() override;
 
+#ifdef USE_SD_STORAGE_SPI_RUNTIME
+  enum class SpiState : uint8_t {
+    NOT_CONFIGURED,
+    ONBOARD,
+    PIN_IN_USE,
+    DEFERRED,
+    MOUNTING,
+    MOUNTED,
+    NOT_MOUNTED,
+    NO_CARD,
+    FAILED,
+    BUS_GONE,
+    BUS_IN_USE,
+  };
+  static constexpr uint32_t KHZ_MIN = 400;
+  static constexpr uint32_t KHZ_MAX = 40000;
+  static constexpr uint32_t KHZ_DEFAULT = 10000;
+
+  void set_runtime(bool runtime) { this->runtime_ = runtime; }
+  void set_spi_parent(spi::SPIComponent *parent);
+  void set_cs_pin_number(int number);
+  void set_mhz(float mhz);
+  bool claims_path() override;
+  bool spi_active() const { return !this->onboard_present_(); }
+  bool onboard_present() const { return this->onboard_present_(); }
+  int bus_host() const;
+  int8_t cs_number() const { return this->cs_number_; }
+  uint32_t khz() const { return this->khz_; }
+  uint32_t real_khz() const;
+  SpiState spi_state();
+  const char *spi_state_text();
+  void set_reserved_pins(uint64_t mask) { this->reserved_pins_ = mask; }
+  bool cs_allowed(int gpio, spi::SPIComponent *bus);
+  static spi::SPIComponent *bus_by_host(int host);
+  static bool bus_usable_for_card(spi::SPIComponent *bus, const void *card);
+  template<typename F> void add_on_state_callback(F &&cb) { this->on_state_.add(std::forward<F>(cb)); }
+#endif
+
  protected:
+#ifdef USE_SD_STORAGE_SPI_RUNTIME
+  void settings_changed_();
+  void apply_settings_();
+  bool onboard_present_() const;
+  bool cards_busy_() const;
+  void mount_result_(storage::StorageError result) override;
+  void notify_state_() { this->on_state_.call(); }
+  void release_bus_();
+  uint64_t reserved_pins_{0};
+  spi::SPIComponent *claimed_bus_{nullptr};
+  esp_err_t last_err_{ESP_OK};
+  uint32_t khz_{KHZ_DEFAULT};
+  int8_t cs_number_{-1};
+  int8_t cs_active_{-1};
+  bool applied_{false};
+  bool deferred_{false};
+  bool pin_in_use_{false};
+  bool bus_gone_{false};
+  bool bus_in_use_{false};
+  bool tried_{false};
+  bool apply_pending_{false};
+  LazyCallbackManager<void()> on_state_;
+#endif
+  bool runtime_{false};
+
   SdFileHandle *get_handle_pool() override { return this->handle_pool_; }
   storage::StorageError get_free_bytes_impl(uint64_t &free_out) const override;
   uint32_t get_block_size_impl() const override;
@@ -65,7 +124,6 @@ class SdSpi : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARIT
   SPIInterface spi_interface_{};
   GPIOPin *data1_pin_{nullptr};
   GPIOPin *data2_pin_{nullptr};
-  bool assume_exclusive_bus_{false};  // opt-in: card is alone on its SPI bus -> task-safe I/O
   ErrorCode init_error_{ErrorCode::ERROR_CODE_MOUNT};
 
 #ifdef USE_ESP_IDF

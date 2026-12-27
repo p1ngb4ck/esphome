@@ -46,7 +46,7 @@ template<typename... Ts> class MountCardAction : public Action<Ts...> {
  public:
   explicit MountCardAction(SdStorageBase *parent) : parent_(parent) {}
 
-  void play(Ts... x) override { this->parent_->log_mount_result_(this->parent_->mount()); }
+  void play(Ts... x) override { this->parent_->start_mount_(); }
 
  protected:
   SdStorageBase *parent_;
@@ -91,6 +91,39 @@ template<typename... Ts> class CardMountedCondition : public Condition<Ts...> {
  protected:
   SdStorageBase *parent_;
 };
+
+#ifdef USE_SD_STORAGE_SPI_RUNTIME
+template<typename... Ts> class SpiReadAction : public Action<Ts...> {
+ public:
+  explicit SpiReadAction(SdSpi *parent) : parent_(parent) {}
+
+  Trigger<int, int, int, uint32_t, bool, std::string> *get_read_trigger() { return &this->read_trigger_; }
+
+  void play(const Ts &...x) override {
+    const bool board_slot = this->parent_->onboard_present();
+    this->read_trigger_.trigger(this->parent_->spi_active() ? 1 : 0, this->parent_->bus_host(),
+                                this->parent_->cs_number(), this->parent_->khz(), board_slot,
+                                std::string(this->parent_->spi_state_text()));
+  }
+
+ protected:
+  SdSpi *parent_;
+  Trigger<int, int, int, uint32_t, bool, std::string> read_trigger_;
+};
+
+template<typename... Ts> class SpiBusUsableCondition : public Condition<Ts...> {
+ public:
+  explicit SpiBusUsableCondition(SdSpi *parent) : parent_(parent) {}
+  TEMPLATABLE_VALUE(int, bus)
+
+  bool check(const Ts &...x) override {
+    return SdSpi::bus_usable_for_card(SdSpi::bus_by_host(this->bus_.value(x...)), this->parent_);
+  }
+
+ protected:
+  SdSpi *parent_;
+};
+#endif
 
 }  // namespace esphome::sd_storage
 

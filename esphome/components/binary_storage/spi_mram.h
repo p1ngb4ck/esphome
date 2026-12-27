@@ -27,6 +27,10 @@ class SPIMRAM : public BinaryStorage,
                                       spi::DATA_RATE_8MHZ> {
  public:
   SPIMRAM() = default;
+  void set_cs_pin_number(int number) {
+    if (InternalGPIOPin *pin = internal_pin_from_number(number, gpio::FLAG_OUTPUT))
+      this->set_cs_pin(pin);
+  }
 
   // Component lifecycle
   void setup() override;

@@ -1,0 +1,41 @@
+preferences:
+
+spi:
+  - id: spi_bus_id
+    type: single
+    interface: spi2
+    nvs_pins:
+      namespace: spi_a
+      clk_pin: clk
+      mosi_pin: mosi
+      miso_pin: miso
+      data2_pin: d2
+      data3_pin: d3
+
+sd_storage:
+  - id: sd_card
+    type: sd_mmc
+    clk_pin: GPIO43
+    cmd_pin: GPIO44
+    data0_pin: GPIO39
+    mode_1bit: true
+  - id: sd_card_spi
+    type: sd_spi_runtime
+    spi_id: spi_bus_id
+    cs_pin: GPIO23
+    mhz: 20
+    alternative_to: sd_card
+
+script:
+  - id: sd_spi_exercise
+    then:
+      - if:
+          condition:
+            sd_storage.spi_bus_usable:
+              id: sd_card_spi
+              bus: 1
+          then:
+            - sd_storage.spi_read:
+                id: sd_card_spi
+                on_read:
+                  - logger.log: "SD-SPI settings read"
