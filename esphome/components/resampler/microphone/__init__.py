@@ -48,12 +48,32 @@ AEC_MODES = {
     "fd_high_perf": 6,
 }
 
-AEC_SCHEMA = cv.Schema(
-    {
-        cv.Optional(CONF_MODE, default="voip_low_cost"): cv.enum(AEC_MODES, lower=True),
-        cv.Optional(CONF_REFERENCE_CHANNEL, default=1): cv.int_range(0, 1),
-        cv.Optional(CONF_FILTER_LENGTH, default=4): cv.int_range(1, 8),
-    }
+AEC_FFT_FILTER_LENGTHS = (2, 4, 8)
+
+
+def _validate_filter_length(value: ConfigType) -> ConfigType:
+    if (
+        not value[CONF_MODE].startswith("voip")
+        and value[CONF_FILTER_LENGTH] not in AEC_FFT_FILTER_LENGTHS
+    ):
+        raise cv.Invalid(
+            f"{CONF_FILTER_LENGTH} must be 2, 4 or 8 in mode {value[CONF_MODE]}",
+            [CONF_FILTER_LENGTH],
+        )
+    return value
+
+
+AEC_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.Optional(CONF_MODE, default="fd_low_cost"): cv.enum(
+                AEC_MODES, lower=True
+            ),
+            cv.Optional(CONF_REFERENCE_CHANNEL, default=1): cv.int_range(0, 1),
+            cv.Optional(CONF_FILTER_LENGTH, default=4): cv.int_range(1, 8),
+        }
+    ),
+    _validate_filter_length,
 )
 
 
@@ -63,11 +83,16 @@ def _validate_aec_variant(value):
     return value
 
 
-DEVICES_AEC_SCHEMA = cv.Schema(
-    {
-        cv.Optional(CONF_MODE, default="voip_low_cost"): cv.enum(AEC_MODES, lower=True),
-        cv.Optional(CONF_FILTER_LENGTH, default=4): cv.int_range(1, 8),
-    }
+DEVICES_AEC_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.Optional(CONF_MODE, default="fd_low_cost"): cv.enum(
+                AEC_MODES, lower=True
+            ),
+            cv.Optional(CONF_FILTER_LENGTH, default=4): cv.int_range(1, 8),
+        }
+    ),
+    _validate_filter_length,
 )
 
 
