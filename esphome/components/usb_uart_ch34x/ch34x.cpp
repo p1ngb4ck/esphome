@@ -172,6 +172,7 @@ bool USBUartTypeCH34X::config_step(USBUartChannelBase *channel, uint8_t step, bo
       return true;
     }
     case 2:
+      channel->rts_follows_flow_(channel->flow_control_ == uart::UART_FLOW_CONTROL_RTS_CTS);
       this->modem_control_transfer(channel);
       return true;
     default:
@@ -184,11 +185,10 @@ void USBUartTypeCH34X::modem_control_transfer(USBUartChannelBase *channel) {
   uint8_t request = CH341_REQ_MODEM_CTRL + port;
   if (port >= 2)
     request += 0xE;
-  const bool rts_cts =
-      channel->flow_control_ == uart::UART_FLOW_CONTROL_RTS_CTS && !has_flow_ctl_reg(this->pid_);
+  const bool rts_cts = channel->flow_on_ && !has_flow_ctl_reg(this->pid_);
   const uint8_t control = (channel->dtr_ ? CH341_BIT_DTR : 0) | (channel->rts_ ? CH341_BIT_RTS : 0) |
                           (rts_cts ? CH343_BIT_RTSCTS : 0);
-  ESP_LOGD(TAG, "MODEM_CTRL: DTR=%s RTS=%s RTS/CTS=%s", ONOFF(channel->dtr_), ONOFF(channel->rts_), ONOFF(rts_cts));
+  ESP_LOGD(TAG, "MODEM_CTRL: DTR=%s RTS=%s%s", ONOFF(channel->dtr_), ONOFF(channel->rts_), rts_cts ? " RTS/CTS" : "");
   this->config_transfer_(USB_VENDOR_DEV | usb_host::USB_DIR_OUT, request, static_cast<uint16_t>(~control), 0);
 }
 

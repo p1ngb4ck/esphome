@@ -571,8 +571,7 @@ void USBUartTypeCdcAcm::on_disconnected() {
     channel->destroying_.store(true);
     // The descriptors these point into are freed with the device
     channel->cdc_dev_ = {};
-    channel->dtr_ = channel->dtr_on_connect_;
-    channel->rts_ = channel->rts_on_connect_;
+    channel->reset_modem_lines_();
   }
 }
 
@@ -783,6 +782,10 @@ bool USBUartComponent::run_config_machine_() {
     channel->settings_applied_ = channel->initialised_.load() && this->cfg_ok_;
     channel->settings_applied_callback_.call(channel->settings_applied_);
   }
+  if (channel != nullptr && init) {
+    channel->init_done_ = true;
+    this->client_->report_channel_(channel);
+  }
 
   // Advance to the next channel (or finish).
   this->cfg_step_ = 0;
@@ -864,8 +867,44 @@ LineParity USBUartChannelBase::line_parity_() const {
 
 void USBUartChannelBase::load_settings(bool /*dump_config*/) {
   // The per-channel control transfers already log their values at debug level.
-  if (this->parent_ != nullptr)
+  if (this->parent_ != nullptr && this->parent_->connected_) {
     this->parent_->apply_channel_settings(this);
+    return;
+  }
+  // Kept for the next adapter
+  this->settings_applied_ = false;
+  this->settings_applied_callback_.call(false);
+}
+
+bool USBUartChannelBase::get_device_info(usb_host::UsbDeviceInfo &info) const {
+  return this->device_reported_ && this->parent_ != nullptr &&
+         this->parent_->client_->get_device_info(*this->parent_->dev_, info);
+}
+
+// A 16C550 drives RTS by itself only while the RTS bit is set
+void USBUartChannelBase::rts_follows_flow_(bool on) {
+  if (on && !this->flow_on_ && !this->rts_) {
+    this->rts_ = true;
+    this->rts_by_flow_ = true;
+  } else if (!on && this->rts_by_flow_) {
+    this->rts_ = false;
+    this->rts_by_flow_ = false;
+  }
+  this->flow_on_ = on;
+}
+
+void USBUartChannelBase::reset_modem_lines_() {
+  this->dtr_ = this->dtr_on_connect_;
+  this->rts_ = this->rts_on_connect_;
+  this->rts_by_flow_ = false;
+  this->flow_on_ = false;
+  if (this->flow_refused_ != uart::UART_FLOW_CONTROL_NONE)
+    this->set_flow_control(this->flow_refused_);
+}
+
+void USBUartChannelBase::refuse_flow_control_() {
+  this->flow_refused_ = this->flow_control_;
+  this->flow_control_ = uart::UART_FLOW_CONTROL_NONE;
 }
 
 bool USBUartChannelBase::set_modem_control(bool dtr, bool rts) {
@@ -1115,6 +1154,7 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
   if (entry != nullptr) {
     for (auto *channel : entry->channels) {
       channel->set_parent(adapter);
+      channel->has_rts_cts_ = type != UartType::CDC_ACM;
       adapter->channels_.push_back(channel);
     }
     adapter->set_init_lanes(entry->init_lanes);
@@ -1124,17 +1164,28 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
   dev.context = adapter;
   this->adapters_.push_back(adapter);
   adapter->on_connected();  // on failure the adapter is closed again (on_device_disconnected follows)
+  this->read_next_interface_string_();
+}
+
+void USBUartClient::report_channel_(USBUartChannelBase *channel) {
+  const bool string_pending =
+      channel == this->string_channel_ || (!channel->description_read_ && channel->cdc_dev_.in_ep != nullptr);
+  if (channel->device_reported_ || !channel->init_done_ || !channel->is_connected() || string_pending)
+    return;
+  channel->device_reported_ = true;
 #ifdef USE_PACKAGE_MANAGER
-  for (auto *channel : adapter->channels_) {
-    if (!adapter->own_channels_ || !channel->is_connected())
-      continue;
-    snprintf(channel->port_name_, sizeof(channel->port_name_), "usb_%04x_%04x_%u", vid, pid,
-             channel->get_interface_number());
+  const USBUartComponent *adapter = channel->get_parent();
+  if (adapter->own_channels_) {
+    const int length = snprintf(channel->port_name_, sizeof(channel->port_name_), "usb_%04x_%04x_%u", adapter->vid_,
+                                adapter->pid_, channel->get_interface_number());
+    // All ports of a multiplexed adapter are on one interface
+    if (adapter->type_ == UartType::CH934X)
+      snprintf(channel->port_name_ + length, sizeof(channel->port_name_) - length, "_%u", channel->get_port_number());
     channel->port_id_ = package_manager::IdEntry{channel->port_name_, channel, UART_PORT_ID_TYPE};
     package_manager::register_ids(channel, &channel->port_id_, 1);
   }
 #endif
-  this->read_next_interface_string_();
+  channel->device_callback_.call(true);
 }
 
 void USBUartClient::read_next_interface_string_() {
@@ -1150,15 +1201,19 @@ void USBUartClient::read_next_interface_string_() {
         this->string_busy_ = true;
         return;
       }
+      this->report_channel_(channel);
     }
   }
 }
 
 void USBUartClient::on_interface_string(uint8_t interface_number, const usb_str_desc_t *desc) {
   this->string_busy_ = false;
-  if (this->string_channel_ != nullptr)
-    this->string_channel_->set_interface_description_(desc);
+  USBUartChannelBase *channel = this->string_channel_;
   this->string_channel_ = nullptr;
+  if (channel != nullptr) {
+    channel->set_interface_description_(desc);
+    this->report_channel_(channel);
+  }
   this->read_next_interface_string_();
 }
 
@@ -1178,6 +1233,17 @@ void USBUartClient::on_device_disconnected(usb_host::UsbDevice &dev) {
     channel->clear_interface_description_();
   }
   this->adapters_.erase(std::remove(this->adapters_.begin(), this->adapters_.end(), adapter), this->adapters_.end());
+  for (auto *channel : adapter->channels_) {
+    channel->settings_applied_ = false;
+    // A run this removal cut off never ends
+    if (adapter->cfg_active_)
+      channel->settings_applied_callback_.call(false);
+    channel->init_done_ = false;
+    if (channel->device_reported_) {
+      channel->device_reported_ = false;
+      channel->device_callback_.call(false);
+    }
+  }
 }
 
 bool USBUartClient::device_busy_(const usb_host::UsbDevice &dev) const {

@@ -10,7 +10,7 @@ namespace esphome::irtoy {
 
 class IRToy final : public remote_base::RemoteReceiverBase, public remote_base::RemoteTransmitterBase, public Component {
  public:
-  explicit IRToy(usb_uart::USBUartChannel *channel)
+  explicit IRToy(usb_uart::USBUartChannelBase *channel)
       : remote_base::RemoteReceiverBase(nullptr), remote_base::RemoteTransmitterBase(nullptr), channel_(channel) {}
 
   void setup() override;
@@ -58,7 +58,7 @@ class IRToy final : public remote_base::RemoteReceiverBase, public remote_base::
   void finish_frame_(bool sent);
   void arm_timeout_();
 
-  usb_uart::USBUartChannel *channel_;
+  usb_uart::USBUartChannelBase *channel_;
   uint8_t *frame_{nullptr};
   size_t frame_capacity_{0};
   uint32_t idle_us_{10000};

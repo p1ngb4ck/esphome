@@ -22,6 +22,8 @@ usb_uart:
     channels:
       - id: channel_2_1
         baud_rate: 115200
+        flow_control: RTS_CTS
+        rts: false
       - id: channel_2_2
         baud_rate: 9600
   - id: uart_3
@@ -29,6 +31,8 @@ usb_uart:
     channels:
       - id: channel_3_1
         baud_rate: 57600
+        flow_control: RTS_CTS
+        dtr: false
   - id: uart_4
     type: esp_jtag
     channels:
@@ -43,6 +47,7 @@ usb_uart:
     channels:
       - id: channel_5_1
         baud_rate: 9600
+        flow_control: XON_XOFF
         debug: true
         debug_prefix: "[CP210X] "
   - id: uart_6
@@ -60,8 +65,11 @@ usb_uart:
     channels:
       - id: channel_7_1
         baud_rate: 115200
+        dtr: true
+        rts: true
       - id: channel_7_2
         baud_rate: 9600
+        flow_control: RTS_CTS
         stop_bits: 2
         data_bits: 7
         parity: even
@@ -70,8 +78,11 @@ usb_uart:
     channels:
       - id: channel_8_1
         baud_rate: 115200
+        dtr: true
       - id: channel_8_2
         baud_rate: 9600
+        rts: true
+        flow_control: RTS_CTS
   - id: uart_9
     type: pl2303
     channels:
@@ -85,21 +96,3 @@ usb_uart:
         stop_bits: 2
         data_bits: 7
         parity: even
-  # A ZBT-2 and a ZWA-2 both enumerate as 303A:4001, so only iProduct separates them
-  - id: uart_9
-    type: cdc_acm
-    vid: 0x303A
-    pid: 0x4001
-    manufacturer: Nabu Casa
-    product: ZBT-2
-    interface_description: Zigbee
-    channels:
-      - id: channel_9_1
-  - id: uart_10
-    type: cdc_acm
-    vid: 0x303A
-    pid: 0x4001
-    manufacturer: Nabu Casa
-    product: ZWA-2
-    channels:
-      - id: channel_10_1

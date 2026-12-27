@@ -63,6 +63,7 @@ static optional<Ch934xEps> get_uart_hub(const usb_config_desc_t *config_desc, ui
   ESP_LOGD(TAG, "intf_desc: bInterfaceClass=%02X, bInterfaceSubClass=%02X, bInterfaceProtocol=%02X, bNumEndpoints=%d",
            intf_desc->bInterfaceClass, intf_desc->bInterfaceSubClass, intf_desc->bInterfaceProtocol,
            intf_desc->bNumEndpoints);
+  eps.interface_class = intf_desc->bInterfaceClass;
 
   for (uint8_t i = 0; i < intf_desc->bNumEndpoints; i++) {
     ep_offset = conf_offset;
@@ -226,39 +227,48 @@ bool USBUartTypeCH934X::config_step(USBUartChannelBase *channel, uint8_t step, b
   if (!reload || channel->index_ >= this->num_ports_)
     return false;
 
+  const uint8_t port_bit = 1u << channel->index_;
+  if (step > 0) {
+    if (this->init_failed_mask_.load() & port_bit) {
+      this->cfg_ok_ = false;
+    } else {
+      static_cast<CH934XChannel *>(channel)->flow_write_ = false;
+    }
+    return false;
+  }
+
   const bool is_9344 = this->chiptype_ == CHIP_CH9344L || this->chiptype_ == CHIP_CH9344Q;
   // Port setup and mode are written at connect only
   const uint8_t start_idx = is_9344 ? SETUP_WRITES_CH9344 + 2 : SETUP_WRITES_CH348 + 1;
   this->take_flow_control_(channel);
 
-  usb_host::transfer_cb_t callback = [](const usb_host::TransferStatus &status) {
-    if (!status.success)
-      ESP_LOGE(TAG, "Reload register write failed: %s", esp_err_to_name(status.error_code));
-  };
-
+  this->init_failed_mask_.fetch_and(static_cast<uint8_t>(~port_bit));
+  // One more than the writes, so that the step ends after the last one
+  this->init_pending_.store(1, std::memory_order_release);
   uint8_t buffer[12];
   uint8_t len = 0;
   for (uint8_t idx = start_idx; this->build_channel_write_(channel, idx, buffer, &len); idx++) {
-    if (!this->transfer_out(this->uart_host_dev_.ep_cmd_write->bEndpointAddress, callback, buffer, len)) {
-      ESP_LOGW(TAG, "Reload write %u for channel %d failed to submit; settings only partially applied", idx,
-               channel->index_);
-      return false;
-    }
+    this->init_pending_.fetch_add(1, std::memory_order_acq_rel);
+    this->config_bulk_write_(channel, buffer, len);
   }
-  static_cast<CH934XChannel *>(channel)->flow_write_ = false;
+  if (this->init_pending_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    this->cfg_done_.store(true, std::memory_order_release);
+  return true;
+}
 
-  return false;
+// RTS on alone resets an ESP32 board: both off is reached over DTR on
+static uint8_t modem_line_value(const USBUartChannelBase *channel, bool second) {
+  const bool rts_first = !channel->get_dtr() && !channel->get_rts();
+  if (second == rts_first)
+    return channel->get_dtr() ? DTR_ON : DTR_OFF;
+  return channel->get_rts() ? RTS_ON : RTS_OFF;
 }
 
 void USBUartTypeCH934X::modem_control_transfer(USBUartChannelBase *channel) {
   const uint8_t reg = this->get_reg_address_(channel->index_) + R_C4;
-  const uint8_t dtr = channel->dtr_ ? DTR_ON : DTR_OFF;
-  const uint8_t rts = channel->rts_ ? RTS_ON : RTS_OFF;
-  // RTS on alone resets an ESP32 board: both off is reached over DTR on
-  const bool rts_first = !channel->dtr_ && !channel->rts_;
   const uint8_t writes[2][3] = {
-      {CMD_W_BR, reg, rts_first ? rts : dtr},
-      {CMD_W_BR, reg, rts_first ? dtr : rts},
+      {CMD_W_BR, reg, modem_line_value(channel, false)},
+      {CMD_W_BR, reg, modem_line_value(channel, true)},
   };
   ESP_LOGD(TAG, "MODEM_CTRL port %u: DTR=%s RTS=%s", channel->index_, ONOFF(channel->dtr_), ONOFF(channel->rts_));
   this->init_pending_.store(2, std::memory_order_release);
@@ -512,13 +522,13 @@ bool USBUartTypeCH934X::build_channel_write_(USBUartChannelBase *channel, uint8_
       case 6:
         buffer[0] = CMD_W_BR;
         buffer[1] = rgadd + R_C4;
-        buffer[2] = channel->dtr_ ? DTR_ON : DTR_OFF;
+        buffer[2] = modem_line_value(channel, false);
         *len = 3;
         return true;
       case 7:
         buffer[0] = CMD_W_BR;
         buffer[1] = rgadd + R_C4;
-        buffer[2] = channel->rts_ ? RTS_ON : RTS_OFF;
+        buffer[2] = modem_line_value(channel, true);
         *len = 3;
         return true;
       default:
@@ -565,13 +575,13 @@ bool USBUartTypeCH934X::build_channel_write_(USBUartChannelBase *channel, uint8_
     case 3:
       buffer[0] = CMD_W_BR;
       buffer[1] = rgadd + R_C4;
-      buffer[2] = channel->dtr_ ? DTR_ON : DTR_OFF;
+      buffer[2] = modem_line_value(channel, false);
       *len = 3;
       return true;
     case 4:
       buffer[0] = CMD_W_BR;
       buffer[1] = rgadd + R_C4;
-      buffer[2] = channel->rts_ ? RTS_ON : RTS_OFF;
+      buffer[2] = modem_line_value(channel, true);
       *len = 3;
       return true;
     default:
@@ -609,6 +619,7 @@ void USBUartTypeCH934X::find_modem_pins_(USBUartChannelBase *channel) const {
   const bool is_9344 = this->chiptype_ == CHIP_CH9344L || this->chiptype_ == CHIP_CH9344Q;
   channel->has_rts_ = this->chiptype_ != CHIP_CH348Q || channel->index_ < CH348Q_MODEM_PORTS;
   channel->has_dtr_ = is_9344 ? channel->index_ == 0 : channel->has_rts_;
+  channel->has_rts_cts_ = channel->has_rts_;
   const bool no_dtr = channel->dtr_ && !channel->has_dtr_;
   const bool no_rts = channel->rts_ && !channel->has_rts_;
   if (!no_dtr && !no_rts)
@@ -626,20 +637,12 @@ void USBUartTypeCH934X::take_flow_control_(USBUartChannelBase *channel) {
   if (xon_xoff || (channel->flow_control_ != uart::UART_FLOW_CONTROL_NONE && !pins)) {
     ESP_LOGW(TAG, "Channel %d: no %s on this chip, using no flow control", channel->index_,
              xon_xoff ? "XON/XOFF" : "RTS/CTS pins");
-    channel->flow_control_ = uart::UART_FLOW_CONTROL_NONE;
+    channel->refuse_flow_control_();
   }
   const bool on = channel->flow_control_ == uart::UART_FLOW_CONTROL_RTS_CTS;
-  // A 16C550 drives RTS by itself only while the RTS bit is set
-  if (on && !ch->flow_on_ && !channel->rts_) {
-    channel->rts_ = true;
-    channel->rts_by_flow_ = true;
-  } else if (!on && channel->rts_by_flow_) {
-    channel->rts_ = false;
-    channel->rts_by_flow_ = false;
-  }
   if (on || ch->flow_on_)
     ch->flow_write_ = true;
-  ch->flow_on_ = on;
+  channel->rts_follows_flow_(on);
   if (ch->flow_write_)
     ESP_LOGD(TAG, "FLOW_CTL port %u: RTS/CTS=%s", channel->index_, ONOFF(on));
 }
@@ -903,6 +906,8 @@ void USBUartTypeCH934X::on_connected() {
       }
     }
     channel->destroying_.store(false);
+    channel->cdc_dev_.bulk_interface_number = this->uart_host_dev_.data_interface;
+    channel->cdc_dev_.bulk_interface_class = this->uart_host_dev_.interface_class;
   }
   this->enable_channels();
 }
@@ -915,7 +920,8 @@ void USBUartTypeCH934X::on_disconnected() {
     channel->initialised_.store(false);
     channel->input_started_.store(false);
     channel->destroying_.store(true);
-    static_cast<CH934XChannel *>(channel)->reset_modem_lines_();
+    channel->reset_modem_lines_();
+    static_cast<CH934XChannel *>(channel)->flow_write_ = false;
   }
   if (!this->channels_.empty()) {
     auto *shared = this->channels_[0];
@@ -941,6 +947,10 @@ void USBUartTypeCH934X::on_disconnected() {
     usb_host_endpoint_halt(this->device_handle_, this->uart_host_dev_.ep_cmd_write->bEndpointAddress);
     usb_host_endpoint_flush(this->device_handle_, this->uart_host_dev_.ep_cmd_write->bEndpointAddress);
   }
+
+  // A transfer that ends meanwhile still reads out_ep
+  for (auto *channel : this->channels_)
+    channel->cdc_dev_ = {};
 
   usb_host_interface_release(this->handle_, this->device_handle_, this->uart_host_dev_.data_interface);
 }

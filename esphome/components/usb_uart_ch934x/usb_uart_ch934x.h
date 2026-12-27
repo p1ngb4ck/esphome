@@ -12,6 +12,7 @@ struct Ch934xEps {
   const usb_ep_desc_t *ep_cmd_read{nullptr};
   const usb_ep_desc_t *ep_cmd_write{nullptr};
   uint8_t data_interface{0};
+  uint8_t interface_class{0};
 };
 
 enum CH934xChipType : uint8_t {
@@ -79,23 +80,15 @@ class CH934XChannel final : public USBUartChannelBase {
     // The setup of these chips asserts neither line
     this->dtr_on_connect_ = false;
     this->rts_on_connect_ = false;
+    this->port_number_ = index;
     this->reset_modem_lines_();
   }
   void write_array(const uint8_t *data, size_t len) override;
   uart::UARTFlushResult flush() override;
 
  protected:
-  void reset_modem_lines_() {
-    this->dtr_ = this->dtr_on_connect_;
-    this->rts_ = this->rts_on_connect_;
-    this->rts_by_flow_ = false;
-    this->flow_on_ = false;
-    this->flow_write_ = false;
-  }
-
   USBUartChannelBase *tx_shared_channel_{nullptr};
   uint8_t tx_port_byte_{0};
-  bool flow_on_{false};
   // The chip still has to be told flow_on_
   bool flow_write_{false};
 };

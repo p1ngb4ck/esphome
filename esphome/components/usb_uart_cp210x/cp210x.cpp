@@ -162,6 +162,8 @@ bool USBUartTypeCP210X::config_device_step(uint8_t step, bool ok, const uint8_t 
       const uint32_t version = encode_uint24(response[0], response[1], response[2]);
       ESP_LOGD(TAG, "CP2102N firmware %u.%u.%u", response[0], response[1], response[2]);
       this->no_flow_control_ = version <= CP2102N_LAST_FW_WITHOUT_FLOW_CONTROL;
+      for (auto *channel : this->channels_)
+        channel->has_rts_cts_ = !this->no_flow_control_;
       if (this->no_flow_control_) {
         ESP_LOGW(TAG, "CP2102N firmware 1.0.4 and older cannot do flow control (erratum E104), using none");
       }
@@ -174,6 +176,8 @@ bool USBUartTypeCP210X::config_device_step(uint8_t step, bool ok, const uint8_t 
 
 bool USBUartTypeCP210X::config_step(USBUartChannelBase *channel, uint8_t step, bool reload, bool ok,
                                     const uint8_t *response) {
+  if (this->no_flow_control_ && channel->flow_control_ != uart::UART_FLOW_CONTROL_NONE)
+    channel->refuse_flow_control_();
   if (reload)
     step++;
   const bool xon_xoff = channel->flow_control_ == uart::UART_FLOW_CONTROL_XON_XOFF;

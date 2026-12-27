@@ -310,6 +310,14 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
     this->settings_applied_callback_.add(std::forward<F>(callback));
   }
 
+  /// Main loop: the adapter of this channel is ready (true) or gone (false)
+  template<typename F> void add_on_device_callback(F &&callback) {
+    this->device_callback_.add(std::forward<F>(callback));
+  }
+  bool is_device_ready() const { return this->device_reported_; }
+  /// The identity of that adapter. False without one
+  bool get_device_info(usb_host::UsbDeviceInfo &info) const;
+
   /// Whether the device has the current line settings. Set when a run sends them, and cleared
   /// by load_settings(), a failed run, or a disconnect.
   bool settings_applied() const { return this->settings_applied_; }
@@ -329,9 +337,8 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
                : this->cdc_dev_.bulk_interface_class;
   }
 
-  /// Index of this port among the ports on its interface. Every driver here exposes one
-  /// port per interface; a multiplexed driver would index its channels.
-  uint8_t get_port_number() const { return 0; }
+  /// Index among the ports on its interface: 0, or the channel of a CH934x
+  uint8_t get_port_number() const { return this->port_number_; }
 
   const char *get_interface_description() const {
     return this->interface_description_ != nullptr ? this->interface_description_ : "";
@@ -345,6 +352,12 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   bool get_rts() const { return this->rts_; }
   bool has_dtr() const { return this->has_dtr_; }
   bool has_rts() const { return this->has_rts_; }
+  void set_flow_control(uart::UARTFlowControl flow_control) {
+    this->flow_control_ = flow_control;
+    this->flow_refused_ = uart::UART_FLOW_CONTROL_NONE;
+  }
+  /// RTS/CTS flow control on the adapter plugged in last
+  bool has_rts_cts() const { return this->has_rts_cts_; }
 
  protected:
   // Not directly instantiable; construct a concrete channel type instead.
@@ -360,6 +373,9 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   LineParity line_parity_() const;
   void set_interface_description_(const usb_str_desc_t *desc);
   void clear_interface_description_();
+  void rts_follows_flow_(bool on);
+  void refuse_flow_control_();
+  void reset_modem_lines_();
   // Larger structures first (8+ bytes)
   RingBuffer input_buffer_;
   LockFreeQueue<UsbOutputChunk, USB_OUTPUT_CHUNK_COUNT> output_queue_;
@@ -370,6 +386,7 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   Callback<void()> rx_callback_{};
   std::function<void(bool)> connection_callback_{};
   LazyCallbackManager<void(bool)> settings_applied_callback_;
+  LazyCallbackManager<void(bool)> device_callback_;
   CdcEps cdc_dev_{};
   StringRef debug_prefix_{};
 #ifdef USE_UART_DEBUGGER
@@ -379,7 +396,7 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
 #endif
 #ifdef USE_PACKAGE_MANAGER
   package_manager::IdEntry port_id_{};
-  char port_name_[20]{};
+  char port_name_[24]{};
 #endif
   // 4-byte fields
   uint32_t flush_timeout_ms_{100};
@@ -391,6 +408,7 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   std::atomic<bool> destroying_{false};
   std::atomic<uint8_t> holders_{0};
   const uint8_t index_;
+  uint8_t port_number_{0};
   bool debug_{};
   bool dummy_receiver_{};
   bool claim_notification_ep_{false};
@@ -401,6 +419,10 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   bool rts_on_connect_{true};
   bool has_dtr_{true};
   bool has_rts_{true};
+  bool has_rts_cts_{true};
+  bool flow_on_{false};
+  // Set, but not on the chip plugged in; the next one may have it
+  uart::UARTFlowControl flow_refused_{uart::UART_FLOW_CONTROL_NONE};
   // Flow control turned RTS on, not set_modem_control()
   bool rts_by_flow_{false};
   // Line settings or DTR/RTS changed while the config machine was busy; sent once it is idle
@@ -408,6 +430,8 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
   bool modem_pending_{false};
   bool description_read_{false};
   bool settings_applied_{false};
+  bool init_done_{false};
+  bool device_reported_{false};
 };
 
 // Concrete channel type for CDC-style USB serial devices (2 bulk endpoints per
@@ -588,7 +612,10 @@ class USBUartClient : public usb_host::USBClient {
     if (vid != 0)
       this->add_vendor_match(vid, pid);  // routed here even when its class does not say serial
   }
-  void add_entry_channel(USBUartChannelBase *channel) { this->entries_.back().channels.push_back(channel); }
+  void add_entry_channel(USBUartChannelBase *channel) {
+    channel->has_rts_cts_ = this->entries_.back().type != UartType::CDC_ACM;
+    this->entries_.back().channels.push_back(channel);
+  }
   void register_driver(UartType type, USBUartDriverFactory factory);
   bool retire_driver(UartType type);
 
@@ -603,6 +630,8 @@ class USBUartClient : public usb_host::USBClient {
   bool device_busy_(const usb_host::UsbDevice &dev) const override;
   void on_interface_string(uint8_t interface_number, const usb_str_desc_t *desc) override;
   void read_next_interface_string_();
+  /// Once setup and the read of the interface string are through
+  void report_channel_(USBUartChannelBase *channel);
 
   /// The entry naming this adapter whose channels are free (nullptr: none).
   USBUartEntry *find_entry_(uint16_t vid, uint16_t pid);

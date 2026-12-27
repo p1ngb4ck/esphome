@@ -39,7 +39,7 @@ void SerialProxy::setup() {
 #endif
 #ifdef USE_SERIAL_PROXY_USB_IDENTITY
   if (this->usb_channel_ != nullptr) {
-    this->usb_channel_->get_parent()->add_on_connection_callback(
+    this->usb_channel_->add_on_device_callback(
         [this](bool connected) { this->on_usb_connection_changed_(connected); });
     this->usb_channel_->add_on_settings_applied_callback([this](bool ok) { this->on_usb_settings_applied_(ok); });
   }
@@ -239,6 +239,13 @@ void SerialProxy::configure(api::APIConnection *api_connection, uint32_t baudrat
     this->send_configure_result_(api_connection, SerialProxyResult::SERIAL_PROXY_RESULT_INVALID_ARGUMENT);
     return;
   }
+#ifdef USE_SERIAL_PROXY_USB_IDENTITY
+  if (flow_control && this->usb_channel_ != nullptr && !this->usb_channel_->has_rts_cts()) {
+    ESP_LOGW(TAG, "No RTS/CTS flow control on this USB adapter");
+    this->send_configure_result_(api_connection, SerialProxyResult::SERIAL_PROXY_RESULT_NOT_SUPPORTED);
+    return;
+  }
+#endif
   // The API carries only RTS/CTS, as CRTSCTS does
   const uart::UARTFlowControl uart_flow_control =
       flow_control ? uart::UART_FLOW_CONTROL_RTS_CTS : uart::UART_FLOW_CONTROL_NONE;
@@ -256,6 +263,10 @@ void SerialProxy::configure(api::APIConnection *api_connection, uint32_t baudrat
                    uart_comp->get_data_bits() == data_size && uart_comp->get_parity() == PARITY_MAP[parity] &&
                    uart_comp->get_flow_control() == uart_flow_control;
 #ifdef USE_SERIAL_PROXY_USB_IDENTITY
+  this->flow_requested_ = flow_control;
+  // Replaces a flow control kept for the next chip, too
+  if (this->usb_channel_ != nullptr)
+    this->usb_channel_->set_flow_control(uart_flow_control);
   // The same settings may still be on their way to the device
   if (unchanged && this->configure_acks_pending_ > 0) {
     this->configure_acks_pending_++;
@@ -302,8 +313,11 @@ void SerialProxy::send_configure_result_(api::APIConnection *api_connection, Ser
 
 #ifdef USE_SERIAL_PROXY_USB_IDENTITY
 void SerialProxy::on_usb_settings_applied_(bool ok) {
-  const SerialProxyResult result =
+  SerialProxyResult result =
       ok ? SerialProxyResult::SERIAL_PROXY_RESULT_OK : SerialProxyResult::SERIAL_PROXY_RESULT_ERROR;
+  // Asked for while the chip was still unknown
+  if (ok && this->flow_requested_ && this->parent_->get_flow_control() == uart::UART_FLOW_CONTROL_NONE)
+    result = SerialProxyResult::SERIAL_PROXY_RESULT_NOT_SUPPORTED;
   while (this->configure_acks_pending_ > 0) {
     this->configure_acks_pending_--;
     this->send_configure_result_(this->api_connection_, result);
@@ -478,15 +492,14 @@ void SerialProxy::fill_identity_([[maybe_unused]] IdentityScratch &scratch, api:
   // The define is global, so a hardware UART port in the same config also gets here
   if (this->usb_channel_ != nullptr) {
     msg.source = api::enums::SERIAL_PROXY_IDENTITY_SOURCE_USB;
-    // Covers a removed device, a channel the device has no CDC function for and a failed channel setup
-    auto *client = this->usb_channel_->get_parent();
-    // A device still being set up is not connected yet: its removal would not be reported
-    if (!this->usb_channel_->is_connected() || !client->is_connected()) {
+    // Covers a removed device, a channel the device has no CDC function for, a failed channel setup and a
+    // device still being set up: its removal would not be reported
+    if (!this->usb_channel_->is_device_ready()) {
       return;
     }
     const uint8_t interface_number = this->usb_channel_->get_interface_number();
     msg.flags = api::enums::SERIAL_PROXY_IDENTITY_FLAG_CONNECTED;
-    if (!client->get_device_info(scratch)) {
+    if (!this->usb_channel_->get_device_info(scratch)) {
       msg.flags |= api::enums::SERIAL_PROXY_IDENTITY_FLAG_ERROR;
       return;
     }

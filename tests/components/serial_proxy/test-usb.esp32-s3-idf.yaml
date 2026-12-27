@@ -18,12 +18,20 @@ usb_uart:
     channels:
       - id: usb_serial_channel
         baud_rate: 460800
+  - type: CH348
+    channels:
+      - id: usb_multi_channel
+        baud_rate: 115200
 
 serial_proxy:
   - id: serial_proxy_usb
     uart_id: usb_serial_channel
     name: USB Serial Port
     port_type: USB_SERIAL
+  - id: serial_proxy_multi
+    uart_id: usb_multi_channel
+    name: USB Multi Port
+    port_type: RS232
   - id: serial_proxy_hw
     uart_id: uart_bus
     name: Hardware Serial Port
