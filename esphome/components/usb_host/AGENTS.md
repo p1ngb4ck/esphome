@@ -41,3 +41,8 @@ never enumerate on their own and never take devices by polling. A driver that se
 ## ESP32-P4
 Two controllers: high-speed (UTMI PHY) and full-speed (FS PHY on `fs_pins`). `controllers` / `dual_host` select them;
 `tinyusb` can take the other one. The FS PHY swap (`24_25`) also moves USB-Serial-JTAG.
+`nvs_namespace` (ESP32-P4 only): at setup the NVS key `fs` (i8) in that namespace overrides `fs_pins` per board at run
+time: 0 GPIO24/25, 1 GPIO26/27, 2 no FS host (with `dual_host`: high-speed only, no PHY swap, so USB-Serial-JTAG
+stays on GPIO24/25). Read once at setup; a new value applies from the next start. The flasher writes it before the
+first boot from the board file's `usb_fs_pins` (2 during the install on a board whose install console is USB-JTAG on
+the same pins, the board's value at the end of the install).

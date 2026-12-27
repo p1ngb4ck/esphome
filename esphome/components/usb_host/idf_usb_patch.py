@@ -31,7 +31,7 @@ import hashlib
 
 # Version of the espressif/usb component these anchors were taken from. The download URL
 # and the patches move together; bumping one without the other is a build failure.
-USB_COMPONENT_VERSION = "1.4.1"
+USB_COMPONENT_VERSION = "1.6.1"
 USB_COMPONENT_URL = (
     "https://components-file.espressif.com/components/espressif/usb/"
     f"{USB_COMPONENT_VERSION}/espressif__usb-v{USB_COMPONENT_VERSION}.zip"
@@ -93,6 +93,10 @@ _HCD_HEADER_ANCHOR = """typedef struct {
     void *context;                          /**< Context variable used to associate the port with upper layer object */
     const hcd_fifo_settings_t *fifo_config; /**< Optional pointer to custom FIFO config. If NULL, default configuration is used. */
     int intr_flags;                         /**< Interrupt flags for HCD interrupt */
+    bool fsls_only;                         /**< If set, High-Speed capable USB-OTG peripherals operate as
+                                                 Full/Low-Speed only hosts. The host will not respond to a connected
+                                                 device's High-Speed chirp. Has no effect on Full-Speed only
+                                                 peripherals. */
 } hcd_port_config_t;"""
 
 _HCD_HEADER_REPLACEMENT = """/**
@@ -115,6 +119,10 @@ typedef struct {
     const hcd_fifo_settings_t *fifo_config; /**< Optional pointer to custom FIFO config. If NULL, default configuration is used. */
     hcd_fifo_bias_t fifo_bias;              /**< Bias used when fifo_config is NULL. HCD_FIFO_BIAS_DEFAULT follows Kconfig. */
     int intr_flags;                         /**< Interrupt flags for HCD interrupt */
+    bool fsls_only;                         /**< If set, High-Speed capable USB-OTG peripherals operate as
+                                                 Full/Low-Speed only hosts. The host will not respond to a connected
+                                                 device's High-Speed chirp. Has no effect on Full-Speed only
+                                                 peripherals. */
 } hcd_port_config_t;"""
 
 _HCD_CALC_ANCHOR = """static void  _calculate_fifo_from_bias(port_t *port, const usb_dwc_hal_context_t *hal)
@@ -130,7 +138,17 @@ _HCD_CALC_ANCHOR = """static void  _calculate_fifo_from_bias(port_t *port, const
 
 #elif CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT
     // Prioritize periodic TX FIFO (useful for high throughput periodic endpoints)
-    port->fifo_config.rx_fifo_lines = otg_dfifo_depth / 8 + 2; // 2 extra lines are allocated for status information. See USB-OTG Programming Guide, chapter 2.1.2.1
+
+    // RX FIFO must fit (MPS/4) + 3 status quadlets (packet status + transfer complete + channel halted, GRXSTSP).
+    // Even though the DWC2 Programming Guide ch. 2.1.2.1 specifies only +2, testing showed that 2 lines are not enough.
+    // With D/8 + 2 (130 lines), a device with a 512-byte interrupt-IN EP was accepted but its IN transfers never completed.
+    // No per-channel lines needed in Scatter-Gather DMA mode.
+#ifndef USB_DWC_HAL_RX_FIFO_STATUS_LINES
+    const int rx_fifo_status_lines = 3;
+#else
+    const int rx_fifo_status_lines = USB_DWC_HAL_RX_FIFO_STATUS_LINES;
+#endif
+    port->fifo_config.rx_fifo_lines = otg_dfifo_depth / 8 + rx_fifo_status_lines;
     port->fifo_config.nptx_fifo_lines = otg_dfifo_depth / 16;
     port->fifo_config.ptx_fifo_lines = fifo_size_lines - port->fifo_config.nptx_fifo_lines - port->fifo_config.rx_fifo_lines;
 
@@ -170,12 +188,23 @@ static void  _calculate_fifo_from_bias(port_t *port, const usb_dwc_hal_context_t
         port->fifo_config.rx_fifo_lines = fifo_size_lines - port->fifo_config.ptx_fifo_lines - port->fifo_config.nptx_fifo_lines;
         break;
 
-    case HCD_FIFO_BIAS_PERIODIC_OUT:
+    case HCD_FIFO_BIAS_PERIODIC_OUT: {
         // Prioritize periodic TX FIFO (useful for high throughput periodic endpoints)
-        port->fifo_config.rx_fifo_lines = otg_dfifo_depth / 8 + 2; // 2 extra lines are allocated for status information. See USB-OTG Programming Guide, chapter 2.1.2.1
+
+        // RX FIFO must fit (MPS/4) + 3 status quadlets (packet status + transfer complete + channel halted, GRXSTSP).
+        // Even though the DWC2 Programming Guide ch. 2.1.2.1 specifies only +2, testing showed that 2 lines are not enough.
+        // With D/8 + 2 (130 lines), a device with a 512-byte interrupt-IN EP was accepted but its IN transfers never completed.
+        // No per-channel lines needed in Scatter-Gather DMA mode.
+#ifndef USB_DWC_HAL_RX_FIFO_STATUS_LINES
+        const int rx_fifo_status_lines = 3;
+#else
+        const int rx_fifo_status_lines = USB_DWC_HAL_RX_FIFO_STATUS_LINES;
+#endif
+        port->fifo_config.rx_fifo_lines = otg_dfifo_depth / 8 + rx_fifo_status_lines;
         port->fifo_config.nptx_fifo_lines = otg_dfifo_depth / 16;
         port->fifo_config.ptx_fifo_lines = fifo_size_lines - port->fifo_config.nptx_fifo_lines - port->fifo_config.rx_fifo_lines;
         break;
+    }
 
     default:
         // Balanced configuration (default)
@@ -204,10 +233,12 @@ _HUB_PORT_REPLACEMENT = """                .intr_flags = hub_config->intr_flags,
 
 _HOST_WARN_ANCHOR = """        .intr_flags = config->intr_flags,
         .fifo_config = NULL,
+        .fsls_only = config->fsls_only,
     };"""
 
 _HOST_WARN_REPLACEMENT = """        .intr_flags = config->intr_flags,
         .fifo_config = NULL,
+        .fsls_only = config->fsls_only,
     };
 
     // Per-port FIFO biasing. Unlike fifo_settings_custom this is meaningful with more than
@@ -285,49 +316,17 @@ reset_err:
         break;
     }"""
 
-# The high-speed controller as a full/low-speed host: HCFG.FSLSSupp set before every port
-# reset, so the controller does not answer a device's high-speed chirp. Backported from
-# espressif/usb 1.6.0 (usb_host_config_t.fsls_only), which needs it from an ESP-IDF HAL that
-# neither 5.5 nor 6.1 has; the LL setter it ends in is in both, so it is called directly.
-_FSLS_PUBLIC_ANCHOR = (
-    """    unsigned peripheral_map;      /**< Selects the USB peripheral(s) to use."""
-)
-
-_FSLS_PUBLIC_REPLACEMENT = """    bool fsls_only;               /**< If set, High-Speed capable USB-OTG peripherals operate as Full/Low-Speed only
-                                       hosts. The host will not respond to a connected device's High-Speed chirp.
-                                       Has no effect on Full-Speed only peripherals. */
-    unsigned peripheral_map;      /**< Selects the USB peripheral(s) to use."""
-
-_FSLS_HCD_HEADER_ANCHOR = """    hcd_fifo_bias_t fifo_bias;              /**< Bias used when fifo_config is NULL. HCD_FIFO_BIAS_DEFAULT follows Kconfig. */"""
-
-_FSLS_HCD_HEADER_REPLACEMENT = """    hcd_fifo_bias_t fifo_bias;              /**< Bias used when fifo_config is NULL. HCD_FIFO_BIAS_DEFAULT follows Kconfig. */
-    bool fsls_only;                         /**< Operate a High-Speed capable port as Full/Low-Speed only. */"""
-
-_FSLS_HUB_HEADER_ANCHOR = """    hcd_fifo_bias_t fifo_bias[HCD_NUM_PORTS];       /**< Per-port bias used where fifo_config is NULL. */"""
-
-_FSLS_HUB_HEADER_REPLACEMENT = """    hcd_fifo_bias_t fifo_bias[HCD_NUM_PORTS];       /**< Per-port bias used where fifo_config is NULL. */
-    bool fsls_only;                                 /**< Operate High-Speed root ports as Full/Low-Speed only. */"""
-
-_FSLS_HUB_PORT_ANCHOR = """                .fifo_bias = hub_config->fifo_bias[i],"""
-
-_FSLS_HUB_PORT_REPLACEMENT = """                .fifo_bias = hub_config->fifo_bias[i],
-                .fsls_only = hub_config->fsls_only,"""
-
-_FSLS_HOST_ANCHOR = """        .intr_flags = config->intr_flags,
-        .fifo_config = NULL,
-    };"""
-
-_FSLS_HOST_REPLACEMENT = """        .intr_flags = config->intr_flags,
-        .fifo_config = NULL,
-        .fsls_only = config->fsls_only,
-    };"""
-
-_FSLS_PORT_FIELD_ANCHOR = """    int periph_idx;                                 // Peripheral index of this port. Used for initialization check"""
+_FSLS_PORT_FIELD_ANCHOR ="""    int periph_idx;                                 // Peripheral index of this port. Used for initialization check"""
 
 _FSLS_PORT_FIELD_REPLACEMENT = """    int periph_idx;                                 // Peripheral index of this port. Used for initialization check
     bool fsls_only;                                 // High-Speed capable port held to Full/Low-Speed"""
 
-_FSLS_PORT_INIT_ANCHOR = """    usb_dwc_hal_init(port_obj->hal, port_number);"""
+_FSLS_PORT_INIT_ANCHOR = """    if (port_config->fsls_only) {
+        ESP_LOGE(HCD_DWC_TAG, "FS/LS-only host requires ESP-IDF with USB DWC HAL configuration support");
+        err_ret = ESP_ERR_NOT_SUPPORTED;
+        goto clean_up;
+    }
+    usb_dwc_hal_init(port_obj->hal, port_number);"""
 
 _FSLS_PORT_INIT_REPLACEMENT = """    usb_dwc_hal_init(port_obj->hal, port_number);
     port_obj->fsls_only = port_config->fsls_only && port_obj->hal->constant_config.hsphy_type != 0;"""
@@ -634,6 +633,18 @@ _HALT_ON_ERROR_REPLACEMENT = """        usb_dwc_hal_chan_error_t chan_error = us
         }
         pipe->last_event = pipe_decode_error_event(chan_error);"""
 
+_HALT_NO_BUFFER_ANCHOR = """            ESP_DRAM_LOGD(HCD_DWC_TAG, "Channel error with no buffer executing, ignored");
+            break;"""
+
+_HALT_NO_BUFFER_REPLACEMENT = """            ESP_DRAM_LOGD(HCD_DWC_TAG, "Channel error with no buffer executing, ignored");
+            if (pipe->cs_flags.waiting_halt) {
+                chan_obj->flags.halt_requested = 0;
+                pipe->cs_flags.waiting_halt = 0;
+                pipe->state = HCD_PIPE_STATE_HALTED;
+                *yield |= _internal_pipe_event_notify(pipe, true);
+            }
+            break;"""
+
 _HALT_DONE_ANCHOR = """        // Notify the task waiting for the pipe halt
         *yield |= _internal_pipe_event_notify(pipe, true);"""
 
@@ -744,7 +755,7 @@ _ENUM_PROBE_NEXT_REPLACEMENT = """            } else if (last_stage == ENUM_STAG
             }"""
 
 _ENUM_PROBE_FAIL_ANCHOR = """            default:
-                // Stage is not allowed to failed. Cancel enumeration."""
+                // This stage cannot fail without canceling enumeration."""
 
 _ENUM_PROBE_FAIL_REPLACEMENT = """            case ENUM_STAGE_CHECK_FULL_DEV_DESC:
                 if (p_enum_driver->single_thread.dev_params.addr_probe == 1) {
@@ -753,10 +764,11 @@ _ENUM_PROBE_FAIL_REPLACEMENT = """            case ENUM_STAGE_CHECK_FULL_DEV_DES
                     break;
                 }
                 ESP_LOGE(ENUM_TAG, "%s FAILED", enum_stage_strings[last_stage]);
+                p_enum_driver->single_thread.cancel_reason = ENUM_CANCEL_REASON_ERROR;
                 next_stage = ENUM_STAGE_CANCEL;
                 break;
             default:
-                // Stage is not allowed to failed. Cancel enumeration."""
+                // This stage cannot fail without canceling enumeration."""
 
 _USBH_CLEAR_ADDR_ANCHOR = """esp_err_t usbh_dev_set_desc(usb_device_handle_t dev_hdl, const usb_device_desc_t *device_desc)
 {"""
@@ -1185,6 +1197,49 @@ static bool _unblock_client(client_t *client_obj, bool in_isr)
 }
 """
 
+_ENUM_STATE_PUBLIC_ANCHOR = """esp_err_t usb_host_lib_info(usb_host_lib_info_t *info_ret);"""
+
+_ENUM_STATE_PUBLIC_REPLACEMENT = """esp_err_t usb_host_lib_info(usb_host_lib_info_t *info_ret);
+
+void usb_host_lib_enum_state(uint32_t *events, int *active);"""
+
+_ENUM_STATE_HOST_ANCHOR = """static void enum_event_callback(enum_event_data_t *event_data, void *arg)
+{
+    enum_event_t event = event_data->event;
+"""
+
+_ENUM_STATE_HOST_REPLACEMENT = """static volatile uint32_t s_enum_events = 0;
+static volatile int s_enum_active = 0;
+
+void usb_host_lib_enum_state(uint32_t *events, int *active)
+{
+    *events = s_enum_events;
+    *active = s_enum_active;
+}
+
+static void enum_event_callback(enum_event_data_t *event_data, void *arg)
+{
+    enum_event_t event = event_data->event;
+    s_enum_events++;
+    if (event == ENUM_EVENT_STARTED) {
+        s_enum_active++;
+    } else if ((event == ENUM_EVENT_COMPLETED || event == ENUM_EVENT_CANCELED) && s_enum_active > 0) {
+        s_enum_active--;
+    }
+"""
+
+_USBH_UNINSTALL_ANCHOR = """    assert(p_usbh_obj == usbh_obj);
+    p_usbh_obj = NULL;
+"""
+
+_USBH_UNINSTALL_REPLACEMENT = """    assert(p_usbh_obj == usbh_obj);
+    p_usbh_obj = NULL;
+    for (int i = 0; i < SOC_USB_OTG_PERIPH_NUM; i++) {
+        s_channel_port[i] = NULL;
+        s_channels_committed[i] = 0;
+    }
+"""
+
 
 _CMAKE_PHY_ANCHOR = """        # Get path to usb component inside esp-idf
         idf_component_get_property(esp_idf_usb_dir usb COMPONENT_OVERRIDEN_DIR)
@@ -1194,7 +1249,7 @@ _CMAKE_PHY_ANCHOR = """        # Get path to usb component inside esp-idf
 
 _CMAKE_PHY_REPLACEMENT = """        # Get path to usb component inside esp-idf
         idf_component_get_property(esp_idf_usb_dir usb COMPONENT_OVERRIDEN_DIR)
-        if(NOT esp_idf_usb_dir OR NOT EXISTS "${esp_idf_usb_dir}/usb_phy.c")
+        if(NOT esp_idf_usb_dir)
             set(esp_idf_usb_dir "${IDF_PATH}/components/usb")
         endif()"""
 
@@ -1213,11 +1268,6 @@ PATCHES = (
     ("src/hub.c", _HUB_PORT_ANCHOR, _HUB_PORT_REPLACEMENT),
     ("src/hub.c", _HUB_RESET_ERR_ANCHOR, _HUB_RESET_ERR_REPLACEMENT),
     ("src/usb_host.c", _HOST_WARN_ANCHOR, _HOST_WARN_REPLACEMENT),
-    ("include/usb/usb_host.h", _FSLS_PUBLIC_ANCHOR, _FSLS_PUBLIC_REPLACEMENT),
-    ("private_include/hcd.h", _FSLS_HCD_HEADER_ANCHOR, _FSLS_HCD_HEADER_REPLACEMENT),
-    ("private_include/hub.h", _FSLS_HUB_HEADER_ANCHOR, _FSLS_HUB_HEADER_REPLACEMENT),
-    ("src/hub.c", _FSLS_HUB_PORT_ANCHOR, _FSLS_HUB_PORT_REPLACEMENT),
-    ("src/usb_host.c", _FSLS_HOST_ANCHOR, _FSLS_HOST_REPLACEMENT),
     ("src/hcd_dwc.c", _FSLS_PORT_FIELD_ANCHOR, _FSLS_PORT_FIELD_REPLACEMENT),
     ("src/hcd_dwc.c", _FSLS_PORT_INIT_ANCHOR, _FSLS_PORT_INIT_REPLACEMENT),
     ("src/hcd_dwc.c", _FSLS_RESET_ANCHOR, _FSLS_RESET_REPLACEMENT),
@@ -1239,6 +1289,7 @@ PATCHES = (
     ("src/ext_hub.c", _HUB_REQUEST_ANCHOR, _HUB_REQUEST_REPLACEMENT),
     ("src/ext_hub.c", _HUB_STATUS_CHANGE_ANCHOR, _HUB_STATUS_CHANGE_REPLACEMENT),
     ("src/hcd_dwc.c", _HALT_ON_ERROR_ANCHOR, _HALT_ON_ERROR_REPLACEMENT),
+    ("src/hcd_dwc.c", _HALT_NO_BUFFER_ANCHOR, _HALT_NO_BUFFER_REPLACEMENT),
     ("src/hcd_dwc.c", _HALT_DONE_ANCHOR, _HALT_DONE_REPLACEMENT),
     ("src/ext_port.c", _PORT_POWER_FIRST_ANCHOR, _PORT_POWER_FIRST_REPLACEMENT),
     ("src/ext_port.c", _PORT_POWER_FIRST_LOOP_ANCHOR, _PORT_POWER_FIRST_LOOP_REPLACEMENT),
@@ -1275,6 +1326,9 @@ PATCHES = (
     ("include/usb/usb_host.h", _WAKE_INCLUDE_ANCHOR, _WAKE_INCLUDE_REPLACEMENT),
     ("include/usb/usb_host.h", _WAKE_PUBLIC_ANCHOR, _WAKE_PUBLIC_REPLACEMENT),
     ("src/usb_host.c", _WAKE_PRIVATE_ANCHOR, _WAKE_PRIVATE_REPLACEMENT),
+    ("src/usbh.c", _USBH_UNINSTALL_ANCHOR, _USBH_UNINSTALL_REPLACEMENT),
+    ("include/usb/usb_host.h", _ENUM_STATE_PUBLIC_ANCHOR, _ENUM_STATE_PUBLIC_REPLACEMENT),
+    ("src/usb_host.c", _ENUM_STATE_HOST_ANCHOR, _ENUM_STATE_HOST_REPLACEMENT),
 )
 
 # Identifies an existing patched copy. It has to change whenever anything about that copy

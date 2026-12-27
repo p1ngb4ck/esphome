@@ -3,13 +3,22 @@
     defined(USE_ESP32_VARIANT_ESP32S31) || defined(USE_ESP32_VARIANT_ESP32H4)
 #include "usb_host.h"
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #if defined(USE_ESP32_VARIANT_ESP32P4)
 #include "driver/gpio.h"
 #include "hal/usb_wrap_ll.h"
+#endif
+#ifdef USE_USB_HOST_NVS_FS_PINS
+#include <nvs.h>
+#ifdef USE_PREFERENCES_BACKUP
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
 #endif
 
 namespace esphome::usb_host {
@@ -22,6 +31,9 @@ static constexpr uint32_t MODE_SWITCH_SETTLE_MS = 5000;
 static constexpr uint32_t MODE_SWITCH_RETRY_MS = 15000;
 // A bulk step the device does not complete is cancelled after this long.
 static constexpr uint32_t MODE_SWITCH_STEP_TIMEOUT_MS = 5000;
+static constexpr uint32_t BOOT_SETTLE_TIMER_ID = 0x100;
+static constexpr uint32_t BOOT_SETTLE_STEP_MS = 1000;
+static constexpr uint8_t BOOT_SETTLE_QUIET_STEPS = 3;
 
 static USBHost *&usb_host_ref() {
   static USBHost *instance = nullptr;
@@ -30,8 +42,45 @@ static USBHost *&usb_host_ref() {
 
 USBHost *get_usb_host() { return usb_host_ref(); }
 
+#ifdef USE_USB_HOST_NVS_FS_PINS
+static constexpr int8_t NVS_FS_PINS_NONE = 2;
+#ifdef USE_PREFERENCES_BACKUP
+static constexpr const char *const NVS_FS_KEYS[] = {"fs", "board"};
+static preferences::NvsSlots nvs_usb_host{
+    .name = "usb_host", .keys = NVS_FS_KEYS, .key_count = 2, .u32_key = nullptr, .written = nullptr};
+#endif
+
+void USBHost::set_nvs_namespace(const char *ns) {
+  this->nvs_namespace_ = ns;
+#ifdef USE_PREFERENCES_BACKUP
+  preferences::nvs_slots_add(&nvs_usb_host, ns, this);
+#endif
+}
+
+void USBHost::apply_nvs_fs_pins_() {
+  nvs_handle_t handle;
+  if (this->nvs_namespace_ == nullptr || nvs_open(this->nvs_namespace_, NVS_READONLY, &handle) != ESP_OK)
+    return;
+  int8_t fs = -1;
+  const esp_err_t err = nvs_get_i8(handle, "fs", &fs);
+  nvs_close(handle);
+  if (err != ESP_OK)
+    return;
+  if (fs == 0 || fs == 1) {
+    this->fs_phy_index_ = fs;
+  } else if (fs == NVS_FS_PINS_NONE && this->peripheral_map_ == 0b11) {
+    this->peripheral_map_ = 0b01;
+    this->fs_phy_index_ = 1;
+    ESP_LOGI(TAG, "USB FS controller off (board value)");
+  }
+}
+#endif
+
 void USBHost::setup() {
   this->load_mode_switch_state_();
+#ifdef USE_USB_HOST_NVS_FS_PINS
+  this->apply_nvs_fs_pins_();
+#endif
 #if defined(USE_ESP32_VARIANT_ESP32P4)
   // The full-speed OTG controller shares two internal FSLS PHYs with USB-Serial-JTAG. Out of
   // reset the controller gets PHY 1 (GPIO26/27) and USB-Serial-JTAG gets PHY 0 (GPIO24/25).
@@ -79,8 +128,10 @@ void USBHost::setup() {
   if (usb_host_install(&config) != ESP_OK) {
     this->status_set_error(LOG_STR("usb_host_install failed"));
     this->mark_failed();
+    this->boot_settled_ = true;
     return;
   }
+  this->installed_ = true;
   // The routing client: it opens every new device to read its descriptors, and its events
   // are handled from loop(), so it needs no task of its own.
   usb_host_client_config_t client_config{
@@ -90,6 +141,7 @@ void USBHost::setup() {
   if (usb_host_client_register(&client_config, &this->client_handle_) != ESP_OK) {
     this->status_set_error(LOG_STR("Routing client register failed"));
     this->mark_failed();
+    this->boot_settled_ = true;
     return;
   }
 #ifdef USE_USB_HOST_SHARED_TASK
@@ -98,11 +150,33 @@ void USBHost::setup() {
   if (this->client_task_ == nullptr) {
     this->status_set_error(LOG_STR("USB task create failed"));
     this->mark_failed();
+    this->boot_settled_ = true;
     return;
   }
   usb_host_client_set_wake_task(this->client_task_);
 #endif
   usb_host_ref() = this;
+  this->boot_settle_step_();
+}
+
+void USBHost::boot_settle_step_() {
+#ifdef USE_USB_HOST_CHANNEL_BUDGET
+  uint32_t enum_events = 0;
+  int enum_active = 0;
+  usb_host_lib_enum_state(&enum_events, &enum_active);
+  if (enum_active > 0 || enum_events != this->boot_enum_events_) {
+    this->boot_enum_events_ = enum_events;
+    this->boot_settle_steps_ = 0;
+  }
+#endif
+  if (this->boot_settle_steps_ >= BOOT_SETTLE_QUIET_STEPS) {
+    this->boot_settled_ = true;
+    this->boot_settled_callback_.call();
+    return;
+  }
+  if (App.is_setup_complete())
+    this->boot_settle_steps_++;
+  this->set_timeout(BOOT_SETTLE_TIMER_ID, BOOT_SETTLE_STEP_MS, [this]() { this->boot_settle_step_(); });
 }
 
 #ifdef USE_USB_HOST_SHARED_TASK
@@ -111,6 +185,8 @@ void USBHost::client_task_fn(void *arg) { static_cast<USBHost *>(arg)->client_ta
 void USBHost::client_task_loop_() {
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (this->task_stop_.load(std::memory_order_acquire))
+      break;
     for (auto &slot : this->active_) {
       USBClient *client = slot.load(std::memory_order_acquire);
       if (client == nullptr)
@@ -128,6 +204,8 @@ void USBHost::client_task_loop_() {
       client->enable_loop_soon_any_context();
     }
   }
+  while (true)
+    vTaskSuspend(nullptr);
 }
 
 bool USBHost::attach_client(USBClient *client) {
@@ -169,6 +247,105 @@ void USBHost::loop() {
   }
 }
 
+bool USBHost::clients_left_() const {
+  if (!this->clients_.empty())
+    return true;
+  for (const auto &dev : this->devices_) {
+    if (!dev.bound.empty() || !dev.leaving.empty())
+      return true;
+  }
+#ifdef USE_USB_HOST_SHARED_TASK
+  for (const auto &slot : this->active_) {
+    if (slot.load(std::memory_order_acquire) != nullptr)
+      return true;
+  }
+#endif
+  return false;
+}
+
+bool USBHost::teardown() {
+  if (registration_hook == nullptr || this->rebooting_ || this->stop_ == StopStep::DONE)
+    return true;
+  if (this->stop_ < StopStep::DEVICES) {
+    if (this->clients_left_()) {
+      if (this->stop_ == StopStep::NONE)
+        ESP_LOGW(TAG, "Stop waits: a driver is still registered");
+      this->stop_ = StopStep::CLIENTS;
+      this->loop();
+      return false;
+    }
+    if (usb_host_ref() == this)
+      usb_host_ref() = nullptr;
+    for (auto &dev : this->devices_) {
+      if (dev.switch_xfer == nullptr || dev.mode_switch == nullptr || dev.mode_switch->messages.empty())
+        continue;
+      const uint8_t ep = dev.switch_xfer->bEndpointAddress;
+      if (usb_host_endpoint_halt(dev.handle, ep) == ESP_OK)
+        usb_host_endpoint_flush(dev.handle, ep);
+    }
+    this->stop_ = StopStep::DEVICES;
+  }
+  uint32_t event_flags = 0;
+  if (this->installed_) {
+    usb_host_lib_handle_events(0, &event_flags);
+    if (this->client_handle_ != nullptr)
+      usb_host_client_handle_events(this->client_handle_, 0);
+  }
+  if (this->stop_ == StopStep::DEVICES) {
+    for (auto it = this->devices_.begin(); it != this->devices_.end();) {
+      if (it->switch_xfer == nullptr) {
+        if (it->switch_intf != 0xFF &&
+            usb_host_interface_release(this->client_handle_, it->handle, it->switch_intf) == ESP_OK)
+          it->switch_intf = 0xFF;
+        if (it->switch_intf == 0xFF && usb_host_device_close(this->client_handle_, it->handle) == ESP_OK) {
+          it = this->devices_.erase(it);
+          continue;
+        }
+      }
+      ++it;
+    }
+    if (!this->devices_.empty())
+      return false;
+    std::vector<RoutedDevice>().swap(this->devices_);
+    if (this->client_handle_ != nullptr) {
+      if (usb_host_client_deregister(this->client_handle_) != ESP_OK)
+        return false;
+      this->client_handle_ = nullptr;
+    }
+    this->stop_ = StopStep::TASK;
+  }
+  if (this->stop_ == StopStep::TASK) {
+#ifdef USE_USB_HOST_SHARED_TASK
+    if (this->client_task_ != nullptr) {
+      if (!this->task_stop_.exchange(true, std::memory_order_acq_rel)) {
+        usb_host_client_set_wake_task(nullptr);
+        xTaskNotifyGive(this->client_task_);
+      }
+      if (eTaskGetState(this->client_task_) != eSuspended)
+        return false;
+      vTaskDelete(this->client_task_);
+      this->client_task_ = nullptr;
+    }
+#endif
+    this->stop_ = this->installed_ ? StopStep::FREE : StopStep::DONE;
+  }
+  if (this->stop_ == StopStep::FREE_WAIT) {
+    if ((event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) == 0)
+      return false;
+    this->stop_ = StopStep::FREE;
+  }
+  if (this->stop_ == StopStep::FREE) {
+    const esp_err_t err = usb_host_device_free_all();
+    if (err == ESP_ERR_NOT_FINISHED)
+      this->stop_ = StopStep::FREE_WAIT;
+    if (err != ESP_OK || usb_host_uninstall() != ESP_OK)
+      return false;
+    this->installed_ = false;
+    this->stop_ = StopStep::DONE;
+  }
+  return this->stop_ == StopStep::DONE;
+}
+
 // -- Routing -------------------------------------------------------------------
 
 void USBHost::register_client(USBClient *client) {
@@ -177,9 +354,72 @@ void USBHost::register_client(USBClient *client) {
   this->reroute_ = true;
 }
 
+void USBHost::forget_declined(USBClient *client) {
+  for (auto &dev : this->devices_)
+    std::erase(dev.declined, client);
+  this->reroute_ = true;
+}
+
+bool USBHost::retire_client(USBClient *client) {
+  std::erase(this->clients_, client);
+  bool held = false;
+  for (auto &dev : this->devices_) {
+    if (std::find(dev.bound.begin(), dev.bound.end(), client) == dev.bound.end())
+      continue;
+    held = true;
+    if (client->state_ == USB_CLIENT_OPEN) {
+      client->state_ = USB_CLIENT_INIT;
+      client->device_addr_ = -1;
+      client->routed_interfaces_ = 0;
+      this->client_released(client, dev.addr);
+      return false;
+    }
+    if (!dev.retiring) {
+      dev.retiring = true;
+      dev.taking_ms = millis();
+      dev.leaving.clear();
+      const bool alone = dev.bound.size() == 1;
+      const uint32_t own = client->routed_interfaces_;
+      uint8_t interface = 0;
+      int offset = 0;
+      const auto *next = reinterpret_cast<const usb_standard_desc_t *>(dev.config);
+      while ((next = usb_parse_next_descriptor(next, dev.config->wTotalLength, &offset)) != nullptr) {
+        if (next->bDescriptorType == USB_W_VALUE_DT_INTERFACE) {
+          interface = reinterpret_cast<const usb_intf_desc_t *>(next)->bInterfaceNumber;
+        } else if (next->bDescriptorType == USB_W_VALUE_DT_ENDPOINT &&
+                   (alone || (interface < 32 && (own & (1u << interface)) != 0))) {
+          const uint8_t ep = reinterpret_cast<const usb_ep_desc_t *>(next)->bEndpointAddress;
+          if (usb_host_endpoint_halt(dev.handle, ep) == ESP_OK)
+            usb_host_endpoint_flush(dev.handle, ep);
+        }
+      }
+    }
+    if (std::find(dev.leaving.begin(), dev.leaving.end(), client) != dev.leaving.end())
+      continue;
+    if (client->trq_in_use_.load(std::memory_order_acquire) != 0)
+      continue;
+    UsbEvent *event = client->event_pool.allocate();
+    if (event == nullptr)
+      continue;
+    event->type = EVENT_DEVICE_GONE;
+    event->data.device_gone.handle = dev.handle;
+    client->event_queue.push(event);
+    client->enable_loop_soon_any_context();
+    dev.leaving.push_back(client);
+  }
+  if (!held) {
+    for (auto &dev : this->devices_)
+      dev.retiring = false;
+    this->reroute_ = true;
+  }
+  return !held;
+}
+
 // Main loop: called from usb_host_client_handle_events() in loop().
 void USBHost::host_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
   auto *host = static_cast<USBHost *>(arg);
+  if (host->stop_ >= StopStep::DEVICES)
+    return;
   switch (event_msg->event) {
     case USB_HOST_CLIENT_EVENT_NEW_DEV:
       host->device_new_(event_msg->new_dev.address);
@@ -211,6 +451,7 @@ void USBHost::device_new_(uint8_t addr) {
   this->devices_.push_back(std::move(dev));
   if (!this->start_mode_switch_(this->devices_.back()))
     this->route_(this->devices_.back());
+  this->boot_settle_steps_ = 0;
   this->devices_callback_.call();
 }
 
@@ -230,6 +471,7 @@ void USBHost::forget_device_(usb_device_handle_t handle) {
       usb_host_interface_release(this->client_handle_, it->handle, it->switch_intf);
     usb_host_device_close(this->client_handle_, it->handle);
     this->devices_.erase(it);
+    this->boot_settle_steps_ = 0;
     this->devices_callback_.call();
     return;
   }
@@ -259,6 +501,85 @@ void USBHost::load_mode_switch_state_() {
     return;
   for (size_t i = 0; i < this->mode_switches_.size() && i < 32; i++)
     this->mode_switches_[i].enabled = (disabled & (1u << i)) == 0;
+}
+
+static bool parse_hex_bytes(const char *&p, std::vector<uint8_t> &out) {
+  out.clear();
+  while (std::isxdigit(static_cast<unsigned char>(p[0])) && std::isxdigit(static_cast<unsigned char>(p[1]))) {
+    const char pair[3] = {p[0], p[1], '\0'};
+    out.push_back(static_cast<uint8_t>(std::strtoul(pair, nullptr, 16)));
+    p += 2;
+  }
+  return !std::isxdigit(static_cast<unsigned char>(*p));
+}
+
+void USBHost::set_mode_switches(const char *text) {
+  for (const auto &dev : this->devices_) {
+    if (dev.mode_switch != nullptr) {
+      this->mode_switches_pending_ = text;
+      return;
+    }
+  }
+  this->mode_switches_pending_ = nullptr;
+  this->mode_switches_.clear();
+  const char *p = text;
+  while (*p != '\0') {
+    char *e = nullptr;
+    const uint32_t vid = std::strtoul(p, &e, 16);
+    if (e == p || *e != ':')
+      break;
+    const char *q = e + 1;
+    const uint32_t pid = std::strtoul(q, &e, 16);
+    if (e == q || *e != ':' || (e[1] != 'b' && e[1] != 'c') || e[2] != ':')
+      break;
+    const char kind = e[1];
+    p = e + 3;
+    if (kind == 'b') {
+      if ((*p != '0' && *p != '1') || p[1] != ':')
+        break;
+      const bool need_response = *p == '1';
+      p += 2;
+      std::vector<std::vector<uint8_t>> messages;
+      while (messages.size() < 3) {
+        std::vector<uint8_t> message;
+        if (!parse_hex_bytes(p, message) || message.empty())
+          break;
+        messages.push_back(std::move(message));
+        if (*p != '/')
+          break;
+        p++;
+      }
+      if (messages.empty())
+        break;
+      this->add_mode_switch_bulk(vid, pid, std::move(messages), need_response);
+    } else {
+      uint32_t fields[4];
+      bool ok = true;
+      for (auto &field : fields) {
+        const char *s = p;
+        field = std::strtoul(s, &e, 16);
+        if (e == s || *e != ':') {
+          ok = false;
+          break;
+        }
+        p = e + 1;
+      }
+      std::vector<uint8_t> data;
+      if (!ok || !parse_hex_bytes(p, data))
+        break;
+      this->add_mode_switch_control(vid, pid, fields[0], fields[1], fields[2], fields[3], std::move(data));
+    }
+    if (*p != ',')
+      break;
+    p++;
+  }
+  if (!this->is_ready())
+    return;
+  this->load_mode_switch_state_();
+  for (auto &dev : this->devices_) {
+    if (dev.bound.empty() && dev.taken_by == nullptr && !dev.gone && dev.switched_ms == 0)
+      this->start_mode_switch_(dev);
+  }
 }
 
 void USBHost::set_mode_switch_enabled(uint16_t vid, uint16_t pid, bool enabled) {
@@ -424,6 +745,8 @@ void USBHost::switch_cb(usb_transfer_t *xfer) {
     return;
   dev->switch_xfer = nullptr;
   host->cancel_timeout(dev->addr);
+  if (host->stop_ >= StopStep::DEVICES)
+    return;
   const ModeSwitch &ms = *dev->mode_switch;
   const size_t steps = ms.messages.empty() ? 1 : ms.messages.size() * (ms.need_response ? 2 : 1);
   // A control switch usually ends with the device dropping off the bus, which is success.
@@ -441,18 +764,20 @@ void USBHost::finish_mode_switch_(usb_device_handle_t handle) {
     return;
   if (dev->gone) {
     this->forget_device_(handle);
-    return;
+  } else {
+    if (dev->switch_intf != 0xFF) {
+      usb_host_interface_release(this->client_handle_, dev->handle, dev->switch_intf);
+      dev->switch_intf = 0xFF;
+    }
+    dev->mode_switch = nullptr;
+    dev->switched_ms = millis();
+    if (dev->switched_ms == 0)
+      dev->switched_ms = 1;
+    // Still here once it had time to leave: route it as it is.
+    this->set_timeout(MODE_SWITCH_SETTLE_MS, [this]() { this->reroute_ = true; });
   }
-  if (dev->switch_intf != 0xFF) {
-    usb_host_interface_release(this->client_handle_, dev->handle, dev->switch_intf);
-    dev->switch_intf = 0xFF;
-  }
-  dev->mode_switch = nullptr;
-  dev->switched_ms = millis();
-  if (dev->switched_ms == 0)
-    dev->switched_ms = 1;
-  // Still here once it had time to leave: route it as it is.
-  this->set_timeout(MODE_SWITCH_SETTLE_MS, [this]() { this->reroute_ = true; });
+  if (this->mode_switches_pending_ != nullptr)
+    this->set_mode_switches(this->mode_switches_pending_);
 }
 
 void USBHost::client_released(USBClient *client, int addr) {
@@ -848,11 +1173,9 @@ void USBHost::isoc_cb(usb_transfer_t *xfer) {
         // device object leaks for the life of the process.
         usb_device_handle_t device_handle = stream_device_handle_(*stream, client);
         if (device_handle != nullptr) {
-          get_usb_host()->stream_release(*stream, client, client->handle_, device_handle);
+          get_usb_host()->stream_reset_alt(*stream, client);
         }
-        stream->open_state.store(IsocOpenState::CLOSED, std::memory_order_release);
-        client->enable_loop();  // closed: an owner waiting to open it again runs now (main loop)
-        ESP_LOGD(TAG, "stream_close deferred: ep=0x%02X", stream->ep_addr);
+        get_usb_host()->stream_finish_close(*stream, client);
       });
     }
   };
@@ -979,6 +1302,13 @@ void USBHost::stream_release(IsocStream &stream, USBClient *cb, usb_host_client_
                              usb_device_handle_t device_handle) {
   if (!stream.owns_interface)
     return;
+  this->stream_reset_alt(stream, cb);
+  this->do_release_interface(client_handle, device_handle, stream.interface_num);
+}
+
+void USBHost::stream_reset_alt(IsocStream &stream, USBClient *cb) {
+  if (!stream.owns_interface)
+    return;
   // Only the owner may touch the alt-setting: a feedback stream shares its interface with
   // the data stream, and resetting it here would tear that one down.
   if (stream.alt_setting != 0) {
@@ -993,7 +1323,22 @@ void USBHost::stream_release(IsocStream &stream, USBClient *cb, usb_host_client_
       cb->set_interface(stream.interface_num, 0, done);
     }
   }
-  this->do_release_interface(client_handle, device_handle, stream.interface_num);
+}
+
+void USBHost::stream_finish_close(IsocStream &stream, USBClient *client) {
+  usb_device_handle_t device_handle = stream_device_handle_(stream, client);
+  if (stream.owns_interface && device_handle != nullptr) {
+    esp_err_t err = usb_host_interface_release(client->handle_, device_handle, stream.interface_num);
+    if (err == ESP_ERR_INVALID_STATE) {
+      this->defer([this, &stream, client]() { this->stream_finish_close(stream, client); });
+      return;
+    }
+    if (err != ESP_OK)
+      ESP_LOGE(TAG, "release_interface %u failed: %s", stream.interface_num, esp_err_to_name(err));
+  }
+  stream.open_state.store(IsocOpenState::CLOSED, std::memory_order_release);
+  client->enable_loop();
+  ESP_LOGD(TAG, "stream_close deferred: ep=0x%02X", stream.ep_addr);
 }
 
 bool USBHost::stream_open(IsocStream &stream, USBClient *cb, usb_host_client_handle_t client_handle,

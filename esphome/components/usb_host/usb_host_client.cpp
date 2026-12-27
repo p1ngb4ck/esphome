@@ -386,7 +386,8 @@ bool USBClient::unopened_devices_() const {
 void USBClient::release_if_idle_() {
   if (!this->registered_ || this->release_.load(std::memory_order_acquire) != RELEASE_NONE)
     return;
-  if (this->state_ != USB_CLIENT_INIT || !this->devices_.empty() || !this->dead_devices_.empty() || this->starting_())
+  if (this->state_ != USB_CLIENT_INIT || !this->devices_.empty() || !this->dead_devices_.empty() || this->starting_() ||
+      this->trq_in_use_.load(std::memory_order_acquire) != 0)
     return;
   this->host_->release_client(this);
 }
@@ -750,8 +751,14 @@ MatchTier USBClient::match_all_(const RoutedDevice &dev, uint32_t &interfaces) c
   if constexpr (USB_WHITELIST_USED) {
     if (this->has_id_filter_()) {
       // Named (whitelist): this device and no other, whatever its class says.
-      if ((this->vid_ != 0 && dev.desc->idVendor != this->vid_) || (this->pid_ != 0 && dev.desc->idProduct != this->pid_))
+      uint32_t named = 0;
+      if (this->whitelist_count_ != 0) {
+        if (!this->whitelisted_(dev.desc, named))
+          return MatchTier::NONE;
+      } else if ((this->vid_ != 0 && dev.desc->idVendor != this->vid_) ||
+                 (this->pid_ != 0 && dev.desc->idProduct != this->pid_)) {
         return MatchTier::NONE;
+      }
       if (dev.strings_known && this->manufacturer_filter_ != nullptr &&
           !descriptor_string_equals(dev.info.str_desc_manufacturer, this->manufacturer_filter_))
         return MatchTier::NONE;
@@ -760,6 +767,10 @@ MatchTier USBClient::match_all_(const RoutedDevice &dev, uint32_t &interfaces) c
         return MatchTier::NONE;
       // Its own interfaces where its tables say which those are, so two drivers named to one
       // composite device (sound card with buttons) each get theirs; the whole device otherwise.
+      if (named != 0 && named != UINT32_MAX) {
+        interfaces = named & all;
+        return interfaces != 0 ? MatchTier::NAMED : MatchTier::NONE;
+      }
       interfaces = (by_class | by_vendor) != 0 ? (by_class | by_vendor) : all;
       return MatchTier::NAMED;
     }
@@ -806,6 +817,35 @@ void USBClient::bind_(uint8_t addr, uint32_t interfaces) {
   this->routed_interfaces_ = interfaces;
   this->state_ = USB_CLIENT_OPEN;
   this->enable_loop();
+}
+
+bool USBClient::teardown() {
+  if (registration_hook == nullptr || this->host_ == nullptr)
+    return true;
+  this->process_usb_events_();
+  if (!this->host_->retire_client(this))
+    return false;
+  this->host_->forget_declined(this);
+#ifdef USE_USB_HOST_SHARED_TASK
+  if (!this->registered_)
+    return true;
+  this->release_if_idle_();
+  const uint8_t release = this->release_.load(std::memory_order_acquire);
+  if (release == RELEASE_FAILED)
+    this->release_.store(RELEASE_NONE, std::memory_order_release);
+  if (release != RELEASE_DONE)
+    return false;
+  this->registered_ = false;
+  this->release_.store(RELEASE_NONE, std::memory_order_release);
+#else
+  if (this->usb_task_handle_ != nullptr) {
+    vTaskDelete(this->usb_task_handle_);
+    this->usb_task_handle_ = nullptr;
+    usb_host_client_deregister(this->handle_);
+    this->handle_ = nullptr;
+  }
+#endif
+  return true;
 }
 
 void USBClient::on_removed(usb_device_handle_t handle) {
@@ -1207,11 +1247,30 @@ bool USBClient::open_device_(UsbDevice &dev) {
 
 void USBClient::close_device(UsbDevice &dev) { this->drop_device_(&dev); }
 
+void USBClient::close_handle_(UsbDevice &dev) {
+  if (dev.handle == nullptr)
+    return;
+  const esp_err_t err = usb_host_device_close(this->handle_, dev.handle);
+  if (err != ESP_OK)
+    ESP_LOGE(TAG, "Device %d close failed: %s", dev.addr, esp_err_to_name(err));
+  dev.handle = nullptr;
+}
+
 // Main loop: the let-go devices whose transfers are all back - their buffers, the driver's context, the record.
 bool USBClient::reap_devices_() {
   bool any = false;
   for (size_t i = 0; i < this->dead_devices_.size();) {
     UsbDevice *dev = this->dead_devices_[i].get();
+    if (dev->handle != nullptr) {
+      if (this->device_close_pending_(*dev)) {
+        i++;
+        continue;
+      }
+      this->close_handle_(*dev);
+      if (dev->addr >= 0)
+        this->host_->client_released(this, dev->addr);
+      any = true;
+    }
     if (dev->in_use.load(std::memory_order_acquire) != 0 || this->device_busy_(*dev)) {
       i++;
       continue;
@@ -1238,13 +1297,10 @@ void USBClient::drop_device_(UsbDevice *dev) {
     dev->opened = false;
     this->on_device_disconnected(*dev);
   }
-  if (dev->handle != nullptr) {
-    const esp_err_t err = usb_host_device_close(this->handle_, dev->handle);
-    if (err != ESP_OK)
-      ESP_LOGE(TAG, "Device %d close failed: %s", dev->addr, esp_err_to_name(err));
-    dev->handle = nullptr;  // a stream still draining sees the device closed (stream_device_handle_)
-  }
-  const int addr = dev->addr;
+  const bool hold = dev->handle != nullptr && this->device_close_pending_(*dev);
+  if (!hold)
+    this->close_handle_(*dev);
+  const int addr = hold ? -1 : dev->addr;
   // Its memory waits until no transfer of it is out (a flushed transfer still completes on the USB task):
   // the last one coming back wakes the loop, reap_devices_() frees it.
   dev->dead = true;
