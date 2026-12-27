@@ -76,16 +76,18 @@ class CH934XChannel final : public USBUartChannelBase {
   static constexpr size_t TX_MAX_DATA = UsbOutputChunk::MAX_CHUNK_SIZE - TX_HEADER_SIZE;
 
   CH934XChannel(uint8_t index, uint16_t buffer_size) : USBUartChannelBase(index, buffer_size) {
+    // The setup of these chips asserts neither line
+    this->dtr_on_connect_ = false;
+    this->rts_on_connect_ = false;
     this->reset_modem_lines_();
   }
   void write_array(const uint8_t *data, size_t len) override;
   uart::UARTFlushResult flush() override;
 
  protected:
-  // The setup of these chips asserts neither line
   void reset_modem_lines_() {
-    this->dtr_ = false;
-    this->rts_ = false;
+    this->dtr_ = this->dtr_on_connect_;
+    this->rts_ = this->rts_on_connect_;
     this->rts_by_flow_ = false;
     this->flow_on_ = false;
     this->flow_write_ = false;

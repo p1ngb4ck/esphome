@@ -27,7 +27,7 @@ static constexpr uint8_t R_MOD = 0x97;
 static constexpr uint8_t MODE_FLOW = 0x03;
 static constexpr uint8_t SETUP_WRITES_CH9344 = 3;
 static constexpr uint8_t SETUP_WRITES_CH348 = 2;
-static constexpr uint8_t FLOW_WRITES = 3;
+static constexpr uint8_t FLOW_WRITES = 2;
 static constexpr uint8_t CH348Q_MODEM_PORTS = 4;
 
 static constexpr size_t RX_BLOCK_SIZE = 32;
@@ -143,7 +143,7 @@ bool USBUartTypeCH934X::config_device_step(uint8_t step, bool ok, const uint8_t 
       this->chiptype_ = (response[1] & (0x02 << 6)) ? CHIP_CH348Q : CHIP_CH348L;
       this->num_ports_ = 8;
       this->port_offset_ = 0;
-      this->channel_write_count_ = SETUP_WRITES_CH348 + 4;
+      this->channel_write_count_ = SETUP_WRITES_CH348 + 5;
     } else {
       ESP_LOGE(TAG, "Unknown product_id: 0x%04X", this->pid_);
       return false;
@@ -568,27 +568,30 @@ bool USBUartTypeCH934X::build_channel_write_(USBUartChannelBase *channel, uint8_
       buffer[2] = channel->dtr_ ? DTR_ON : DTR_OFF;
       *len = 3;
       return true;
+    case 4:
+      buffer[0] = CMD_W_BR;
+      buffer[1] = rgadd + R_C4;
+      buffer[2] = channel->rts_ ? RTS_ON : RTS_OFF;
+      *len = 3;
+      return true;
     default:
-      return this->build_flow_write_(channel, idx - 4, buffer, len);
+      return this->build_flow_write_(channel, idx - 5, buffer, len);
   }
 }
 
 bool USBUartTypeCH934X::build_flow_write_(USBUartChannelBase *channel, uint8_t idx, uint8_t *buffer, uint8_t *len) {
   const auto *ch = static_cast<CH934XChannel *>(channel);
   // At connect each port's setup clears R_MOD, so each port sends the modes again
-  if (!ch->flow_write_ && idx != 2)
+  if (!ch->flow_write_ && idx != 1)
     return false;
-  buffer[0] = CMD_W_BR;
-  buffer[1] = this->get_reg_address_(channel->index_) + R_C4;
-  *len = 3;
   switch (idx) {
     case 0:
-      buffer[2] = channel->rts_ ? RTS_ON : RTS_OFF;
+      buffer[0] = CMD_W_BR;
+      buffer[1] = this->get_reg_address_(channel->index_) + R_C4;
+      buffer[2] = ch->flow_on_ ? FLOW_ON : FLOW_OFF;
+      *len = 3;
       return true;
     case 1:
-      buffer[2] = ch->flow_on_ ? FLOW_ON : FLOW_OFF;
-      return true;
-    case 2:
       if (this->chiptype_ != CHIP_CH9344L && this->chiptype_ != CHIP_CH9344Q)
         return false;
       buffer[0] = CMD_WB_E + this->port_offset_ + channel->index_;
@@ -606,6 +609,14 @@ void USBUartTypeCH934X::find_modem_pins_(USBUartChannelBase *channel) const {
   const bool is_9344 = this->chiptype_ == CHIP_CH9344L || this->chiptype_ == CHIP_CH9344Q;
   channel->has_rts_ = this->chiptype_ != CHIP_CH348Q || channel->index_ < CH348Q_MODEM_PORTS;
   channel->has_dtr_ = is_9344 ? channel->index_ == 0 : channel->has_rts_;
+  const bool no_dtr = channel->dtr_ && !channel->has_dtr_;
+  const bool no_rts = channel->rts_ && !channel->has_rts_;
+  if (!no_dtr && !no_rts)
+    return;
+  ESP_LOGW(TAG, "Channel %d: no pin for %s on this chip, it stays off", channel->index_,
+           no_dtr && no_rts ? "DTR and RTS" : no_dtr ? "DTR" : "RTS");
+  channel->dtr_ = channel->dtr_ && channel->has_dtr_;
+  channel->rts_ = channel->rts_ && channel->has_rts_;
 }
 
 void USBUartTypeCH934X::take_flow_control_(USBUartChannelBase *channel) {

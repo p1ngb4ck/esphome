@@ -17,8 +17,8 @@ Rules:
   receive chunk sizes follow the endpoint's packet size.
 - Line settings (baud, data bits, parity, stop bits) can change at runtime (`uart` runtime line settings,
   esphome-uart-tcp) and are applied with the chip's own requests.
-- DTR / RTS at connect: off for CH934x (its setup asserts neither line), on for every other type. `get_dtr()` /
-  `get_rts()` say so from the start; new line settings keep what `set_modem_control()` set.
+- DTR / RTS at connect: what `set_dtr()` / `set_rts()` set (`dtr_on_connect_`, `rts_on_connect_`), else off for CH934x (its
+  setup asserts neither line) and on for every other type. `get_dtr()` / `get_rts()` say so from the start; new line settings keep what `set_modem_control()` set.
 - A line without a pin (`has_dtr()` / `has_rts()`; CH9344: DTR of ports 1 to 3, CH348Q: both of ports 4 to 7) stays off:
   `set_modem_control()` that asserts it answers false, the other line is set all the same. Switching it off is fine.
 - CH934x setup: `R_C2`, `R_C3` (CH9344 only) and `R_C4 = 0x08` of every used port come first and only at connect, since

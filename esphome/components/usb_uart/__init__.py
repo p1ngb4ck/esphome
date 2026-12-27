@@ -109,7 +109,7 @@ FLOW_CONTROL_BY_DRIVER = {
     "PL2303": ("NONE", "RTS_CTS", "XON_XOFF"),
 }
 CH34X_FLOW_CONTROL_PIDS = (0x5523, 0x7522, 0x7523)
-CH348Q_FLOW_CONTROL_PORTS = 4
+CH348Q_MODEM_PORTS = 4
 
 
 def _flow_control_schema(type_: "Type") -> Callable:
@@ -394,13 +394,19 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
-def _flow_control_problem(device: ConfigType, port: int) -> str | None:
+def _line_problem(device: ConfigType, port: int, option: str) -> str | None:
     kind = _TYPES_BY_NAME[device[CONF_TYPE]]
-    if kind.driver == "CH34X" and device[CONF_PID] not in CH34X_FLOW_CONTROL_PIDS:
+    if (
+        option == CONF_FLOW_CONTROL
+        and kind.driver == "CH34X"
+        and device[CONF_PID] not in CH34X_FLOW_CONTROL_PIDS
+    ):
         pids = ", ".join(f"0x{pid:04X}" for pid in CH34X_FLOW_CONTROL_PIDS)
         return f"'{CONF_FLOW_CONTROL}' works on CH34x only with pid {pids}"
-    if kind.name == "CH348Q" and port >= CH348Q_FLOW_CONTROL_PORTS:
-        return f"CH348Q has RTS and CTS only on its first {CH348Q_FLOW_CONTROL_PORTS} channels"
+    if kind.name == "CH348Q" and port >= CH348Q_MODEM_PORTS:
+        return f"CH348Q has DTR, RTS and CTS only on its first {CH348Q_MODEM_PORTS} channels"
+    if option == CONF_DTR and kind.name.startswith("CH9344") and port > 0:
+        return f"{kind.name} has DTR only on its first channel"
     return None
 
 
@@ -409,19 +415,14 @@ def _final_validate(config: ConfigType) -> ConfigType:
     for index, device in enumerate(config.get(CONF_DEVICES) or []):
         driver = _TYPES_BY_NAME[device[CONF_TYPE]].driver
         for number, channel in enumerate(device[CONF_CHANNELS]):
-            if channel.get(CONF_FLOW_CONTROL, "NONE") != "NONE" and (
-                problem := _flow_control_problem(device, number)
-            ):
-                raise cv.Invalid(
-                    problem,
-                    path=[
-                        CONF_DEVICES,
-                        index,
-                        CONF_CHANNELS,
-                        number,
-                        CONF_FLOW_CONTROL,
-                    ],
-                )
+            for option in (CONF_FLOW_CONTROL, CONF_DTR, CONF_RTS):
+                if channel.get(option, False) in (False, "NONE"):
+                    continue
+                if problem := _line_problem(device, number, option):
+                    raise cv.Invalid(
+                        problem,
+                        path=[CONF_DEVICES, index, CONF_CHANNELS, number, option],
+                    )
         if driver is None or _driver_component(driver.lower()) in full_config:
             continue
         raise cv.Invalid(
@@ -499,9 +500,6 @@ async def to_code(config: ConfigType) -> None:
             cg.add(chvar.set_parity(channel[CONF_PARITY]))
             cg.add(chvar.set_baud_rate(channel[CONF_BAUD_RATE]))
             for key in (CONF_FLOW_CONTROL, CONF_DTR, CONF_RTS):
-                # A CH934x connects with both lines off
-                if key != CONF_FLOW_CONTROL and device_type.driver == "CH934X":
-                    continue
                 if key in channel:
                     cg.add(getattr(chvar, f"set_{key}")(channel[key]))
             restore_line_settings(chvar, channel[CONF_ID])
