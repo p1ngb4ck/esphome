@@ -2,6 +2,8 @@
 #include "crypto.h"
 
 #include "esphome/components/esp32/hal.h"
+#include "esphome/components/json/json_util.h"
+#include "esphome/core/commands.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
@@ -27,6 +29,98 @@
 namespace esphome::mtproto {
 
 static const char *const TAG = "mtproto";
+
+struct MtprotoCommand {
+  const char *name;
+  const char *args[2];
+  uint8_t count;
+  CommandArgType types[2];
+};
+
+static constexpr MtprotoCommand MTPROTO_COMMANDS[] = {
+    {"mtproto_check_password", {"password"}, 1, {COMMAND_ARG_STRING, COMMAND_ARG_STRING}},
+    {"mtproto_logout", {}, 0, {COMMAND_ARG_STRING, COMMAND_ARG_STRING}},
+    {"mtproto_set_api", {"api_id", "api_hash"}, 2, {COMMAND_ARG_INT, COMMAND_ARG_STRING}},
+};
+
+static constexpr uint16_t MTPROTO_COMMAND_COUNT = sizeof(MTPROTO_COMMANDS) / sizeof(MTPROTO_COMMANDS[0]);
+
+static size_t copy_command_text(const char *text, char *buffer, size_t size) {
+  if (size == 0)
+    return 0;
+  const size_t length = std::min<size_t>(std::strlen(text), size - 1);
+  std::memcpy(buffer, text, length);
+  buffer[length] = '\0';
+  return length;
+}
+
+class MtprotoCommands final : public CommandProvider {
+ public:
+  Mtproto *client{nullptr};
+
+  uint16_t command_count() const override { return MTPROTO_COMMAND_COUNT; }
+
+  size_t command_name(uint16_t index, char *buffer, size_t size) const override {
+    return copy_command_text(index < MTPROTO_COMMAND_COUNT ? MTPROTO_COMMANDS[index].name : "", buffer, size);
+  }
+
+  uint8_t command_arg_count(uint16_t index) const override {
+    return index < MTPROTO_COMMAND_COUNT ? MTPROTO_COMMANDS[index].count : 0;
+  }
+
+  size_t command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const override {
+    const bool known = index < MTPROTO_COMMAND_COUNT && arg < MTPROTO_COMMANDS[index].count;
+    return copy_command_text(known ? MTPROTO_COMMANDS[index].args[arg] : "", buffer, size);
+  }
+
+  CommandArgType command_arg_type(uint16_t index, uint8_t arg) const override {
+    const bool known = index < MTPROTO_COMMAND_COUNT && arg < MTPROTO_COMMANDS[index].count;
+    return known ? MTPROTO_COMMANDS[index].types[arg] : COMMAND_ARG_STRING;
+  }
+
+  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
+                   const char **problem) override {
+    uint16_t index = 0;
+    while (index < MTPROTO_COMMAND_COUNT && std::strcmp(MTPROTO_COMMANDS[index].name, name) != 0)
+      index++;
+    if (index >= MTPROTO_COMMAND_COUNT)
+      return false;
+    if (this->client == nullptr) {
+      *problem = "no mtproto client";
+      return false;
+    }
+    const MtprotoCommand &command = MTPROTO_COMMANDS[index];
+    JsonDocument document;
+    if (args != nullptr && length != 0)
+      document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
+    const JsonObjectConst root = document.as<JsonObjectConst>();
+    for (uint8_t i = 0; i < command.count; i++) {
+      if (root[command.args[i]].isNull()) {
+        *problem = "missing argument";
+        return false;
+      }
+    }
+    const auto text = [&](uint8_t arg) {
+      const char *value = root[command.args[arg]].as<const char *>();
+      return std::string(value != nullptr ? value : "");
+    };
+    switch (index) {
+      case 0:
+        this->client->check_password(text(0));
+        break;
+      case 1:
+        this->client->logout();
+        break;
+      default:
+        this->client->set_api(root[command.args[0]].as<int32_t>(), text(1));
+        break;
+    }
+    global_commands.finish(call_id);
+    return true;
+  }
+};
+
+static MtprotoCommands mtproto_commands;
 
 namespace {
 
@@ -270,16 +364,13 @@ void Mtproto::setup() {
                           network::global_network_component->get_active_interface() !=
                               network::NetworkInterface::NETWORK_INTERFACE_NONE);
 #endif
-  if (!this->task_.create(task_entry_, "mtproto", TASK_STACK, this, TASK_PRIORITY, false, LOOP_TASK_CORE)) {
+  if (!this->task_.create(task_entry_, "mtproto", TASK_STACK, this, TASK_PRIORITY, true, LOOP_TASK_CORE)) {
     ESP_LOGE(TAG, "No memory for the task");
     this->mark_failed();
     return;
   }
-#if defined(USE_API) && defined(USE_API_CUSTOM_SERVICES)
-  this->register_service(&Mtproto::check_password, "mtproto_check_password", {"password"});
-  this->register_service(&Mtproto::logout, "mtproto_logout");
-  this->register_service(&Mtproto::set_api, "mtproto_set_api", {"api_id", "api_hash"});
-#endif
+  mtproto_commands.client = this;
+  global_commands.add_provider(&mtproto_commands);
   this->started_ = true;
   this->set_state_(this->api_id_ == 0 ? State::NO_API : State::CONNECTING);
   this->disable_loop();
@@ -369,6 +460,8 @@ bool Mtproto::invoke(const uint8_t *query, size_t length, RpcCallback &&callback
 }
 
 bool Mtproto::invoke_dc(int dc, const uint8_t *query, size_t length, RpcCallback &&callback) {
+  if (this->stopping_.load() || this->commands_ == nullptr)
+    return false;
   if (!this->started_ || length == 0)
     return false;
   auto *body = static_cast<uint8_t *>(heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -394,6 +487,8 @@ bool Mtproto::invoke_dc(int dc, const uint8_t *query, size_t length, RpcCallback
 }
 
 void Mtproto::close_dc() {
+  if (this->stopping_.load() || this->commands_ == nullptr)
+    return;
   Command command{};
   command.type = CommandType::CLOSE_DC;
   if (xQueueSend(this->commands_, &command, 0) == pdTRUE)
@@ -418,6 +513,8 @@ void Mtproto::request_state_() {
 }
 
 void Mtproto::post_command_(CommandType type, int32_t api_id, const char *text) {
+  if (this->stopping_.load() || this->commands_ == nullptr)
+    return;
   Command command{};
   command.type = type;
   command.api_id = api_id;
@@ -630,6 +727,10 @@ bool Mtproto::teardown() {
     if (!this->parked_.load() || !this->task_.deallocate())
       return false;
   }
+  this->started_ = false;
+  heap_caps_free(this->export_bytes_);
+  this->export_bytes_ = nullptr;
+  this->export_len_ = 0;
   if (this->commands_ != nullptr) {
     Command command;
     while (xQueueReceive(this->commands_, &command, 0) == pdTRUE) {

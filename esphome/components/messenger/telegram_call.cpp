@@ -354,8 +354,7 @@ void TelegramCall::attach(mtproto::Mtproto *mtproto, Component *owner) {
 
 void TelegramCall::attach_camera() {
 #ifdef USE_CAMERA
-  if (camera::Camera::instance() != nullptr)
-    camera::Camera::instance()->add_listener(this);
+  camera::Camera::listen(this);
 #endif
 }
 
@@ -423,9 +422,14 @@ void TelegramCall::play_payload_(const uint8_t *payload, size_t len) {
   peer_users.fetch_add(1);
   if (this->media_on_.load(std::memory_order_acquire)) {
     const int samples = this->decoder_.decode(payload, len, this->decoded_, this->decoded_samples_);
-    if (samples > 0)
+    if (samples > 0) {
       this->speaker_->play(reinterpret_cast<const uint8_t *>(this->decoded_),
                            static_cast<size_t>(samples) * sizeof(int16_t), 0);
+    } else if (samples < 0 && !audio::opus_voice_available()) {
+      CallSession *s = this->session_;
+      if (s != nullptr)
+        s->ended = true;
+    }
   }
   peer_users.fetch_sub(1);
 }
@@ -521,7 +525,7 @@ void TelegramCall::finish_() {
 
 bool TelegramCall::start(int64_t user_id, int64_t access_hash, const std::string &name, bool video) {
   if (this->state_.load() != CallState::IDLE || this->speaker_ == nullptr || this->mtproto_ == nullptr ||
-      !this->mtproto_->logged_in() || (video && this->video_host_ == nullptr))
+      !this->mtproto_->logged_in() || (video && this->video_host_ == nullptr) || !audio::opus_voice_available())
     return false;
   if (!this->begin_(true, 0, 0, nullptr))
     return false;
@@ -671,7 +675,7 @@ void TelegramCall::on_phone_call_(TlReader call) {
       return;
     uint8_t body[64];
     TlWriter w(body, sizeof(body));
-    if (this->state_.load() != CallState::IDLE || this->speaker_ == nullptr) {
+    if (this->state_.load() != CallState::IDLE || this->speaker_ == nullptr || !audio::opus_voice_available()) {
       w.u32(ID_DISCARD_CALL);
       w.u32(0);
       w.u32(ID_INPUT_PHONE_CALL);
@@ -1053,16 +1057,16 @@ bool TelegramCall::start_media_(CallSession *s, TlReader call) {
   }
   const size_t tx_bytes =
       this->microphone_->get_audio_stream_info().get_sample_rate() * sizeof(int16_t) * TX_RING_MS / 1000;
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= tx_bytes)
-    s->tx = ring_buffer::RingBuffer::create(tx_bytes).release();
+  s->tx = ring_buffer::RingBuffer::create(tx_bytes, ring_buffer::RingBuffer::MemoryPreference::EXTERNAL_ONLY).release();
   if (s->tx == nullptr) {
     this->fail_("No memory for the call's audio");
     return false;
   }
   s->tx_frames = 0;
   if (s->video) {
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= VIDEO_RING_BYTES)
-      s->video_ring = ring_buffer::RingBuffer::create(VIDEO_RING_BYTES).release();
+    s->video_ring =
+        ring_buffer::RingBuffer::create(VIDEO_RING_BYTES, ring_buffer::RingBuffer::MemoryPreference::EXTERNAL_ONLY)
+            .release();
     if (s->video_ring == nullptr) {
       this->fail_("No memory for the call's video");
       return false;
@@ -1089,7 +1093,7 @@ bool TelegramCall::start_media_(CallSession *s, TlReader call) {
     cfg.video_info.fps = VIDEO_FPS;
     cfg.video_dir = ESP_PEER_MEDIA_DIR_RECV_ONLY;
 #ifdef USE_CAMERA
-    camera::Camera *cam = camera::Camera::instance();
+    camera::Camera *cam = camera::Camera::pick(this->camera_source_ != 0);
     s->send_video = cam != nullptr && cam->supports_format(camera::IMAGE_FORMAT_H264);
     if (s->send_video)
       cfg.video_dir = ESP_PEER_MEDIA_DIR_SEND_RECV;
@@ -1104,10 +1108,7 @@ bool TelegramCall::start_media_(CallSession *s, TlReader call) {
     auto *session = static_cast<CallSession *>(ctx);
     TelegramCall *self = session->owner;
     if (state == ESP_PEER_STATE_VIDEO_PLI_RECEIVED) {
-#ifdef USE_CAMERA
-      if (camera::Camera::instance() != nullptr)
-        camera::Camera::instance()->request_key_frame();
-#endif
+      self->camera_key_frame_();
     } else if (state == ESP_PEER_STATE_CONNECTED) {
       session->connected = true;
       self->set_state_(CallState::ACTIVE);
@@ -1656,16 +1657,27 @@ void TelegramCall::camera_stream_(bool on) {
     LockGuard guard(this->video_lock_);
     this->video_out_.reset();
   }
-  App.scheduler.set_timeout(this->owner_, static_cast<const char *>(nullptr), 0, [on]() {
-    camera::Camera *cam = camera::Camera::instance();
+  App.scheduler.set_timeout(this->owner_, static_cast<const char *>(nullptr), 0, [this, on]() {
+    camera::Camera *held = this->stream_camera_.exchange(nullptr);
+    if (camera::Camera::present(held))
+      held->stop_stream_as(camera::CALL_REQUESTER, camera::IMAGE_FORMAT_H264);
+    if (!on)
+      return;
+    camera::Camera *cam = camera::Camera::pick(this->camera_source_ != 0);
     if (cam == nullptr)
       return;
-    if (on) {
-      cam->start_stream_as(camera::CALL_REQUESTER, camera::IMAGE_FORMAT_H264);
-    } else {
-      cam->stop_stream_as(camera::CALL_REQUESTER, camera::IMAGE_FORMAT_H264);
-    }
+    camera::Camera::listen(this);
+    this->stream_camera_.store(cam);
+    cam->start_stream_as(camera::CALL_REQUESTER, camera::IMAGE_FORMAT_H264);
   });
+#endif
+}
+
+void TelegramCall::camera_key_frame_() {
+#ifdef USE_CAMERA
+  camera::Camera *cam = this->stream_camera_.load();
+  if (camera::Camera::present(cam))
+    cam->request_key_frame();
 #endif
 }
 
@@ -1683,7 +1695,7 @@ void TelegramCall::on_camera_image(const std::shared_ptr<camera::CameraImage> &i
     }
   }
   if (!taken) {
-    camera::Camera::instance()->request_key_frame();
+    this->camera_key_frame_();
     return;
   }
   LockGuard guard(this->lock_);
@@ -1708,8 +1720,8 @@ void TelegramCall::send_video_(CallSession *s) {
   frame.pts = millis() - s->video_start_ms;
   frame.data = image->get_data_buffer();
   frame.size = static_cast<int>(image->get_data_length());
-  if (esp_peer_send_video(s->peer, &frame) != ESP_PEER_ERR_NONE && camera::Camera::instance() != nullptr)
-    camera::Camera::instance()->request_key_frame();
+  if (esp_peer_send_video(s->peer, &frame) != ESP_PEER_ERR_NONE)
+    this->camera_key_frame_();
 #endif
 }
 
@@ -1864,8 +1876,11 @@ void TelegramCall::send_frames_(CallSession *s) {
     if (this->mute_.load())
       continue;
     const int len = this->encoder_.encode(this->pcm_, s->frame, MAX_FRAME);
-    if (len <= 0)
+    if (len <= 0) {
+      if (len < 0 && !audio::opus_voice_available())
+        s->ended = true;
       continue;
+    }
     esp_peer_audio_frame_t frame{};
     frame.pts = pts;
     frame.data = s->frame;

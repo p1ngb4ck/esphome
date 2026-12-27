@@ -14,6 +14,9 @@
 #include <freertos/queue.h>
 
 #include "esphome/core/automation.h"
+#ifdef USE_TEXT
+#include "esphome/components/text/text.h"
+#endif
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/static_task.h"
@@ -116,11 +119,13 @@ class Messenger : public Component
 {
  public:
   Messenger();
+  ~Messenger();
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void on_safe_shutdown() override { this->rebooting_ = true; }
   bool teardown() override;
-  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+  float get_setup_priority() const override { return setup_priority::AFTER_CONNECTION - 1.0f; }
 
   void set_http_request(http_request::HttpRequestComponent *http) { this->http_ = http; }
 #ifdef USE_MESSENGER_ACCOUNT
@@ -148,6 +153,8 @@ class Messenger : public Component
 #ifdef USE_MESSENGER_CALL
   void set_call_speaker(speaker::Speaker *speaker) { this->call_.set_speaker(speaker); }
   void set_call_video_relay(const char *host, uint16_t port) { this->call_.set_video_relay(host, port); }
+  void set_video_relay_host(const char *host) { this->call_.set_video_host(host); }
+  void set_video_relay_port(uint16_t port) { this->call_.set_video_port(port); }
   TelegramCall *call() { return &this->call_; }
   bool call_open_chat(bool video);
   Trigger<uint8_t> *get_call_trigger() { return &this->call_trigger_; }
@@ -157,6 +164,14 @@ class Messenger : public Component
   void set_default_channel(Channel channel) { this->default_channel_ = channel; }
   void set_api_version(const char *version) { this->api_version_ = version; }
   void set_spool_dir(const char *dir) { this->spool_dir_ = dir; }
+  void set_spool_folder(const char *dir) {
+    if (this->spool_folder_ == nullptr)
+      this->spool_folder_ = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(SPOOL_FOLDER_LEN);
+    if (this->spool_folder_ == nullptr)
+      return;
+    snprintf(this->spool_folder_, SPOOL_FOLDER_LEN, "%s", dir);
+    this->spool_dir_ = this->spool_folder_;
+  }
   void set_save_dir(const std::string &dir);
   void set_token(Channel channel, const std::string &token);
   void set_account(Channel channel, const std::string &account);
@@ -164,8 +179,14 @@ class Messenger : public Component
   void set_default_chat(Channel channel, int64_t chat_id);
   void set_poll_timeout(uint32_t seconds) { this->poll_timeout_s_ = seconds; }
   void set_max_upload(size_t bytes) { this->max_upload_ = bytes; }
+  void set_camera_source(uint8_t source) {
+    this->camera_source_ = source;
+#ifdef USE_MESSENGER_CALL
+    this->call_.set_camera_source(source);
+#endif
+  }
 #ifdef USE_MESSENGER_CAMERA
-  void set_camera(camera::Camera *cam);
+  camera::Camera *source_camera() const { return camera::Camera::pick(this->camera_source_ != 0); }
   void on_camera_image(const std::shared_ptr<camera::CameraImage> &image) override;
 #endif
 #ifdef USE_MESSENGER_MICROPHONE
@@ -306,6 +327,8 @@ class Messenger : public Component
   Channel default_channel_{Channel::TELEGRAM};
   const char *api_version_{"v26.0"};
   const char *spool_dir_{""};
+  static constexpr size_t SPOOL_FOLDER_LEN = 256;
+  char *spool_folder_{nullptr};
   char save_dir_[128]{};
   StaticQueue_t jobs_queue_{};
   uint8_t jobs_storage_[JOB_QUEUE_LEN * sizeof(Job *)]{};
@@ -324,6 +347,7 @@ class Messenger : public Component
   std::atomic<bool> token_changed_{false};
   std::atomic<bool> history_changed_{false};
   std::atomic<bool> stopping_{false};
+  bool rebooting_{false};
   std::atomic<uint8_t> parked_{0};
 
 #ifdef USE_MESSENGER_STORAGE
@@ -334,6 +358,8 @@ class Messenger : public Component
   size_t upload_got_{0};
   size_t upload_read_{0};
   bool upload_stream_open_{false};
+  bool upload_closing_{false};
+  bool io_pending_{false};
   storage::StreamHandle download_stream_{};
   IoOp io_op_{IoOp::OPEN};
   const uint8_t *io_data_{nullptr};
@@ -353,6 +379,8 @@ class Messenger : public Component
   size_t thumb_len_{0};
   uint8_t *avatar_{nullptr};
   size_t avatar_len_{0};
+  std::atomic<uint8_t *> thumb_pending_{nullptr};
+  std::atomic<uint8_t *> avatar_pending_{nullptr};
 #endif
 #ifdef USE_MESSENGER_CALL
   TelegramCall call_;
@@ -361,9 +389,9 @@ class Messenger : public Component
   uint8_t *photo_{nullptr};
   size_t photo_len_{0};
   bool capture_pending_{false};
+  uint8_t camera_source_{0};
   Trigger<> photo_trigger_;
 #ifdef USE_MESSENGER_CAMERA
-  camera::Camera *camera_{nullptr};
   Job *camera_job_{nullptr};
 #endif
 
@@ -386,6 +414,20 @@ class Messenger : public Component
   Trigger<> history_trigger_;
   Trigger<std::string, int64_t, std::string, std::string, std::string> outbound_trigger_;
 };
+
+#ifdef USE_TEXT
+template<typename... Ts> class SetSpoolFolderAction : public Action<Ts...>, public Parented<Messenger> {
+ public:
+  void set_text(text::Text *text) { this->text_ = text; }
+  void play(const Ts &...x) override {
+    if (this->text_ != nullptr)
+      this->parent_->set_spool_folder(this->text_->state.c_str());
+  }
+
+ protected:
+  text::Text *text_{nullptr};
+};
+#endif
 
 template<typename... Ts> class MessengerAction : public Action<Ts...>, public Parented<Messenger> {
  public:

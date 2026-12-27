@@ -160,7 +160,11 @@ static void copy_str(char *dst, size_t cap, const char *src) {
 }
 
 static bool psram_has(size_t bytes) {
-  return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= bytes;
+  void *probe = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (probe == nullptr)
+    return false;
+  heap_caps_free(probe);
+  return true;
 }
 
 static void post_to_loop(Component *component, uint32_t delay_ms, std::function<void()> &&fn) {
@@ -219,6 +223,13 @@ Messenger::Messenger() {
     memset(this->configs_, 0, sizeof(ChannelConfig) * CHANNEL_COUNT);
 }
 
+Messenger::~Messenger() {
+  if (this->configs_ != nullptr) {
+    RAMAllocator<ChannelConfig>(RAMAllocator<ChannelConfig>::ALLOC_EXTERNAL).deallocate(this->configs_, CHANNEL_COUNT);
+    this->configs_ = nullptr;
+  }
+}
+
 void Messenger::setup() {
   if (this->configs_ == nullptr || this->http_ == nullptr) {
     ESP_LOGE(TAG, "No PSRAM for the messenger");
@@ -228,6 +239,9 @@ void Messenger::setup() {
   this->jobs_ = xQueueCreateStatic(JOB_QUEUE_LEN, sizeof(Job *), this->jobs_storage_, &this->jobs_queue_);
 #ifdef USE_MESSENGER_CALL
   this->call_.attach_camera();
+#endif
+#ifdef USE_MESSENGER_CAMERA
+  camera::Camera::listen(this);
 #endif
   this->inbound_ = RAMAllocator<Inbound>(RAMAllocator<Inbound>::ALLOC_EXTERNAL).allocate(INBOUND_SLOTS);
   this->history_ = RAMAllocator<HistoryEntry>(RAMAllocator<HistoryEntry>::ALLOC_EXTERNAL).allocate(HISTORY_SLOTS);
@@ -1185,6 +1199,9 @@ bool Messenger::teardown() {
 #ifdef USE_MESSENGER_CALL
     this->call_.hangup();
 #endif
+#ifdef USE_MESSENGER_MICROPHONE
+    this->voice_cancel();
+#endif
     if (this->poll_task_.is_created())
       xTaskNotifyGive(this->poll_task_.get_handle());
     if (this->send_task_.is_created()) {
@@ -1194,8 +1211,14 @@ bool Messenger::teardown() {
   }
 #ifdef USE_MESSENGER_CALL
   if (this->call_.state() != CallState::IDLE)
-    return false;
+    return this->rebooting_;
 #endif
+#ifdef USE_MESSENGER_STORAGE
+  if (this->upload_job_ != nullptr || this->upload_closing_ || this->io_pending_)
+    return this->rebooting_;
+#endif
+  if (this->decode_busy_)
+    return this->rebooting_;
   const uint8_t tasks = (this->poll_task_.is_created() ? 1 : 0) + (this->send_task_.is_created() ? 1 : 0);
   if (this->parked_.load() < tasks || !this->poll_task_.deallocate() || !this->send_task_.deallocate())
     return false;
@@ -1216,6 +1239,14 @@ bool Messenger::teardown() {
     RAMAllocator<HistoryEntry>(RAMAllocator<HistoryEntry>::ALLOC_EXTERNAL).deallocate(this->history_, HISTORY_SLOTS);
     this->history_ = nullptr;
   }
+#ifdef USE_MESSENGER_ACCOUNT
+  heap_caps_free(this->avatar_pending_.exchange(nullptr));
+  heap_caps_free(this->thumb_pending_.exchange(nullptr));
+  this->avatar_release();
+  this->thumb_release();
+#endif
+  this->photo_pixels_release();
+  this->photo_release();
   return true;
 }
 
@@ -1436,6 +1467,10 @@ bool Messenger::send_file(Channel channel, int64_t chat_id, const std::string &p
 }
 
 void Messenger::read_upload_step_() {
+  if (this->stopping_.load()) {
+    this->finish_upload_read_(false, "stopped");
+    return;
+  }
   Job *job = this->upload_job_;
   const size_t want = std::min(UPLOAD_READ_CHUNK, this->upload_size_ - this->upload_got_);
   if (want == 0) {
@@ -1463,7 +1498,11 @@ void Messenger::read_upload_step_() {
 
 void Messenger::finish_upload_read_(bool ok, const char *error) {
   if (this->upload_stream_open_) {
-    storage::global_storage_worker->end_read(this->upload_stream_, [](storage::StorageError) {});
+    this->upload_closing_ = true;
+    if (storage::global_storage_worker->end_read(this->upload_stream_, [this](storage::StorageError) {
+          this->upload_closing_ = false;
+        }) != storage::StorageError::STORAGE_ERROR_OK)
+      this->upload_closing_ = false;
     this->upload_stream_open_ = false;
   }
   Job *job = this->upload_job_;
@@ -1514,6 +1553,7 @@ bool Messenger::storage_io_(IoOp op, const uint8_t *data, size_t len, const char
 }
 
 void Messenger::io_done_(storage::StorageError err) {
+  this->io_pending_ = false;
   if (this->io_abandoned_.load(std::memory_order_acquire))
     return;
   this->io_result_.store(static_cast<int>(err), std::memory_order_release);
@@ -1521,6 +1561,7 @@ void Messenger::io_done_(storage::StorageError err) {
 }
 
 void Messenger::run_io_() {
+  this->io_pending_ = true;
   storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
   if (this->io_op_ == IoOp::OPEN) {
     const char *rel = nullptr;
@@ -1754,7 +1795,11 @@ bool Messenger::run_account_avatar_(Job *job, std::string *error) {
     error->clear();
     return true;
   }
+  heap_caps_free(this->avatar_pending_.exchange(data));
   post_to_loop(this, 0, [this, data, length, peer_id]() {
+    uint8_t *expected = data;
+    if (!this->avatar_pending_.compare_exchange_strong(expected, nullptr))
+      return;
     this->avatar_release();
     this->avatar_ = data;
     this->avatar_len_ = length;
@@ -1864,7 +1909,11 @@ bool Messenger::run_account_thumb_(Job *job, std::string *error) {
     post_to_loop(this, 0, [this, message_id]() { this->thumb_trigger_.trigger(message_id, false); });
     return true;
   }
+  heap_caps_free(this->thumb_pending_.exchange(data));
   post_to_loop(this, 0, [this, data, length, message_id]() {
+    uint8_t *expected = data;
+    if (!this->thumb_pending_.compare_exchange_strong(expected, nullptr))
+      return;
     this->thumb_release();
     this->thumb_ = data;
     this->thumb_len_ = length;
@@ -1971,13 +2020,9 @@ bool Messenger::run_spool_(Job *job, std::string *error) {
 #endif
 
 #ifdef USE_MESSENGER_CAMERA
-void Messenger::set_camera(camera::Camera *cam) {
-  this->camera_ = cam;
-  cam->add_listener(this);
-}
-
 bool Messenger::send_camera_photo(Channel channel, int64_t chat_id, const std::string &caption) {
-  if (!this->is_ready(channel) || (chat_id == 0 && !this->is_account(channel)) || this->camera_ == nullptr ||
+  camera::Camera *cam = this->source_camera();
+  if (!this->is_ready(channel) || (chat_id == 0 && !this->is_account(channel)) || cam == nullptr ||
       this->camera_job_ != nullptr || this->capture_pending_)
     return false;
   Job *job = new_job_(JobKind::FILE);
@@ -1990,7 +2035,8 @@ bool Messenger::send_camera_photo(Channel channel, int64_t chat_id, const std::s
   copy_str(job->text, sizeof(job->text), caption.c_str());
   copy_str(job->name, sizeof(job->name), "photo.jpg");
   this->camera_job_ = job;
-  this->camera_->request_image(camera::WEB_REQUESTER);
+  camera::Camera::listen(this);
+  cam->request_image(camera::WEB_REQUESTER);
   this->set_timeout("msg_camera", CAMERA_WAIT_MS, [this]() {
     if (this->camera_job_ == nullptr)
       return;
@@ -2004,10 +2050,12 @@ bool Messenger::send_camera_photo(Channel channel, int64_t chat_id, const std::s
 }
 
 bool Messenger::capture_photo() {
-  if (this->camera_ == nullptr || this->camera_job_ != nullptr || this->capture_pending_)
+  camera::Camera *cam = this->source_camera();
+  if (cam == nullptr || this->camera_job_ != nullptr || this->capture_pending_)
     return false;
   this->capture_pending_ = true;
-  this->camera_->request_image(camera::WEB_REQUESTER);
+  camera::Camera::listen(this);
+  cam->request_image(camera::WEB_REQUESTER);
   this->set_timeout("msg_camera", CAMERA_WAIT_MS, [this]() {
     if (!this->capture_pending_)
       return;
@@ -2069,7 +2117,7 @@ void Messenger::set_microphone_source(microphone::MicrophoneSource *source) {
 
 bool Messenger::voice_start(Channel channel, int64_t chat_id) {
   if (this->mic_source_ == nullptr || this->voice_busy_.load() || !this->is_ready(channel) ||
-      (chat_id == 0 && !this->is_account(channel)))
+      (chat_id == 0 && !this->is_account(channel)) || !audio::opus_voice_available())
     return false;
   const audio::AudioStreamInfo info = this->mic_source_->get_audio_stream_info();
   const uint32_t rate = info.get_sample_rate();
@@ -2079,9 +2127,7 @@ bool Messenger::voice_start(Channel channel, int64_t chat_id) {
     return false;
   }
   const size_t ring_bytes = VOICE_RING_SECONDS * rate * 2;
-  if (!psram_has(ring_bytes))
-    return false;
-  this->voice_ring_ = ring_buffer::RingBuffer::create(ring_bytes);
+  this->voice_ring_ = ring_buffer::RingBuffer::create(ring_bytes, ring_buffer::RingBuffer::MemoryPreference::EXTERNAL_ONLY);
   if (this->voice_ring_ == nullptr)
     return false;
   Job *job = new_job_(JobKind::VOICE);

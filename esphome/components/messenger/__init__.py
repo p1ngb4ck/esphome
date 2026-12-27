@@ -1,11 +1,14 @@
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components import audio, microphone, network, socket, speaker
+from esphome.components.camera import CAMERA_SOURCES, CONF_CAMERA_SOURCE
 from esphome.components.esp32 import (
+    CMAKE_MINIMUM_PATCH,
     add_idf_component,
     add_idf_sdkconfig_option,
     request_tls,
     require_mbedtls_tls_server,
+    sync_registry_component,
 )
 from esphome.components.mtproto import CONF_MTPROTO_ID, Mtproto
 from esphome.components.http_request import CONF_HTTP_REQUEST_ID, HttpRequestComponent
@@ -25,7 +28,15 @@ from esphome.const import (
 )
 from esphome.types import ConfigType
 
-AUTO_LOAD = ["json", "audio", "ring_buffer", "mtproto", "image", "runtime_image"]
+
+
+def AUTO_LOAD(config=None) -> list[str]:
+    load = ["json", "audio", "ring_buffer", "mtproto", "image", "runtime_image"]
+    if config and config.get("camera"):
+        load.append("camera")
+    return load
+
+
 DEPENDENCIES = ["network", "http_request"]
 
 CONF_TELEGRAM = "telegram"
@@ -90,6 +101,7 @@ FILE_KINDS = {
 
 SendMessageAction = messenger_ns.class_("SendMessageAction", automation.Action)
 SendFileAction = messenger_ns.class_("SendFileAction", automation.Action)
+SetSpoolFolderAction = messenger_ns.class_("SetSpoolFolderAction", automation.Action, cg.Parented.template(Messenger))
 SendCameraPhotoAction = messenger_ns.class_("SendCameraPhotoAction", automation.Action)
 DownloadFileAction = messenger_ns.class_("DownloadFileAction", automation.Action)
 VoiceStartAction = messenger_ns.class_("VoiceStartAction", automation.Action)
@@ -108,7 +120,7 @@ CHANNEL_BASE = {
 
 VIDEO_RELAY_SCHEMA = cv.Schema(
     {
-        cv.Required(CONF_HOST): cv.string_strict,
+        cv.Optional(CONF_HOST, default=""): cv.All(cv.string_strict, cv.Length(max=63)),
         cv.Optional(CONF_PORT, default=5063): cv.port,
     }
 )
@@ -163,12 +175,6 @@ def _validate_channels(config: ConfigType) -> ConfigType:
     for name in (CONF_WHATSAPP, CONF_FACEBOOK):
         if name in config and config[name][CONF_TRANSPORT] == "account":
             raise cv.Invalid(f"transport account is only for telegram (its own user account), not {name}")
-    via_ha = any(config[name][CONF_TRANSPORT] == "home_assistant" for name in enabled)
-    spools = CONF_CAMERA in config or CONF_MICROPHONE in config
-    if via_ha and spools and CONF_SPOOL_DIR not in config:
-        raise cv.Invalid(
-            "spool_dir is required: camera photos and voice notes go to Home Assistant as files"
-        )
     return config
 
 
@@ -190,6 +196,7 @@ CONFIG_SCHEMA = cv.All(
                 cv.validate_bytes, cv.int_range(min=1024, max=50 * 1024 * 1024)
             ),
             cv.Optional(CONF_CAMERA): cv.use_id(cg.Component),
+            cv.Optional(CONF_CAMERA_SOURCE, default="CSI"): cv.enum(CAMERA_SOURCES, upper=True),
             cv.Optional(CONF_MICROPHONE): microphone.microphone_source_schema(
                 min_bits_per_sample=16,
                 max_bits_per_sample=16,
@@ -249,8 +256,7 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_max_upload(config[CONF_MAX_UPLOAD]))
     if CONF_CAMERA in config:
         cg.add_define("USE_MESSENGER_CAMERA")
-        cam = await cg.get_variable(config[CONF_CAMERA])
-        cg.add(var.set_camera(cam))
+    cg.add(var.set_camera_source(config[CONF_CAMERA_SOURCE]))
     if CONF_MICROPHONE in config:
         cg.add_define("USE_MESSENGER_MICROPHONE")
         mic_source = await microphone.microphone_source_to_code(config[CONF_MICROPHONE])
@@ -283,9 +289,17 @@ async def to_code(config: ConfigType) -> None:
             cg.add_define("USE_MESSENGER_CALL")
             call_speaker = await cg.get_variable(call[CONF_SPEAKER])
             cg.add(var.set_call_speaker(call_speaker))
-            if relay := call.get(CONF_VIDEO_RELAY):
-                cg.add(var.set_call_video_relay(relay[CONF_HOST], relay[CONF_PORT]))
+            if (relay := call.get(CONF_VIDEO_RELAY)) is not None:
+                cg.add(var.set_video_relay_host(relay[CONF_HOST]))
+                cg.add(var.set_video_relay_port(relay[CONF_PORT]))
             add_idf_component(name="espressif/esp_peer", ref="1.5.7")
+            add_idf_component(
+                name="espressif/esp_libsrtp",
+                ref="1.0.0",
+                override_path=sync_registry_component(
+                    "espressif", "esp_libsrtp", "1.0.0", [("CMakeLists.txt", *CMAKE_MINIMUM_PATCH)]
+                ),
+            )
             request_tls()
             require_mbedtls_tls_server()
             add_idf_sdkconfig_option("CONFIG_MBEDTLS_SSL_PROTO_DTLS", True)
@@ -367,6 +381,24 @@ async def _target_to_code(config, action_id, template_arg, args):
         cg.add(var.set_channel(await cg.templatable(config[CONF_CHANNEL], args, cg.std_string)))
     if CONF_CHAT_ID in config:
         cg.add(var.set_chat_id(await cg.templatable(config[CONF_CHAT_ID], args, cg.int64)))
+    return var
+
+
+@automation.register_action(
+    "messenger.spool_folder",
+    SetSpoolFolderAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(Messenger),
+            cv.Required("text"): cv.use_id(cg.esphome_ns.namespace("text").class_("Text")),
+        }
+    ),
+    synchronous=True,
+)
+async def spool_folder_action_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_text(await cg.get_variable(config["text"])))
     return var
 
 

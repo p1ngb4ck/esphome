@@ -5,6 +5,7 @@ import re
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components import esp32, network, socket
+from esphome.components.esp32 import add_idf_sdkconfig_option
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_ON_STATE, CONF_PASSWORD, PLATFORM_ESP32
 from esphome.core import CORE
@@ -12,7 +13,7 @@ from esphome.types import ConfigType
 
 CODEOWNERS = ["@p1ngb4ck"]
 DEPENDENCIES = ["network"]
-AUTO_LOAD = ["sha256", "socket"]
+AUTO_LOAD = ["json", "sha256", "socket"]
 
 CONF_MTPROTO_ID = "mtproto_id"
 CONF_API_ID = "api_id"
@@ -157,11 +158,18 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config: ConfigType) -> None:
-    create = cg.MockObj(str(Mtproto), "::").create()
-    var = cg.Pvariable(config[CONF_ID], create)
+    try:
+        from esphome.components.package_manager.build import package_pass
+    except ImportError:
+        package_pass = None
+    if package_pass is not None and package_pass():
+        var = cg.new_Pvariable(config[CONF_ID])
+    else:
+        create = cg.MockObj(str(Mtproto), "::").create()
+        var = cg.Pvariable(config[CONF_ID], create)
     await cg.register_component(var, config)
 
-    table = _schema_table()
+    table =_schema_table()
     cg.extern_progmem_array("esphome::mtproto::TL_SCHEMA", cg.uint8, table)
     cg.add_define("MTPROTO_TL_SCHEMA_SIZE", len(table))
     cg.add_define("MTPROTO_LAYER", LAYER)
@@ -177,6 +185,8 @@ async def to_code(config: ConfigType) -> None:
     )
 
     esp32.require_vfs_select()
+    esp32.require_mbedtls_sha512()
+    add_idf_sdkconfig_option("CONFIG_MBEDTLS_SHA1_C", True)
     await network.register_active_interface_listener(var)
 
     if CONF_ON_STATE in config:

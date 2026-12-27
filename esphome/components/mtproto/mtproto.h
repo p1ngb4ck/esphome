@@ -11,9 +11,6 @@
 #ifdef USE_NETWORK
 #include "esphome/components/network/network_component.h"
 #endif
-#ifdef USE_API
-#include "esphome/components/api/custom_api_device.h"
-#endif
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -32,10 +29,6 @@ class Mtproto final : public Component
 #if defined(USE_NETWORK) && defined(NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT)
     ,
                       public network::ActiveInterfaceListener
-#endif
-#ifdef USE_API
-    ,
-                      public api::CustomAPIDevice
 #endif
 {
  public:
@@ -174,8 +167,10 @@ class Mtproto final : public Component
     size_t srp_b_len;
   };
 
+ public:
   Mtproto() = default;
 
+ protected:
   static void task_entry_(void *param);
   void run_();
   void post_command_(CommandType type, int32_t api_id, const char *text);

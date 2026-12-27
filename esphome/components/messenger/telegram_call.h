@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <span>
 #include <string>
@@ -42,12 +43,23 @@ class TelegramCall {
 
   void attach(mtproto::Mtproto *mtproto, Component *owner);
   void attach_camera();
+  void set_camera_source(uint8_t source) { this->camera_source_ = source; }
   void set_microphone(microphone::MicrophoneSource *microphone);
   void set_speaker(speaker::Speaker *speaker) { this->speaker_ = speaker; }
   void set_video_relay(const char *host, uint16_t port) {
-    this->video_host_ = host;
+    this->set_video_host(host);
     this->video_port_ = port;
   }
+  void set_video_host(const char *host) {
+    const size_t length = host != nullptr ? std::strlen(host) : 0;
+    if (length == 0 || length >= sizeof(this->video_host_text_)) {
+      this->video_host_ = nullptr;
+      return;
+    }
+    std::memcpy(this->video_host_text_, host, length + 1);
+    this->video_host_ = this->video_host_text_;
+  }
+  void set_video_port(uint16_t port) { this->video_port_ = port; }
 
   bool start(int64_t user_id, int64_t access_hash, const std::string &name, bool video);
   void accept();
@@ -103,6 +115,7 @@ class TelegramCall {
   void send_video_(CallSession *s);
   void send_media_state_(CallSession *s);
   void camera_stream_(bool on);
+  void camera_key_frame_();
 
   mtproto::Mtproto *mtproto_{nullptr};
   Component *owner_{nullptr};
@@ -114,6 +127,7 @@ class TelegramCall {
   int16_t *decoded_{nullptr};
   size_t decoded_samples_{0};
   uint32_t audio_rate_{0};
+  char video_host_text_[64]{};
   const char *video_host_{nullptr};
   uint16_t video_port_{0};
 
@@ -132,7 +146,9 @@ class TelegramCall {
   Mutex video_lock_;
   std::shared_ptr<camera::CameraImage> video_out_;
   std::atomic<bool> camera_on_{false};
+  std::atomic<camera::Camera *> stream_camera_{nullptr};
 #endif
+  uint8_t camera_source_{0};
   CallSession *session_{nullptr};
   Mutex wait_lock_;
   uint32_t wait_serial_{0};
