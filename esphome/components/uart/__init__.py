@@ -45,6 +45,7 @@ from esphome.const import (
     CONF_HARDWARE_UART,
     CONF_ID,
     CONF_INVERTED,
+    CONF_ON_ERROR,
     CONF_LAMBDA,
     CONF_MODE,
     CONF_NUMBER,
@@ -386,6 +387,7 @@ CONF_FLUSH_TIMEOUT = "flush_timeout"
 CONF_RX_FULL_THRESHOLD = "rx_full_threshold"
 CONF_RX_TIMEOUT = "rx_timeout"
 CONF_CLOCK_SOURCE = "clock_source"
+CONF_NVS_NAMESPACE = "nvs_namespace"
 
 UARTClockSource = cg.global_ns.enum("uart_sclk_t")
 UART_CLOCK_SOURCES = UARTClockSource.options(
@@ -511,12 +513,15 @@ CONFIG_SCHEMA = cv.All(
                 UART_PARITY_OPTIONS, upper=True
             ),
             cv.Optional(CONF_DEBUG): maybe_empty_debug,
+            cv.Optional(CONF_NVS_NAMESPACE): cv.All(
+                cv.only_on_esp32, cv.string_strict, cv.Length(min=1, max=15)
+            ),
             cv.Optional(CONF_AUTO_BAUD_SYNC_BYTE): cv.All(
                 cv.only_on_esp8266, cv.hex_uint8_t
             ),
         }
     ).extend(cv.COMPONENT_SCHEMA),
-    cv.has_at_least_one_key(CONF_TX_PIN, CONF_RX_PIN, CONF_PORT),
+    cv.has_at_least_one_key(CONF_TX_PIN, CONF_RX_PIN, CONF_PORT, CONF_NVS_NAMESPACE),
     validate_host_config,
     cv.key_requires(CONF_AUTO_BAUD_SYNC_BYTE, CONF_RX_PIN),
     validate_auto_baud,
@@ -809,6 +814,9 @@ async def to_code(config):
         cg.add(var.set_rx_timeout(config[CONF_RX_TIMEOUT]))
         cg.add_optional(var.set_flush_timeout, config.get(CONF_FLUSH_TIMEOUT))
         cg.add_optional(var.set_tx_buffer_size, config.get(CONF_TX_BUFFER_SIZE))
+        if namespace := config.get(CONF_NVS_NAMESPACE):
+            cg.add_define("USE_UART_NVS_PINS")
+            cg.add(var.set_nvs_namespace(namespace))
         # The member already defaults to UART_SCLK_DEFAULT, so only emit a real choice
         if (clock_source := config.get(CONF_CLOCK_SOURCE, "DEFAULT")) != "DEFAULT":
             cg.add(var.set_clock_source(UART_CLOCK_SOURCES[clock_source]))
@@ -1193,6 +1201,115 @@ automation.register_apply_action(
 )
 
 
+CONF_ON_SAVED = "on_saved"
+CONF_ON_REMOVED = "on_removed"
+CONF_ON_READ = "on_read"
+CONF_PORT_SLOT = "port"
+CONF_TX = "tx"
+CONF_RX = "rx"
+CONF_DE = "de"
+BusSaveAction = uart_ns.class_("BusSaveAction", automation.Action)
+BusRemoveAction = uart_ns.class_("BusRemoveAction", automation.Action)
+BusReadAction = uart_ns.class_("BusReadAction", automation.Action)
+
+_BUS_ACTION_BASE = {
+    cv.Required(CONF_PORT_SLOT): cv.valid_name,
+    cv.Optional(CONF_ON_ERROR): automation.validate_automation(single=True),
+}
+BUS_SAVE_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            **_BUS_ACTION_BASE,
+            cv.Required(CONF_TX): cv.templatable(cv.int_range(min=-1, max=63)),
+            cv.Required(CONF_RX): cv.templatable(cv.int_range(min=-1, max=63)),
+            cv.Optional(CONF_DE, default=-1): cv.templatable(cv.int_range(min=-1, max=63)),
+            cv.Optional(CONF_BAUD_RATE, default=115200): cv.templatable(cv.int_range(min=300, max=5000000)),
+            cv.Optional(CONF_ON_SAVED): automation.validate_automation(single=True),
+        }
+    ),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+BUS_REMOVE_SCHEMA = cv.All(
+    cv.Schema({**_BUS_ACTION_BASE, cv.Optional(CONF_ON_REMOVED): automation.validate_automation(single=True)}),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+BUS_READ_SCHEMA = cv.All(
+    cv.Schema({**_BUS_ACTION_BASE, cv.Optional(CONF_ON_READ): automation.validate_automation(single=True)}),
+    cv.only_on_esp32,
+    cv.requires_component("preferences"),
+)
+
+
+def _port_slot_config(port_name: str) -> ConfigType:
+    for conf in CORE.config.get(DOMAIN, []):
+        if conf[CONF_ID].id == port_name:
+            if CONF_NVS_NAMESPACE not in conf:
+                raise cv.Invalid(f"UART '{port_name}' has no nvs_namespace: it is no port slot")
+            return conf
+    raise cv.Invalid(f"UART '{port_name}' not found")
+
+
+async def _bus_action(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments) -> cg.MockObj:
+    port_conf = _port_slot_config(config[CONF_PORT_SLOT])
+    var = cg.new_Pvariable(action_id, template_arg, port_conf[CONF_NVS_NAMESPACE])
+    if error_conf := config.get(CONF_ON_ERROR):
+        await automation.build_automation(var.get_error_trigger(), [(cg.std_string, "error")], error_conf)
+    return var
+
+
+@automation.register_action("uart.bus_save", BusSaveAction, BUS_SAVE_SCHEMA, synchronous=False)
+async def bus_save_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> cg.MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    cg.add(var.set_tx(await cg.templatable(config[CONF_TX], args, cg.int_)))
+    cg.add(var.set_rx(await cg.templatable(config[CONF_RX], args, cg.int_)))
+    cg.add(var.set_de(await cg.templatable(config[CONF_DE], args, cg.int_)))
+    cg.add(var.set_baud_rate(await cg.templatable(config[CONF_BAUD_RATE], args, cg.uint32)))
+    if saved_conf := config.get(CONF_ON_SAVED):
+        await automation.build_automation(var.get_saved_trigger(), [], saved_conf)
+    return var
+
+
+@automation.register_action("uart.bus_remove", BusRemoveAction, BUS_REMOVE_SCHEMA, synchronous=False)
+async def bus_remove_to_code(
+    config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args
+) -> cg.MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    if removed_conf := config.get(CONF_ON_REMOVED):
+        await automation.build_automation(var.get_removed_trigger(), [], removed_conf)
+    return var
+
+
+@automation.register_action("uart.bus_read", BusReadAction, BUS_READ_SCHEMA, synchronous=False)
+async def bus_read_to_code(config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args) -> cg.MockObj:
+    var = await _bus_action(config, action_id, template_arg)
+    if read_conf := config.get(CONF_ON_READ):
+        await automation.build_automation(
+            var.get_read_trigger(),
+            [
+                (cg.int_, "tx"),
+                (cg.int_, "rx"),
+                (cg.int_, "de"),
+                (cg.uint32, "baud_rate"),
+                (cg.bool_, "board"),
+                (cg.bool_, "configured"),
+            ],
+            read_conf,
+        )
+    return var
+
+
+def request_port_ids() -> None:
+    """Define UART_PORT_ID_TYPE, the type of a UART port in package_manager's runtime ids."""
+    import zlib
+
+    cg.add_define(
+        "UART_PORT_ID_TYPE",
+        cg.RawExpression(f"{zlib.crc32(b'esphome::uart::UARTComponent*') & 0xFFFFFFFF}u"),
+    )
+
+
 def request_tx_break() -> None:
     """Compile in UARTComponent::set_tx_break() for a component that holds the TX line low."""
     cg.add_define("USE_UART_TX_BREAK")
@@ -1303,8 +1420,7 @@ _platform_filter = filter_source_files_from_platform(
 )
 
 # uart_debugger.cpp is fully #ifdef'd on USE_UART_DEBUGGER, set only when a
-# debug block is configured. uart_component_rp2.cpp names Serial1 and Serial2,
-# which links arduino-pico's SerialUART objects even when nothing uses them.
+# debug block is configured; uart_virtual.cpp on USE_UART_VIRTUAL.
 _define_filter = filter_source_files_from_defines(
     {
         "uart_debugger.cpp": "USE_UART_DEBUGGER",

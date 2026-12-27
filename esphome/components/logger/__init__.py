@@ -40,7 +40,6 @@ from esphome.types import ConfigType
 _LOGGER = logging.getLogger(__name__)
 
 CODEOWNERS = ["@esphome/core"]
-DOMAIN = "logger"
 
 CONF_UART = "uart"
 CONF_BOOT_BUFFER_SIZE = "boot_buffer_size"
@@ -60,6 +59,7 @@ def _auto_load() -> list[str]:
 
 AUTO_LOAD = _auto_load
 
+DOMAIN = "logger"
 _CONSOLE_RX_BUFFER_SIZE = "console_rx_buffer_size"
 _CONSOLE_RX_EMITTED = "console_rx_emitted"
 logger_ns = cg.esphome_ns.namespace("logger")
@@ -211,6 +211,14 @@ def __getattr__(name: str) -> dict[str, list[str]]:
 
 def __dir__() -> list[str]:
     return [*globals(), *_LAZY_UART_SELECTION_TABLES]
+
+
+def _usb_serial_jtag_supported() -> bool:
+    try:
+        uart_selection(USB_SERIAL_JTAG)
+    except cv.Invalid:
+        return False
+    return True
 
 
 def uart_selection(value: Any) -> str:
@@ -370,6 +378,9 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(Logger),
             cv.Optional(CONF_BAUD_RATE, default=115200): cv.positive_int,
+            cv.Optional("nvs_namespace"): cv.All(
+                cv.only_on_esp32, cv.string_strict, cv.Length(min=1, max=15)
+            ),
             cv.Optional(CONF_TX_BUFFER_SIZE, default=512): cv.All(
                 cv.validate_bytes, cv.int_range(min=160, max=65535)
             ),
@@ -610,6 +621,26 @@ async def to_code(config: ConfigType) -> None:
                 cg.add(log.set_boot_log_level(tag, LOG_LEVELS[log_level]))
     if CORE.is_esp32 or CORE.is_host:
         cg.add(log.create_pthread_key())
+    if (hardware_uart := config.get(CONF_HARDWARE_UART)) is not None:
+        cg.add_define(f"USE_LOGGER_UART_SELECTION_{hardware_uart}")
+        cg.add_define(
+            "ESPHOME_LOGGER_UART_SELECTION",
+            cg.RawExpression(f"logger::UART_SELECTION_{hardware_uart}"),
+        )
+        # ESP8266 without serial logging never opens a port
+        cg.add_define(
+            "ESPHOME_LOGGER_UART_NAME",
+            "NONE" if CORE.is_esp8266 and baud_rate == 0 else hardware_uart,
+        )
+    if CORE.is_esp32 and (namespace := config.get("nvs_namespace")):
+        cg.add_define("USE_LOGGER_NVS_UART")
+        cg.add(log.set_nvs_namespace(namespace))
+        if (
+            baud_rate > 0
+            and hardware_uart in (UART0, UART1, UART2)
+            and _usb_serial_jtag_supported()
+        ):
+            cg.add_define("USE_LOGGER_NVS_USB_SERIAL_JTAG")
     if (uart_conf := config.get(CONF_UART)) is not None:
         # Made and attached before pre_setup(), so the boot ring keeps the logger's first line
         uart.require_virtual_uart()
@@ -630,17 +661,6 @@ async def to_code(config: ConfigType) -> None:
         cg.add_define("USE_LOGGER_LOG_RING")
         request_log_listener()
         cg.add(cg.RawExpression(f"logger::LogRing::instance().set_size({config[CONF_LOG_RING_SIZE]})"))
-    if (hardware_uart := config.get(CONF_HARDWARE_UART)) is not None:
-        cg.add_define(f"USE_LOGGER_UART_SELECTION_{hardware_uart}")
-        cg.add_define(
-            "ESPHOME_LOGGER_UART_SELECTION",
-            cg.RawExpression(f"logger::UART_SELECTION_{hardware_uart}"),
-        )
-        # ESP8266 without serial logging never opens a port
-        cg.add_define(
-            "ESPHOME_LOGGER_UART_NAME",
-            "NONE" if CORE.is_esp8266 and baud_rate == 0 else hardware_uart,
-        )
     # pre_setup() sets global_logger and must run before any other code
     # that may call ESP_LOG* (e.g. setup_preferences contains ESP_LOGVV).
     cg.add(log.pre_setup())

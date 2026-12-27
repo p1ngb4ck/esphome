@@ -42,9 +42,8 @@ CONFIG_SCHEMA = cv.Schema(
 
 
 async def to_code(config: ConfigType) -> None:
-    var = await cg.new_component(
-        config, cg.TemplateArguments(config[CONF_RX_BUFFER_SIZE])
-    )
+    uart.require_virtual_uart()
+    var = await cg.new_component(config, config[CONF_RX_BUFFER_SIZE])
     cg.add(var.set_baud_rate(config[CONF_BAUD_RATE]))
     cg.add(var.set_data_bits(config[CONF_DATA_BITS]))
     if (parity := config[CONF_PARITY]) != "NONE":

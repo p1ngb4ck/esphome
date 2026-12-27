@@ -114,6 +114,9 @@ enum UARTSelection : uint8_t {
 
 // The port chosen by hardware_uart, fixed at build time
 static constexpr UARTSelection CONFIGURED_UART_SELECTION = ESPHOME_LOGGER_UART_SELECTION;
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+static constexpr int8_t NVS_UART_USB_SERIAL_JTAG = 16;
+#endif
 #endif  // USE_ESP32 || USE_ESP8266 || USE_RP2 || USE_LIBRETINY || USE_ZEPHYR
 
 /**
@@ -151,7 +154,10 @@ class Logger final : public Component {
 #if defined(USE_ARDUINO) && !defined(USE_ESP32)
   Stream *get_hw_serial() const { return this->hw_serial_; }
 #endif
-#ifdef USE_ESP32
+#if defined(USE_ESP32) && defined(USE_LOGGER_NVS_UART) && !defined(USE_LOGGER_UART_SELECTION_USB_CDC) && \
+    !defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG)
+  uart_port_t get_uart_num() const { return this->nvs_uart_num_; }
+#elif defined(USE_ESP32)
   /// UART_NUM_0 when logging to USB
   constexpr uart_port_t get_uart_num() const {
 #if defined(USE_LOGGER_UART_SELECTION_USB_CDC) || defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG)
@@ -165,12 +171,19 @@ class Logger final : public Component {
   void create_pthread_key() { pthread_key_create(&this->log_recursion_key_, nullptr); }
 #endif
 #if defined(USE_ESP32) || defined(USE_ESP8266) || defined(USE_RP2) || defined(USE_LIBRETINY) || defined(USE_ZEPHYR)
+#ifdef USE_LOGGER_NVS_UART
+  void set_nvs_namespace(const char *ns);
+#endif
   /// Get the UART used by the logger.
 #ifdef USE_LIBRETINY
   // DEFAULT resolves to the board's default port
   constexpr UARTSelection get_uart() const {
     return CONFIGURED_UART_SELECTION == UART_SELECTION_DEFAULT ? static_cast<UARTSelection>(LT_UART_DEFAULT_SERIAL + 1)
                                                                : CONFIGURED_UART_SELECTION;
+  }
+#elif defined(USE_LOGGER_NVS_USB_SERIAL_JTAG)
+  UARTSelection get_uart() const {
+    return this->nvs_usb_serial_jtag_ ? UART_SELECTION_USB_SERIAL_JTAG : CONFIGURED_UART_SELECTION;
   }
 #else
   constexpr UARTSelection get_uart() const { return CONFIGURED_UART_SELECTION; }
@@ -394,6 +407,18 @@ class Logger final : public Component {
 
 #ifndef USE_HOST
   const LogString *get_uart_selection_();
+#ifdef USE_LOGGER_NVS_UART
+  void apply_nvs_uart_();
+  const char *nvs_namespace_{nullptr};
+#ifdef USE_ESP32
+  uart_port_t nvs_uart_num_{static_cast<uart_port_t>(CONFIGURED_UART_SELECTION)};
+#endif
+  int8_t nvs_tx_{-1};
+  int8_t nvs_rx_{-1};
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+  bool nvs_usb_serial_jtag_{false};
+#endif
+#endif
 #endif
 
 #ifdef USE_LOGGER_BOOT_LOG_BUFFER

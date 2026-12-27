@@ -10,15 +10,15 @@
 
 namespace esphome::virtual_uart {
 
-// Not templated, so the log strings exist once for all RX sizes
 void log_own_write_dropped();
 void log_inject_dropped(size_t len);
 void dump_virtual_uart_config(uart::UARTComponent *component);
 
 /// A UART configured in YAML: what its reader writes goes to on_tx, and inject_rx hands it bytes to read.
-template<size_t RX_BUFFER_SIZE>
-class VirtualUART final : public uart::VirtualUARTComponent<RX_BUFFER_SIZE>, public Component {
+class VirtualUART final : public uart::VirtualUARTComponent, public Component {
  public:
+  explicit VirtualUART(size_t rx_buffer_size) : uart::VirtualUARTComponent(rx_buffer_size) {}
+
   template<typename F> void add_on_tx_callback(F &&callback) { this->tx_callback_.add(std::forward<F>(callback)); }
 
   void write_array(const uint8_t *data, size_t len) override {
@@ -32,6 +32,11 @@ class VirtualUART final : public uart::VirtualUARTComponent<RX_BUFFER_SIZE>, pub
     this->tx_callback_.call(std::span<const uint8_t>(data, len));
     this->in_tx_ = false;
   }
+  void setup() override {
+    if (this->rx_capacity() == 0) {
+      this->mark_failed();
+    }
+  }
   uart::UARTFlushResult flush() override { return uart::UARTFlushResult::UART_FLUSH_RESULT_SUCCESS; }
   void dump_config() override { dump_virtual_uart_config(this); }
 
@@ -43,12 +48,14 @@ class VirtualUART final : public uart::VirtualUARTComponent<RX_BUFFER_SIZE>, pub
   }
   /// inject() for a constant payload in flash on ESP8266, read without a heap copy.
   void inject_progmem(const uint8_t *data, size_t len) {
-    if (len > this->rx_.free_space()) {
+    if (len > this->rx_capacity_ - this->rx_size_) {
       log_inject_dropped(len);
       return;
     }
-    for (size_t i = 0; i < len; i++)
-      this->rx_.push(progmem_read_byte(data + i));
+    for (size_t i = 0; i < len; i++) {
+      uint8_t byte = progmem_read_byte(data + i);
+      this->inject_rx(&byte, 1);
+    }
   }
 
  protected:

@@ -1,3 +1,5 @@
+# This file's presence makes pytest treat this directory as a package named
+# "uart"; required for cpp unit testing.
 from esphome.core import HexInt
 from tests.testing_helpers import ComponentManifestOverride, add_defines_to_code
 
@@ -9,6 +11,7 @@ def override_manifest(manifest: ComponentManifestOverride) -> None:
     add_defines_to_code(
         manifest,
         "USE_UART_DEBUGGER",
+        "USE_UART_VIRTUAL",
         "USE_UART_AUTO_BAUD",
         UART_AUTO_BAUD_SYNC_BYTE=HexInt(0x55),
     )

@@ -378,7 +378,25 @@ void Logger::replay_boot_logs() {
 void Logger::replay_boot_logs() { ESP_LOGW(TAG, "Boot log buffer not configured (set 'boot_log_buffer_size')"); }
 #endif  // USE_LOGGER_BOOT_LOG_BUFFER
 #ifdef USE_LOGGER_RUNTIME_TAG_LEVELS
-void Logger::set_log_level(const char *tag, uint8_t log_level) { this->log_levels_[tag] = log_level; }
+static void keep_tag_level(void *, void *, void *) {}
+
+void Logger::set_log_level(const char *tag, uint8_t log_level) {
+  auto it = this->log_levels_.find(tag);
+  if (it != this->log_levels_.end()) {
+    it->second = log_level;
+    return;
+  }
+  const char *key = tag;
+  if (note_registration(keep_tag_level, this, const_cast<char *>(tag), const_cast<char *>(tag))) {
+    const size_t len = strlen(tag) + 1;
+    char *copy = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(len);
+    if (copy == nullptr)
+      return;
+    memcpy(copy, tag, len);
+    key = copy;
+  }
+  this->log_levels_.emplace(key, log_level);
+}
 #endif
 #ifdef USE_LOGGER_BOOT_LOG_PER_TAG_LEVELS
 void Logger::set_boot_log_level(const char *tag, uint8_t log_level) { this->boot_log_levels_[tag] = log_level; }
@@ -398,6 +416,10 @@ const LogString *Logger::get_uart_selection_() {
         return LOG_STR("UART2");
     }
   }
+#endif
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+  if (this->nvs_usb_serial_jtag_)
+    return LOG_STR("USB_SERIAL_JTAG");
 #endif
   return LOG_STR(ESPHOME_LOGGER_UART_NAME);
 }

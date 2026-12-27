@@ -8,7 +8,7 @@
 #include <driver/uart.h>
 #include <soc/soc_caps.h>
 
-#ifdef USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG
+#if defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG) || defined(USE_LOGGER_NVS_USB_SERIAL_JTAG)
 #include <driver/usb_serial_jtag.h>
 #include <driver/usb_serial_jtag_vfs.h>
 #endif
@@ -28,12 +28,56 @@
 #include <cstdio>
 
 #include "esphome/core/log.h"
+#ifdef USE_LOGGER_NVS_UART
+#include <nvs.h>
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
 
 namespace esphome::logger {
 
 ESPHOME_LOG_TAG(TAG, "logger");
 
-#ifdef USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG
+#ifdef USE_LOGGER_NVS_UART
+#ifdef USE_PREFERENCES_BACKUP
+static constexpr const char *const NVS_LOG_KEYS[] = {"uart", "baud", "tx", "rx", "board"};
+static preferences::NvsSlots nvs_log_uart{
+    .name = "log_uart", .keys = NVS_LOG_KEYS, .key_count = 5, .u32_key = "baud", .written = nullptr};
+#endif
+
+void Logger::set_nvs_namespace(const char *ns) {
+  this->nvs_namespace_ = ns;
+#ifdef USE_PREFERENCES_BACKUP
+  preferences::nvs_slots_add(&nvs_log_uart, ns, this);
+#endif
+}
+
+void Logger::apply_nvs_uart_() {
+  nvs_handle_t handle;
+  if (this->nvs_namespace_ == nullptr || nvs_open(this->nvs_namespace_, NVS_READONLY, &handle) != ESP_OK)
+    return;
+  [[maybe_unused]] int8_t uart = -1;
+  uint32_t baud = 0;
+#if !defined(USE_LOGGER_UART_SELECTION_USB_CDC) && !defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG)
+  if (nvs_get_i8(handle, "uart", &uart) == ESP_OK && uart >= 0 &&
+      (uart == UART_SELECTION_UART0 || uart == UART_SELECTION_UART1
+#ifdef USE_ESP32_VARIANT_ESP32
+       || uart == UART_SELECTION_UART2
+#endif
+       ))
+    this->nvs_uart_num_ = static_cast<uart_port_t>(uart);
+#endif
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+  this->nvs_usb_serial_jtag_ = uart == NVS_UART_USB_SERIAL_JTAG;
+#endif
+  if (nvs_get_u32(handle, "baud", &baud) == ESP_OK && baud > 0)
+    this->baud_rate_ = baud;
+  nvs_get_i8(handle, "tx", &this->nvs_tx_);
+  nvs_get_i8(handle, "rx", &this->nvs_rx_);
+  nvs_close(handle);
+}
+#endif
+
+#if defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG) || defined(USE_LOGGER_NVS_USB_SERIAL_JTAG)
 // The ring buffer rejects an item larger than itself; half-size chunks fit once the previous one drains.
 static constexpr size_t USB_SERIAL_JTAG_TX_BUFFER_SIZE = 512;
 static bool usb_serial_jtag_tx_blocked = false;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
@@ -137,19 +181,43 @@ void Logger::wait_tx_done_() {
   if (usb_serial_jtag_is_connected())
     usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
 #else
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+  if (this->nvs_usb_serial_jtag_) {
+    if (usb_serial_jtag_is_connected())
+      usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
+    return;
+  }
+#endif
   uart_wait_tx_done(this->get_uart_num(), pdMS_TO_TICKS(100));
 #endif
 }
 #endif
 
 void Logger::pre_setup() {
+#ifdef USE_LOGGER_NVS_UART
+  this->apply_nvs_uart_();
+#endif
   if (this->baud_rate_ > 0) {
 #ifdef USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG
     // Install fails only on OOM at boot; without a driver, write_bytes logs an error per call
     if (!init_usb_serial_jtag())
       this->baud_rate_ = 0;
+#elif defined(USE_LOGGER_NVS_USB_SERIAL_JTAG)
+    if (!this->nvs_usb_serial_jtag_)
+      init_uart(this->get_uart_num(), this->baud_rate_, ESPHOME_LOGGER_TX_BUFFER_SIZE);
+    else if (!init_usb_serial_jtag())
+      this->baud_rate_ = 0;
 #elif !defined(USE_LOGGER_UART_SELECTION_USB_CDC)
     init_uart(this->get_uart_num(), this->baud_rate_, ESPHOME_LOGGER_TX_BUFFER_SIZE);
+#endif
+#if defined(USE_LOGGER_NVS_UART) && !defined(USE_LOGGER_UART_SELECTION_USB_CDC) && \
+    !defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG)
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+    if (!this->nvs_usb_serial_jtag_ && (this->nvs_tx_ >= 0 || this->nvs_rx_ >= 0))
+#else
+    if (this->nvs_tx_ >= 0 || this->nvs_rx_ >= 0)
+#endif
+      uart_set_pin(this->get_uart_num(), this->nvs_tx_, this->nvs_rx_, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 #endif
   }
 
@@ -178,7 +246,12 @@ size_t Logger::console_write(const uint8_t *data, size_t len) {
 #elif defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG)
   written = usb_serial_jtag_write_bytes(data, len, pdMS_TO_TICKS(20));
 #else
-  written = uart_write_bytes(this->get_uart_num(), data, len);
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+  if (this->nvs_usb_serial_jtag_)
+    written = usb_serial_jtag_write_bytes(data, len, pdMS_TO_TICKS(20));
+  else
+#endif
+    written = uart_write_bytes(this->get_uart_num(), data, len);
 #endif
   return written > 0 ? written : 0;
 }
@@ -193,6 +266,10 @@ bool Logger::console_read(uint8_t &byte) {
 #elif defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG)
   return usb_serial_jtag_read_bytes(&byte, 1, 0) > 0;
 #else
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+  if (this->nvs_usb_serial_jtag_)
+    return usb_serial_jtag_read_bytes(&byte, 1, 0) > 0;
+#endif
   return uart_read_bytes(this->get_uart_num(), &byte, 1, 0) > 0;
 #endif
 }
@@ -214,7 +291,7 @@ void log_crash_to_client() {
 // The version guard keeps builds that define USE_ESP32_LOG_V2 unconditionally (static analysis) off
 // IDF log headers that only 6.1 and later have
 #if defined(USE_ESP32_LOG_V2) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#if __has_include(<esp_log_message.h>)
 #include <esp_log_message.h>
 #else
 #include <esp_private/log_message.h>

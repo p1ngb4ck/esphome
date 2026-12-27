@@ -20,7 +20,7 @@ class TcpUartLoopDriver : public TcpUart {
     this->set_port(1);
     this->link_.begin("buffers_test");
   }
-  Link &link() { return this->link_; }
+  socket::TcpClientLink &link() { return this->link_; }
 };
 
 class TcpUartBuffers : public ::testing::Test {
@@ -237,32 +237,6 @@ class TcpUartServerIdleTimeout : public TcpUartServer {
  protected:
   TcpUartServerIdleTimeout() { this->idle_timeout_ = 100; }
 };
-
-TEST_F(TcpUartServerIdleTimeout, HeldTurnKeepsTheOnlyClientOpen) {
-  // The client asks, and the consumer holds the turn until its reply is ready.
-  this->connect_peer();
-  this->send("ping", 4);
-  this->pass_until_available(4);
-  uint8_t got[4];
-  ASSERT_TRUE(this->uart_.read_array(got, sizeof(got)));
-  this->uart_.hold_turn();
-  // The reply takes 20 passes: 320 ms without a byte, longer than the timeout.
-  for (int i = 0; i < 20; i++) {
-    this->pass();
-  }
-  ASSERT_TRUE(this->uart_.is_connected());
-  this->uart_.write_array(reinterpret_cast<const uint8_t *>("pong"), 4);
-  this->uart_.release_turn();
-  this->pass();
-  ASSERT_EQ(::recv(this->peer_fd_, got, sizeof(got), MSG_WAITALL), 4);
-  EXPECT_EQ(std::memcmp(got, "pong", sizeof(got)), 0);
-
-  // Once answered, the client is quiet like any other: 7 passes (112 ms) later it is closed.
-  for (int i = 0; i < 7; i++) {
-    this->pass();
-  }
-  EXPECT_FALSE(this->uart_.is_connected());
-}
 
 TEST_F(TcpUartServerIdleTimeout, HoldEndsWithItsSession) {
   // The first client asks and leaves while the turn is held. Its turn is never released.

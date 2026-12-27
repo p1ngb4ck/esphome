@@ -22,6 +22,10 @@
 #include <string>
 #endif
 
+namespace esphome {
+extern bool (*api_connected_hook)();
+}
+
 namespace esphome::noise {
 
 /** Noise_NNpsk0 session for a byte stream between two devices that share a key, in the api's frame format.
@@ -318,9 +322,9 @@ class NoiseStream {
         this->hold_ms_ = 0;
       }
     }
-#if defined(USE_NOISE_SPARE_EPHEMERAL) && !defined(USE_API)
+#ifdef USE_NOISE_SPARE_EPHEMERAL
     // With the api, APIServer::loop refills it under its connect grace
-    if (!this->initiator_ && !has_spare_ephemeral()) {
+    if (api_connected_hook == nullptr && !this->initiator_ && !has_spare_ephemeral()) {
       // Generating the key pair cannot be split across loop passes
       UnavoidableBlockingScope scope;
       prepare_spare_ephemeral();

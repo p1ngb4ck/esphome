@@ -16,7 +16,7 @@ ESPHOME_LOG_TAG(TAG, "uart_debug");
 
 UARTDebugger::UARTDebugger(UARTComponent *parent) {
   this->parent_ = parent;
-  parent->add_debug_callback([this](UARTDirection direction, uint8_t byte, StringRef debug_prefix) {
+  parent->add_debug_callback([this](UARTDirection direction, uint8_t byte) {
     if (!this->is_my_direction_(direction) || this->is_recursive_()) {
       return;
     }
@@ -81,7 +81,7 @@ void UARTDebugger::fire_trigger_() {
   this->is_triggering_ = true;
 #ifdef UART_DEBUGGER_ADD_SETTINGS
   if (this->debug_add_settings_) {
-    static const char *const PARITY_NAMES[] = {"NONE", "EVEN", "ODD"};
+    static const char *const PARITY_NAMES[] = {"NONE", "EVEN", "ODD", "MARK", "SPACE"};
     char settings[32];
     snprintf(settings, sizeof(settings), "|%" PRIu32 ":%u:%s:%u|", this->parent_->get_baud_rate(),
              this->parent_->get_data_bits(), PARITY_NAMES[this->parent_->get_parity()],

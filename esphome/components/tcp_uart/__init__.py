@@ -54,7 +54,6 @@ BASE_SCHEMA = cv.Schema(
 ).extend(cv.COMPONENT_SCHEMA)
 
 
-
 def _consume_replacement_socket(config: ConfigType) -> ConfigType:
     # A full pool accepts the new client before it closes the quietest one, so for a moment it
     # holds max_connections + 1 sockets; without the spare that accept can fail with ENFILE.

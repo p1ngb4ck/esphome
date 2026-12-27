@@ -27,6 +27,7 @@ DOMAIN = "uart_tcp"
 DEPENDENCIES = ["network", "uart"]
 AUTO_LOAD = noise.stream_auto_load(DOMAIN, ["socket"])
 MULTI_CONF = True
+PACKAGE_CORE_DEFINES = ("USE_UART_TCP_FORWARDS", "USE_UART_TCP_RFC2217")
 
 CONF_UART_TCP_ID = "uart_tcp_id"
 
@@ -62,7 +63,7 @@ BASE_SCHEMA = cv.Schema(
 def _consume_sockets(config: ConfigType) -> ConfigType:
     # The role can change at runtime, so every entry holds a listen socket;
     # forwards hold one per runner at the most.
-    count = MAX_RUNNERS if config[CONF_ROLE] == ROLE_FORWARDS else 1
+    count = config[CONF_RUNNERS] if config[CONF_ROLE] == ROLE_FORWARDS else 1
     socket.consume_sockets(count, DOMAIN, socket.SocketType.TCP_LISTEN)(config)
     return socket.consume_sockets(count, DOMAIN)(config)
 
@@ -100,6 +101,8 @@ CONFIG_SCHEMA = cv.All(
 def _final_validate(config: ConfigType) -> ConfigType:
     # A second reader would split the bytes with this one, and every connect
     # discards what the other reader has not read yet.
+    full_config = fv.full_config.get()
+    data = full_config.data.setdefault(DOMAIN, {})
     uart.claim_exclusive(config, DOMAIN)
 
     if config[CONF_ROLE] == "server":
@@ -183,9 +186,13 @@ def _forwardable_uarts() -> list[ID]:
 async def _forwards_to_code(config: ConfigType) -> None:
     from esphome.components.storage import request_storage_worker
 
-    # In PSRAM, as its runners
-    create = cg.MockObj(str(UartTcpForwards), "::").create()
-    var = cg.Pvariable(config[CONF_ID], create)
+    from esphome.components.package_manager import build as package_build
+
+    if package_build.package_pass():
+        var = cg.new_Pvariable(config[CONF_ID])
+    else:
+        create = cg.MockObj(str(UartTcpForwards), "::").create()
+        var = cg.Pvariable(config[CONF_ID], create)
     await cg.register_component(var, config)
     cg.add_define("USE_UART_TCP_FORWARDS")
     socket.require_tcp_listener()

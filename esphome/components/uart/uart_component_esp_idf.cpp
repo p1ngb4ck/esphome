@@ -22,10 +22,143 @@
 #ifdef USE_LOGGER
 #include "esphome/components/logger/logger.h"
 #endif
+#ifdef USE_UART_NVS_PINS
+#include <nvs.h>
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
 
 namespace esphome::uart {
 
 ESPHOME_LOG_TAG(TAG, "uart");
+
+#ifdef USE_UART_NVS_PINS
+#if defined(USE_PREFERENCES_BACKUP)
+static constexpr const char *const NVS_PORT_KEYS[] = {"tx", "rx", "de", "baud", "board"};
+
+static void nvs_port_written(void *slot) {
+  auto *port = static_cast<IDFUARTComponent *>(slot);
+  if (!port->is_configured())
+    port->setup();
+}
+
+static uint8_t nvs_port_pins(const void *slot, int8_t *out, uint8_t max) {
+  return static_cast<const IDFUARTComponent *>(slot)->used_pins(out, max);
+}
+
+static preferences::NvsSlots nvs_ports{.name = "uart_ports",
+                                       .keys = NVS_PORT_KEYS,
+                                       .key_count = 5,
+                                       .u32_key = "baud",
+                                       .written = nvs_port_written,
+                                       .pins = nvs_port_pins};
+#endif
+
+#if defined(USE_PREFERENCES_BACKUP)
+static bool port_pin_ok(int pin) {
+  return pin >= 0 && pin < GPIO_NUM_MAX && GPIO_IS_VALID_GPIO(pin) && pin != U0TXD_GPIO_NUM && pin != U0RXD_GPIO_NUM;
+}
+
+const char *IDFUARTComponent::bus_save(int tx, int rx, int de, uint32_t baud, preferences::NvsSlotsDone &&done,
+                                       const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a port slot";
+  if (this->nvs_board_)
+    return "board port";
+  if (tx < 0 && rx < 0)
+    return "no pin";
+  for (int pin : {tx, rx, de}) {
+    if (pin >= 0 && !port_pin_ok(pin))
+      return "invalid pin";
+    if (pin >= 0 && preferences::nvs_slots_pin_in_use(pin, this))
+      return "pin in use";
+  }
+  if (tx >= 0 && !GPIO_IS_VALID_OUTPUT_GPIO(tx))
+    return "invalid pin";
+  if (de >= 0 && !GPIO_IS_VALID_OUTPUT_GPIO(de))
+    return "invalid pin";
+  if ((tx >= 0 && (tx == rx || tx == de)) || (rx >= 0 && rx == de))
+    return "same pin";
+  if (baud < 300 || baud > 5000000)
+    return "baud rate out of range";
+  char text[4][preferences::NvsSlots::VALUE_LEN];
+  snprintf(text[0], sizeof(text[0]), "%d", tx);
+  snprintf(text[1], sizeof(text[1]), "%d", rx);
+  snprintf(text[2], sizeof(text[2]), "%d", de);
+  snprintf(text[3], sizeof(text[3]), "%" PRIu32, baud);
+  const char *values[] = {text[0], text[1], de >= 0 ? text[2] : "", text[3], nullptr};
+  return preferences::nvs_slots_save(
+      &nvs_ports, this, values,
+      [this, done = std::move(done)](const char *error, const char *const *read) {
+        if (error == nullptr && !this->nvs_configured_)
+          this->setup();
+        if (done)
+          done(error, read);
+      },
+      owner);
+}
+
+const char *IDFUARTComponent::bus_remove(preferences::NvsSlotsDone &&done, const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a port slot";
+  if (this->nvs_board_)
+    return "board port";
+  return preferences::nvs_slots_clear(&nvs_ports, this, std::move(done), owner);
+}
+
+const char *IDFUARTComponent::bus_read(preferences::NvsSlotsDone &&done, const void *owner) {
+  if (this->nvs_namespace_ == nullptr)
+    return "not a port slot";
+  return preferences::nvs_slots_load(&nvs_ports, this, std::move(done), owner);
+}
+#endif
+
+uint8_t IDFUARTComponent::used_pins(int8_t *out, uint8_t max) const {
+  if (this->nvs_namespace_ == nullptr || !this->nvs_configured_)
+    return 0;
+  uint8_t count = 0;
+  for (InternalGPIOPin *pin : {this->tx_pin_, this->rx_pin_, this->flow_control_pin_}) {
+    if (pin != nullptr && count < max)
+      out[count++] = static_cast<int8_t>(pin->get_pin());
+  }
+  return count;
+}
+
+void IDFUARTComponent::set_nvs_namespace(const char *ns) {
+  this->nvs_namespace_ = ns;
+#if defined(USE_PREFERENCES_BACKUP)
+  preferences::nvs_slots_add(&nvs_ports, ns, this);
+#endif
+}
+
+bool IDFUARTComponent::apply_nvs_pins_() {
+  nvs_handle_t handle;
+  if (nvs_open(this->nvs_namespace_, NVS_READONLY, &handle) != ESP_OK)
+    return false;
+  int8_t tx = -1;
+  int8_t rx = -1;
+  int8_t de = -1;
+  nvs_get_i8(handle, "tx", &tx);
+  nvs_get_i8(handle, "rx", &rx);
+  nvs_get_i8(handle, "de", &de);
+  uint32_t baud = 0;
+  nvs_get_u32(handle, "baud", &baud);
+  int8_t board = 0;
+  nvs_get_i8(handle, "board", &board);
+  this->nvs_board_ = board == 1;
+  nvs_close(handle);
+  if ((tx < 0 && rx < 0) || tx >= GPIO_NUM_MAX || rx >= GPIO_NUM_MAX || de >= GPIO_NUM_MAX)
+    return false;
+  if (tx >= 0)
+    this->tx_pin_ = internal_pin_from_number(tx, gpio::FLAG_OUTPUT);
+  if (rx >= 0)
+    this->rx_pin_ = internal_pin_from_number(rx, gpio::FLAG_INPUT);
+  if (de >= 0)
+    this->flow_control_pin_ = internal_pin_from_number(de, gpio::FLAG_OUTPUT);
+  if (baud > 0)
+    this->baud_rate_ = baud;
+  return true;
+}
+#endif
 
 /// Check if a pin number matches one of the default UART0 GPIO pins.
 /// These pins may have residual IOMUX state from the ROM bootloader that
@@ -138,6 +271,15 @@ uart_config_t IDFUARTComponent::get_config_() {
 
 void IDFUARTComponent::setup() {
   static uint8_t next_uart_num = 0;
+#ifdef USE_UART_NVS_PINS
+  if (this->nvs_namespace_ != nullptr) {
+    this->nvs_configured_ = this->apply_nvs_pins_();
+    if (!this->nvs_configured_) {
+      ESP_LOGD(TAG, "%s: no port configured", this->nvs_namespace_);
+      return;
+    }
+  }
+#endif
 
 #ifdef USE_LOGGER
   bool logger_uses_hardware_uart = true;
@@ -161,6 +303,11 @@ void IDFUARTComponent::setup() {
     next_uart_num++;
   }
 #endif  // USE_LOGGER
+
+#ifdef USE_UART_NVS_PINS
+  if (this->nvs_namespace_ != nullptr && next_uart_num == UART_NUM_0)
+    next_uart_num++;
+#endif
 
   if (next_uart_num >= SOC_UART_NUM) {
     ESP_LOGW(TAG, "Maximum number of UART components created already");
@@ -477,7 +624,7 @@ void IDFUARTComponent::write_array(const uint8_t *data, size_t len) {
   }
 #ifdef USE_UART_DEBUGGER
   for (size_t i = 0; i < len; i++) {
-    this->debug_callback_.call(UART_DIRECTION_TX, data[i], StringRef());
+    this->debug_callback_.call(UART_DIRECTION_TX, data[i]);
   }
 #endif
 }
@@ -516,7 +663,7 @@ bool IDFUARTComponent::read_array(uint8_t *data, size_t len) {
     read_len = uart_read_bytes(this->uart_num_, data + (len - length_to_read), length_to_read, 20 / portTICK_PERIOD_MS);
 #ifdef USE_UART_DEBUGGER
   for (size_t i = 0; i < len; i++) {
-    this->debug_callback_.call(UART_DIRECTION_RX, data[i], StringRef());
+    this->debug_callback_.call(UART_DIRECTION_RX, data[i]);
   }
 #endif
   return read_len == (int32_t) length_to_read;

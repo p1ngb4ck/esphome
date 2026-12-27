@@ -6,7 +6,7 @@
 
 namespace esphome::logger {
 
-#ifdef USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG
+#if defined(USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG) || defined(USE_LOGGER_NVS_USB_SERIAL_JTAG)
 void write_usb_serial_jtag_line(const char *msg, size_t len);
 #endif
 
@@ -27,6 +27,12 @@ inline void HOT Logger::write_msg_(const char *msg, uint16_t len) {
   fwrite(msg, 1, len, stdout);
 #endif
 #else
+#ifdef USE_LOGGER_NVS_USB_SERIAL_JTAG
+  if (this->nvs_usb_serial_jtag_) {
+    write_usb_serial_jtag_line(msg, len);
+    return;
+  }
+#endif
   // Regular UART - single write including newline (already in buffer)
   uart_write_bytes(this->get_uart_num(), msg, len);
 #endif

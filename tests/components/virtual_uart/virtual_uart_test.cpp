@@ -12,7 +12,7 @@ namespace esphome::virtual_uart::testing {
 static constexpr uint8_t FRAME[] = {0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x84, 0x0A};
 
 TEST(VirtualUART, WrittenBytesGoToOnTx) {
-  VirtualUART<16> uart;
+  VirtualUART uart(16);
   std::vector<std::vector<uint8_t>> sent;
   uart.add_on_tx_callback([&sent](std::span<const uint8_t> data) { sent.emplace_back(data.begin(), data.end()); });
   uart.write_array(FRAME, sizeof(FRAME));
@@ -23,7 +23,7 @@ TEST(VirtualUART, WrittenBytesGoToOnTx) {
 }
 
 TEST(VirtualUART, OnTxThatWritesToItsOwnUartIsDropped) {
-  VirtualUART<16> uart;
+  VirtualUART uart(16);
   int calls = 0;
   // An echo to the same UART would call on_tx again without end
   uart.add_on_tx_callback([&uart, &calls](std::span<const uint8_t> data) {
@@ -40,7 +40,7 @@ TEST(VirtualUART, OnTxThatWritesToItsOwnUartIsDropped) {
 // inject_progmem() is the ESP8266 path for constant payloads; on host it reads plain memory
 TEST(VirtualUART, InjectedBytesAreRead) {
   for (bool progmem : {false, true}) {
-    VirtualUART<16> uart;
+    VirtualUART uart(16);
     progmem ? uart.inject_progmem(FRAME, sizeof(FRAME)) : uart.inject(FRAME, sizeof(FRAME));
     ASSERT_EQ(uart.available(), sizeof(FRAME));
     uint8_t out[sizeof(FRAME)];
@@ -52,7 +52,7 @@ TEST(VirtualUART, InjectedBytesAreRead) {
 
 TEST(VirtualUART, BlockThatDoesNotFitIsDropped) {
   for (bool progmem : {false, true}) {
-    VirtualUART<4> uart;
+    VirtualUART uart(4);
     progmem ? uart.inject_progmem(FRAME, sizeof(FRAME)) : uart.inject(FRAME, sizeof(FRAME));
     EXPECT_EQ(uart.available(), 0u);
   }

@@ -36,7 +36,7 @@ class VirtualUARTComponent : public UARTComponent {
   void debug_tx_(const uint8_t *data, size_t len) {
 #ifdef USE_UART_DEBUGGER
     for (size_t i = 0; i < len; i++)
-      this->debug_callback_.call(UART_DIRECTION_TX, data[i], StringRef());
+      this->debug_callback_.call(UART_DIRECTION_TX, data[i]);
 #endif
   }
   /// Replace the RX ring by an empty one of size bytes (0: none); false when it could not be allocated.

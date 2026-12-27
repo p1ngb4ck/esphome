@@ -8,6 +8,9 @@
 #ifdef USE_UART_WAKE_LOOP_ON_RX
 #include <driver/uart_select.h>
 #endif
+#if defined(USE_UART_NVS_PINS) && defined(USE_PREFERENCES_BACKUP)
+#include "esphome/components/preferences/nvs_slots.h"
+#endif
 
 namespace esphome::uart {
 
@@ -43,6 +46,18 @@ class IDFUARTComponent final : public UARTComponent, public Component {
   void set_tx_buffer_size(size_t tx_buffer_size) { this->tx_buffer_size_ = tx_buffer_size; }
 
   void set_clock_source(uart_sclk_t clock_source) { this->clock_source_ = static_cast<uint8_t>(clock_source); }
+#ifdef USE_UART_NVS_PINS
+  void set_nvs_namespace(const char *ns);
+  const char *get_nvs_namespace() const { return this->nvs_namespace_; }
+  bool is_configured() const { return this->nvs_configured_; }
+  uint8_t used_pins(int8_t *out, uint8_t max) const;
+#ifdef USE_PREFERENCES_BACKUP
+  const char *bus_save(int tx, int rx, int de, uint32_t baud, preferences::NvsSlotsDone &&done,
+                       const void *owner = nullptr);
+  const char *bus_remove(preferences::NvsSlotsDone &&done, const void *owner = nullptr);
+  const char *bus_read(preferences::NvsSlotsDone &&done, const void *owner = nullptr);
+#endif
+#endif
 
   uint8_t get_hw_serial_number() { return this->uart_num_; }
 
@@ -102,6 +117,12 @@ class IDFUARTComponent final : public UARTComponent, public Component {
   esp_err_t apply_line_settings_();
   uart_port_t uart_num_{UART_NUM_MAX};
   uart_config_t get_config_();
+#ifdef USE_UART_NVS_PINS
+  bool apply_nvs_pins_();
+  const char *nvs_namespace_{nullptr};
+  bool nvs_configured_{true};
+  bool nvs_board_{false};
+#endif
 
   struct Framing {
     uint32_t baud_rate;

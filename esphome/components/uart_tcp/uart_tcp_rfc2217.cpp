@@ -279,6 +279,13 @@ void UartTcp::rfc_apply_line_(uint8_t command, const uint8_t *value, size_t len)
 }
 
 void UartTcp::rfc_control_(uint8_t value) {
+#ifdef USE_UART_TCP_MODEM_CONTROL
+  // The channel's lines: an earlier session or a replug may have changed them
+  if (this->modem_ != nullptr) {
+    this->rfc_.dtr = this->modem_->get_dtr();
+    this->rfc_.rts = this->modem_->get_rts();
+  }
+#endif
   uint8_t reply;
   switch (value) {
     case CONTROL_FLOW_REQUEST:
@@ -313,6 +320,12 @@ void UartTcp::rfc_control_(uint8_t value) {
 #endif
       reply = value <= CONTROL_DTR_OFF ? (this->rfc_.dtr ? CONTROL_DTR_ON : CONTROL_DTR_OFF)
                                        : (this->rfc_.rts ? CONTROL_RTS_ON : CONTROL_RTS_OFF);
+#ifdef USE_UART_TCP_MODEM_CONTROL
+      // pyserial gives up on the whole port when one line is answered otherwise
+      if (this->modem_ != nullptr && this->modem_->is_connected() &&
+          !(value <= CONTROL_DTR_OFF ? this->modem_->has_dtr() : this->modem_->has_rts()))
+        reply = value;
+#endif
       break;
     }
     case CONTROL_DTR_REQUEST:

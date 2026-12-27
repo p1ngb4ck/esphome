@@ -3,6 +3,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/preferences.h"
 #include "esphome/core/progmem.h"
 
 #include <algorithm>
@@ -22,6 +23,21 @@ void NoiseContext::load_psk(psk_t &out) const {
   }
   progmem_memcpy(out.data(), this->psk_, out.size());
 }
+
+#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+bool load_saved_noise_psk(psk_t &out) {
+  psk_t saved;
+#ifdef USE_PREFERENCE_KEY_LOOKUP
+  const bool loaded = global_preferences->load_from_key(NOISE_PSK_PREF_HASH, saved.data(), saved.size());
+#else
+  const bool loaded = global_preferences->make_preference<psk_t>(NOISE_PSK_PREF_HASH, true).load(&saved);
+#endif
+  if (!loaded || NoiseContext::is_all_zeros(saved))
+    return false;
+  out = saved;
+  return true;
+}
+#endif
 
 #ifdef USE_NOISE_SPARE_EPHEMERAL
 static constexpr size_t PRIVATE_KEY_SIZE = SPARE_EPHEMERAL_KEY_SIZE;

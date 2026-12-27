@@ -24,6 +24,27 @@ static constexpr uint32_t DEFAULT_BAUD_RATE = 115200;
 // Parity in the file, by UARTParityOptions
 static constexpr char PARITY_CHARS[] = "NEOMS";
 
+UartTcpForwards *global_forwards = nullptr;
+
+UartTcpForwards::~UartTcpForwards() {
+  if (global_forwards == this)
+    global_forwards = nullptr;
+  this->release_buffer_();
+  if (this->runners_ != nullptr) {
+    for (size_t i = 0; i < this->count_; i++)
+      this->runners_[i].~UartTcp();
+    RAMAllocator<UartTcp>(RAMAllocator<UartTcp>::ALLOC_EXTERNAL).deallocate(this->runners_, this->count_);
+  }
+  if (this->settings_ != nullptr)
+    RAMAllocator<UartTcp::Settings>(RAMAllocator<UartTcp::Settings>::ALLOC_EXTERNAL).deallocate(this->settings_, this->count_);
+  if (this->lines_ != nullptr)
+    RAMAllocator<Line>(RAMAllocator<Line>::ALLOC_EXTERNAL).deallocate(this->lines_, this->count_);
+  if (this->prefs_ != nullptr)
+    RAMAllocator<Prefs>(RAMAllocator<Prefs>::ALLOC_EXTERNAL).deallocate(this->prefs_, 1);
+  if (this->uarts_ != nullptr)
+    RAMAllocator<Uart>(RAMAllocator<Uart>::ALLOC_EXTERNAL).deallocate(this->uarts_, this->uart_capacity_);
+}
+
 UartTcpForwards *UartTcpForwards::create() {
   void *mem = RAMAllocator<UartTcpForwards>(RAMAllocator<UartTcpForwards>::ALLOC_EXTERNAL).allocate(1);
   if (mem != nullptr)
@@ -55,7 +76,8 @@ void UartTcpForwards::setup() {
     return;
   }
   this->pref_ = global_preferences->make_preference<Prefs>(this->settings_key_, true);
-  if (!this->pref_.load(this->prefs_) || this->prefs_->runners < MIN_RUNNERS || this->prefs_->runners > MAX_RUNNERS) {
+  if (!this->pref_.load(this->prefs_) || this->prefs_->runners < MIN_RUNNERS ||
+      this->prefs_->runners > this->runners_default_) {
     this->prefs_->runners = this->runners_default_;
     std::snprintf(this->prefs_->path, PATH_MAX_LEN, "%s", this->path_default_);
   }
@@ -78,6 +100,7 @@ void UartTcpForwards::setup() {
     this->runners_[i].setup_runner(this, &this->settings_[i]);
     this->runners_[i].set_on_connection([](void *self, bool) { static_cast<UartTcpForwards *>(self)->changed_(); }, this);
   }
+  global_forwards = this;
   this->disable_loop();
 #ifndef USE_STORAGE_TRANSFER_BUFFER
   ESP_LOGE(TAG, "The settings file needs the storage's transfer buffer (psram transfer buffer)");
@@ -135,6 +158,9 @@ void UartTcpForwards::dump_config() {
 }
 
 void UartTcpForwards::on_shutdown() {
+  if (global_forwards == this)
+    global_forwards = nullptr;
+  this->change_cb_ = nullptr;
   for (size_t i = 0; i < this->count_; i++) {
     this->runners_[i].on_shutdown();
   }
@@ -149,7 +175,7 @@ void UartTcpForwards::save_prefs_() {
 }
 
 void UartTcpForwards::set_runner_count(uint8_t count) {
-  if (this->prefs_ == nullptr || count < MIN_RUNNERS || count > MAX_RUNNERS) {
+  if (this->prefs_ == nullptr || count < MIN_RUNNERS || count > this->runners_default_) {
     return;
   }
   this->prefs_->runners = count;

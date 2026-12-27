@@ -31,6 +31,8 @@ class UartTcpForwards : public Component {
 
   /// The object in PSRAM. Without PSRAM a plain one that fails its setup; no working copy in internal RAM.
   static UartTcpForwards *create();
+  UartTcpForwards() = default;
+  ~UartTcpForwards();
   /// The UART list, in PSRAM.
   void init_uarts(size_t count);
   void add_uart(uart::UARTComponent *uart, const char *name) {
@@ -51,10 +53,12 @@ class UartTcpForwards : public Component {
   void loop() override;
   void dump_config() override;
   void on_shutdown() override;
+  bool teardown() override { return !this->busy_; }
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
   /// Runners made at this boot.
   uint8_t get_runner_count() const { return this->count_; }
+  uint8_t get_max_runners() const { return this->runners_default_; }
   /// Saved; used from the next boot.
   uint8_t get_saved_runner_count() const { return this->prefs_ != nullptr ? this->prefs_->runners : 0; }
   void set_runner_count(uint8_t count);
@@ -165,6 +169,8 @@ class UartTcpForwards : public Component {
   // create() found no PSRAM: setup() fails.
   bool no_psram_{false};
 };
+
+extern UartTcpForwards *global_forwards;
 
 }  // namespace esphome::uart_tcp
 

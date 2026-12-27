@@ -264,7 +264,7 @@ def consume_role_sockets(
         server = config[CONF_ROLE] == "server"
         if server:
             consume_sockets(1, component, SocketType.TCP_LISTEN)(config)
-        count = config.get(connections_key, 1) if server and connections_key else 1
+        count = config[connections_key] if server and connections_key else 1
         return consume_sockets(count, component)(config)
 
     return validator

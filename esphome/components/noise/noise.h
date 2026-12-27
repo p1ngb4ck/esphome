@@ -38,6 +38,12 @@ class NoiseContext {
   const uint8_t *psk_{nullptr};
 };
 
+static constexpr uint32_t NOISE_PSK_PREF_HASH = 88491486UL;
+
+#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+bool load_saved_noise_psk(psk_t &out);
+#endif
+
 /// Convert a noise error code to a readable error
 const LogString *noise_err_to_logstr(int err);
 

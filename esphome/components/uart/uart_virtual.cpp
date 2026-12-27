@@ -69,7 +69,7 @@ bool VirtualUARTComponent::read_array(uint8_t *data, size_t len) {
   this->rx_size_ -= len;
 #ifdef USE_UART_DEBUGGER
   for (size_t i = 0; i < len; i++)
-    this->debug_callback_.call(UART_DIRECTION_RX, data[i], StringRef());
+    this->debug_callback_.call(UART_DIRECTION_RX, data[i]);
 #endif
   return true;
 }
