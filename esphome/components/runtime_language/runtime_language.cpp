@@ -3,21 +3,45 @@
 #ifdef USE_RUNTIME_LANGUAGE
 
 #include "esphome/core/log.h"
+#include "esphome/components/json/json_util.h"
 #ifdef USE_STORAGE_TRANSFER_BUFFER
 #include "esphome/components/storage/transfer_buffer.h"
+#endif
+#ifdef USE_ESP32_PREFERENCES_STORAGE
+#include "esphome/components/preferences/preferences_store.h"
+#else
+#include "esphome/components/binary_storage/nvs_store.h"
 #endif
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 #include <esp_heap_caps.h>
+#include <esp_rom_crc.h>
 
 namespace esphome::runtime_language {
 
 static const char *const TAG = "runtime_language";
 static constexpr size_t READ_CHUNK = 32 * 1024;
 static constexpr size_t TEMPLATE_CHUNK = 16 * 1024;
+static const char *const LANGUAGE_SUFFIX = ".yaml";
+static const char *const COMMAND_LOAD = "language_load";
+static const char *const COMMAND_LOAD_ARG = "path";
+static const char *const COMMAND_LOAD_NVS = "nvs";
+static const char *const NEW_SUFFIX = ".new";
+static const char *const NOT_KEPT = "not kept for the next start";
+static const char *const NO_FOLDER = "the storage of the language folder is not there";
+
+// Two of these texts with their end marks fill one NVS page.
+static constexpr size_t PART_TEXT = 1983;
+static constexpr size_t PART_SLOT = PART_TEXT + 1;
+static constexpr size_t PART_KEY = 8;
+static const char *const KEPT_NS = "language";
+static const char *const KEPT_META = "meta";
+static constexpr char KEPT_SLOT_A = 'a';
+static constexpr char KEPT_SLOT_B = 'b';
 
 using storage::StorageError;
 
@@ -39,9 +63,34 @@ static std::vector<Binding, RAMAllocator<Binding>> &bindings() {
   return list;
 }
 
-void bind_label(lv_obj_t *label, uint16_t key) { bindings().push_back(Binding{label, key, false}); }
+static void unbind_label(void *, void *label, void *) {
+  auto &list = bindings();
+  list.erase(std::remove_if(list.begin(), list.end(), [label](const Binding &b) { return b.label == label; }), list.end());
+}
 
-void bind_label_copy(lv_obj_t *label, uint16_t key) { bindings().push_back(Binding{label, key, true}); }
+static const char *loaded_text(uint16_t key) {
+  return global_runtime_language != nullptr ? global_runtime_language->loaded_text(key) : nullptr;
+}
+
+void bind_label(lv_obj_t *label, uint16_t key) {
+  bindings().push_back(Binding{label, key, false});
+  note_registration(unbind_label, nullptr, label, nullptr);
+  if (const char *text = loaded_text(key))
+    lv_label_set_text_static(label, text);
+}
+
+void bind_label_copy(lv_obj_t *label, uint16_t key) {
+  bindings().push_back(Binding{label, key, true});
+  note_registration(unbind_label, nullptr, label, nullptr);
+  if (const char *text = loaded_text(key))
+    lv_label_set_text(label, text);
+}
+
+void label_deleted(lv_event_t *event) {
+  void *label = lv_event_get_current_target(event);
+  undo_registration_scope(label);
+  unbind_label(nullptr, label, nullptr);
+}
 
 static bool shows(const char *now, const char *text) {
   const size_t n = strlen(now);
@@ -50,6 +99,50 @@ static bool shows(const char *now, const char *text) {
   return strcmp(now, text) == 0;
 }
 #endif
+
+static size_t parts_of(size_t size) { return (size + PART_TEXT - 1) / PART_TEXT; }
+
+static size_t part_size(size_t size, size_t part) { return std::min(PART_TEXT, size - part * PART_TEXT); }
+
+static size_t block_size(size_t size) { return size + parts_of(size) + 1; }
+
+static void spread_parts(char *block, size_t size) {
+  for (size_t i = parts_of(size); i-- > 0;) {
+    const size_t len = part_size(size, i);
+    memmove(block + i * PART_SLOT, block + i * PART_TEXT, len);
+    block[i * PART_SLOT + len] = '\0';
+  }
+}
+
+static void join_parts(char *block, size_t size) {
+  for (size_t i = 1; i < parts_of(size); i++)
+    memmove(block + i * PART_TEXT, block + i * PART_SLOT, part_size(size, i));
+}
+
+static void part_key(char *out, char slot, size_t part) {
+  snprintf(out, PART_KEY, "%c%u", slot, static_cast<uint16_t>(part));
+}
+
+static storage::KeyValueStorage *kept_store() {
+#ifdef USE_ESP32_PREFERENCES_STORAGE
+  return preferences::settings_store();
+#else
+  static binary_storage::NVSStore store;
+  return &store;
+#endif
+}
+
+static void name_of(const char *path, char *out, size_t size) {
+  const char *base = strrchr(path, '/');
+  base = base != nullptr ? base + 1 : path;
+  size_t len = strlen(base);
+  const size_t suffix = strlen(LANGUAGE_SUFFIX);
+  if (len > suffix && strcasecmp(base + len - suffix, LANGUAGE_SUFFIX) == 0)
+    len -= suffix;
+  len = std::min(len, size - 1);
+  memcpy(out, base, len);
+  out[len] = '\0';
+}
 
 RuntimeLanguage::RuntimeLanguage() { global_runtime_language = this; }
 
@@ -67,20 +160,34 @@ void RuntimeLanguage::setup() {
     return;
   }
   strncpy(this->names_->dir, this->dir_, PATH_MAX_LEN - 1);
+  global_commands.add_provider(this);
+  if (this->list_pending_) {
+    this->list_pending_ = false;
+    this->list_fetch();
+  }
   this->pref_ = global_preferences->make_preference<SavedPath>(fnv1_hash("i18n_language"));
   SavedPath saved{};
   if (this->pref_.load(&saved)) {
     saved.path[PATH_MAX_LEN - 1] = '\0';
     strncpy(this->names_->saved, saved.path, PATH_MAX_LEN - 1);
   }
-  if (this->names_->saved[0] == '\0')
-    return;
-  if (storage::global_storage_registry != nullptr) {
+  if (this->names_->saved[0] != '\0' && storage::global_storage_registry != nullptr) {
     storage::global_storage_registry->add_on_registered_callback([this](storage::Storage *) {
       this->defer([this]() { this->retry_saved_(); });
     });
   }
-  this->retry_saved_();
+  if (!this->kept_read_())
+    this->retry_saved_();
+}
+
+bool RuntimeLanguage::teardown() {
+  if (!package_stopping)
+    return true;
+  if (this->kv_busy_)
+    return false;
+  if (this->rtl_switch_ != nullptr)
+    this->rtl_switch_(false);
+  return true;
 }
 
 void RuntimeLanguage::dump_config() {
@@ -93,10 +200,32 @@ void RuntimeLanguage::dump_config() {
                 this->get_path()[0] != '\0' ? this->get_path() : "(English)");
 }
 
-void RuntimeLanguage::retry_saved_() {
-  if (this->names_ == nullptr || this->names_->saved[0] == '\0' || this->is_busy() ||
-      strcmp(this->names_->saved, this->names_->path) == 0)
+void RuntimeLanguage::load_saved(std::function<void()> &&done) {
+  this->saved_held_ = false;
+  this->retry_saved_();
+  if (this->busy_ != BUSY_LOAD && !this->kept_reading_) {
+    done();
     return;
+  }
+  this->saved_done_ = std::move(done);
+}
+
+void RuntimeLanguage::saved_finished_() {
+  if (this->saved_done_ == nullptr)
+    return;
+  std::function<void()> done = std::move(this->saved_done_);
+  this->saved_done_ = nullptr;
+  done();
+}
+
+void RuntimeLanguage::retry_saved_() {
+  if (this->saved_held_ || this->names_ == nullptr || this->names_->saved[0] == '\0' || this->is_busy() ||
+      this->kept_reading_ || strcmp(this->names_->saved, this->names_->path) == 0)
+    return;
+  if (strcmp(this->names_->saved, this->names_->kept) == 0) {
+    this->load_kept_();
+    return;
+  }
   if (strchr(this->names_->saved, '/') == nullptr) {
     char name[PATH_MAX_LEN];
     strncpy(name, this->names_->saved, PATH_MAX_LEN);
@@ -163,16 +292,483 @@ void RuntimeLanguage::fail_(const char *why) {
   ESP_LOGW(TAG, "%s not loaded: %s", this->names_->loading, why);
   strncpy(this->names_->error, why, sizeof(this->names_->error) - 1);
   this->names_->error[sizeof(this->names_->error) - 1] = '\0';
+  this->not_kept_ = false;
   heap_caps_free(this->buf_);
   this->buf_ = nullptr;
   this->busy_ = BUSY_NONE;
   this->change_callbacks_.call();
+  this->answer_(false, this->names_->error);
+  this->saved_finished_();
+}
+
+void RuntimeLanguage::answer_(bool success, const char *error) {
+  const uint32_t call_id = this->call_;
+  this->call_ = 0;
+  this->nvs_allowed_ = false;
+  if (call_id != 0)
+    global_commands.respond(call_id, success, error);
+}
+
+bool RuntimeLanguage::wait_kept_(const char *what) {
+  if (!this->kept_reading_)
+    return false;
+  strncpy(this->names_->wanted, what, PATH_MAX_LEN - 1);
+  this->names_->wanted[PATH_MAX_LEN - 1] = '\0';
+  return true;
+}
+
+bool RuntimeLanguage::request_(const char *what) {
+  return strchr(what, '/') != nullptr ? this->load_now_(what) : this->load_name_now_(what);
+}
+
+bool RuntimeLanguage::kept_read_() {
+#ifdef USE_STORAGE_WORKER
+  if (storage::global_storage_worker == nullptr)
+    return false;
+  this->names_->meta_read = storage::KvRead{KEPT_META, this->names_->meta, sizeof(this->names_->meta), 0, 's'};
+  this->kv_busy_ = storage::global_storage_worker->async_kv_read(
+                       kept_store(), KEPT_NS, &this->names_->meta_read, 1, [this](StorageError) {
+                         this->kv_busy_ = false;
+                         this->kept_known_();
+                       }) == StorageError::STORAGE_ERROR_OK;
+  this->kept_reading_ = this->kv_busy_;
+#endif
+  return this->kept_reading_;
+}
+
+void RuntimeLanguage::kept_known_() {
+  this->kept_reading_ = false;
+  char *rest = nullptr;
+  const uint32_t size = strtoul(this->names_->meta, &rest, 10);
+  const uint32_t crc = strtoul(rest, &rest, 10);
+  if (size != 0 && size <= this->max_file_size_ && rest[0] == ' ' &&
+      (rest[1] == KEPT_SLOT_A || rest[1] == KEPT_SLOT_B) && rest[2] == ' ' && rest[3] != '\0') {
+    this->names_->kept_size = size;
+    this->names_->kept_crc = crc;
+    this->names_->kept_slot = rest[1];
+    strncpy(this->names_->kept, rest + 3, PATH_MAX_LEN - 1);
+  }
+  if (this->list_pending_) {
+    this->list_pending_ = false;
+    this->list_now_();
+  }
+  if (this->names_->wanted[0] != '\0') {
+    char wanted[PATH_MAX_LEN];
+    strncpy(wanted, this->names_->wanted, PATH_MAX_LEN);
+    this->names_->wanted[0] = '\0';
+    if (!this->request_(wanted))
+      this->answer_(false, this->names_->error[0] != '\0' ? this->names_->error : "failed");
+  } else {
+    this->retry_saved_();
+  }
+  if (this->busy_ != BUSY_LOAD)
+    this->saved_finished_();
+}
+
+bool RuntimeLanguage::load_kept_() {
+#ifdef USE_STORAGE_WORKER
+  if (this->is_busy()) {
+    strncpy(this->names_->error, "busy", sizeof(this->names_->error));
+    this->change_callbacks_.call();
+    return false;
+  }
+  const size_t size = this->names_->kept_size;
+  const size_t parts = parts_of(size);
+  strncpy(this->names_->loading, this->names_->kept, PATH_MAX_LEN);
+  this->names_->error[0] = '\0';
+  this->not_kept_ = false;
+  this->origin_ = ORIGIN_KEPT;
+  this->busy_ = BUSY_LOAD;
+  this->buf_ = static_cast<char *>(heap_caps_malloc(block_size(size), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  auto *reads = static_cast<storage::KvRead *>(
+      heap_caps_malloc(parts * (sizeof(storage::KvRead) + PART_KEY), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (this->buf_ == nullptr || reads == nullptr) {
+    heap_caps_free(reads);
+    this->fail_("no PSRAM for the file");
+    return false;
+  }
+  char *keys = reinterpret_cast<char *>(reads + parts);
+  for (size_t i = 0; i < parts; i++) {
+    char *key = keys + i * PART_KEY;
+    part_key(key, this->names_->kept_slot, i);
+    reads[i] = storage::KvRead{key, this->buf_ + i * PART_SLOT, part_size(size, i) + 1, 0, 's'};
+  }
+  this->kv_block_ = reads;
+  this->kv_busy_ = true;
+  const StorageError err =
+      storage::global_storage_worker->async_kv_read(kept_store(), KEPT_NS, reads, parts, [this](StorageError) {
+        this->kv_busy_ = false;
+        this->kept_fetched_();
+      });
+  if (err == StorageError::STORAGE_ERROR_OK)
+    return true;
+  this->kv_busy_ = false;
+  heap_caps_free(this->kv_block_);
+  this->kv_block_ = nullptr;
+  this->fail_(storage::error_to_string(err));
+#endif
+  return false;
+}
+
+void RuntimeLanguage::kept_fetched_() {
+  const size_t size = this->names_->kept_size;
+  const auto *reads = static_cast<const storage::KvRead *>(this->kv_block_);
+  bool whole = true;
+  for (size_t i = 0; i < parts_of(size); i++)
+    whole = whole && reads[i].len == part_size(size, i);
+  heap_caps_free(this->kv_block_);
+  this->kv_block_ = nullptr;
+  if (!whole) {
+    this->kept_lost_();
+    return;
+  }
+  join_parts(this->buf_, size);
+  this->buf_len_ = size;
+  this->crc_ = this->names_->kept_crc;
+  this->loaded_();
+}
+
+void RuntimeLanguage::kept_lost_() {
+  ESP_LOGW(TAG, "The kept copy of %s cannot be read", this->names_->loading);
+  heap_caps_free(this->buf_);
+  this->buf_ = nullptr;
+  this->busy_ = BUSY_NONE;
+  this->kept_clear_();
+  char wanted[PATH_MAX_LEN];
+  strncpy(wanted, this->names_->loading, PATH_MAX_LEN);
+  if (!this->request_(wanted) && this->names_->error[0] == '\0')
+    this->fail_("not found");
+}
+
+void RuntimeLanguage::kept_clear_() {
+  this->names_->kept[0] = '\0';
+  this->names_->kept_size = 0;
+  this->names_->kept_crc = 0;
+}
+
+void RuntimeLanguage::loaded_() {
+  if (!this->check_())
+    return;
+  if (this->origin_ == ORIGIN_KEPT) {
+    this->show_();
+  } else if (this->origin_ == ORIGIN_FILE) {
+    this->show_file_();
+  } else if (this->names_->dir[0] != '\0') {
+    this->place_();
+  } else if (!this->keep_()) {
+    this->show_();
+  }
+}
+
+void RuntimeLanguage::show_file_() {
+  const size_t parts = parts_of(this->names_->kept_size);
+  if (parts == 0 || !this->kept_erase_(this->names_->kept_slot, parts, true))
+    this->show_();
+}
+
+void RuntimeLanguage::place_() {
+  char name[PATH_MAX_LEN];
+  name_of(this->names_->loading, name, sizeof(name));
+  if (strlen(name) >= sizeof(Entry::name)) {
+    this->fail_("the file name is longer than 31 characters");
+    return;
+  }
+  const int len = snprintf(this->names_->target, sizeof(this->names_->target), "%s/%s%s", this->names_->dir, name,
+                           LANGUAGE_SUFFIX);
+  if (len < 0 || static_cast<size_t>(len) + strlen(NEW_SUFFIX) >= PATH_MAX_LEN) {
+    this->fail_("the path in the language folder is too long");
+  } else if (strcmp(this->names_->target, this->names_->loading) == 0) {
+    this->show_file_();
+  } else {
+    this->place_mounted_();
+  }
+}
+
+void RuntimeLanguage::place_mounted_() {
+#ifdef USE_STORAGE_WORKER
+  char path[PATH_MAX_LEN];
+  const char *rel = nullptr;
+  storage::PathStorage *ps = this->place_path_(path, "", &rel);
+  if (ps == nullptr || storage::global_storage_worker == nullptr) {
+    this->place_missing_();
+    return;
+  }
+  // stat, not get_info: a network storage connects at a file operation only
+  const StorageError err =
+      storage::global_storage_worker->async_stat(ps, "/", &this->names_->folder_stat, [this](StorageError e) {
+        if (e == StorageError::STORAGE_ERROR_NOT_READY) {
+          this->place_missing_();
+        } else {
+          this->place_open_(false);
+        }
+      });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    this->fail_(storage::error_to_string(err));
+#endif
+}
+
+void RuntimeLanguage::place_missing_() {
+  if (!this->nvs_allowed_) {
+    this->fail_(NO_FOLDER);
+  } else if (!this->keep_()) {
+    this->show_();
+  }
+}
+
+storage::PathStorage *RuntimeLanguage::place_path_(char *path, const char *suffix, const char **rel) const {
+  snprintf(path, PATH_MAX_LEN, "%s%s", this->names_->target, suffix);
+  return storage::global_storage_registry != nullptr ? storage::global_storage_registry->resolve_path(path, rel)
+                                                     : nullptr;
+}
+
+void RuntimeLanguage::place_open_(bool made) {
+#ifdef USE_STORAGE_WORKER
+  char path[PATH_MAX_LEN];
+  const char *rel = nullptr;
+  storage::PathStorage *ps = this->place_path_(path, NEW_SUFFIX, &rel);
+  if (ps == nullptr || storage::global_storage_worker == nullptr) {
+    this->fail_(NO_FOLDER);
+    return;
+  }
+  const StorageError err =
+      storage::global_storage_worker->begin_write(ps, rel, &this->handle_, [this, made](StorageError e) {
+        if (e == StorageError::STORAGE_ERROR_OK) {
+          this->place_write_();
+        } else if (!made) {
+          this->place_folder_(1);
+        } else {
+          this->fail_(storage::error_to_string(e));
+        }
+      });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    this->fail_(storage::error_to_string(err));
+#endif
+}
+
+void RuntimeLanguage::place_folder_(size_t from) {
+#ifdef USE_STORAGE_WORKER
+  char path[PATH_MAX_LEN];
+  const char *rel = nullptr;
+  storage::PathStorage *ps = this->place_path_(path, "", &rel);
+  if (ps == nullptr) {
+    this->fail_(NO_FOLDER);
+    return;
+  }
+  const char *slash = strchr(rel + from, '/');
+  if (slash == nullptr) {
+    this->place_open_(true);
+    return;
+  }
+  path[slash - path] = '\0';
+  const size_t next = slash - rel + 1;
+  // A level that is there already answers with an error, the open decides.
+  const StorageError err = storage::global_storage_worker->async_mkdir(
+      ps, rel, [this, next](StorageError) { this->place_folder_(next); });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    this->fail_(storage::error_to_string(err));
+#endif
+}
+
+void RuntimeLanguage::place_write_() {
+#ifdef USE_STORAGE_WORKER
+  const StorageError err = storage::global_storage_worker->write_chunk(
+      this->handle_, reinterpret_cast<const uint8_t *>(this->buf_), this->buf_len_,
+      [this](StorageError e) { this->place_end_(e); });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    this->place_end_(err);
+#endif
+}
+
+void RuntimeLanguage::place_end_(StorageError written) {
+#ifdef USE_STORAGE_WORKER
+  const StorageError err = storage::global_storage_worker->end_write(this->handle_, [this, written](StorageError e) {
+    const StorageError result = written != StorageError::STORAGE_ERROR_OK ? written : e;
+    if (result == StorageError::STORAGE_ERROR_OK) {
+      this->place_move_();
+    } else {
+      this->place_failed_(result);
+    }
+  });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    this->place_failed_(written != StorageError::STORAGE_ERROR_OK ? written : err);
+#endif
+}
+
+void RuntimeLanguage::place_move_() {
+#ifdef USE_STORAGE_WORKER
+  char from[PATH_MAX_LEN];
+  char to[PATH_MAX_LEN];
+  const char *from_rel = nullptr;
+  const char *to_rel = nullptr;
+  storage::PathStorage *ps = this->place_path_(from, NEW_SUFFIX, &from_rel);
+  if (ps == nullptr || this->place_path_(to, "", &to_rel) != ps) {
+    this->fail_(NO_FOLDER);
+    return;
+  }
+  const StorageError err = storage::global_storage_worker->async_move(
+      ps, from_rel, ps, to_rel,
+      [this](StorageError e) {
+        if (e != StorageError::STORAGE_ERROR_OK) {
+          this->place_failed_(e);
+          return;
+        }
+        strncpy(this->names_->loading, this->names_->target, PATH_MAX_LEN);
+        this->show_file_();
+      },
+      nullptr, true);
+  if (err != StorageError::STORAGE_ERROR_OK)
+    this->place_failed_(err);
+#endif
+}
+
+void RuntimeLanguage::place_failed_(StorageError err) {
+#ifdef USE_STORAGE_WORKER
+  char path[PATH_MAX_LEN];
+  const char *rel = nullptr;
+  storage::PathStorage *ps = this->place_path_(path, NEW_SUFFIX, &rel);
+  if (ps != nullptr)
+    storage::global_storage_worker->async_remove(ps, rel, [](StorageError) {});
+  this->fail_(storage::error_to_string(err));
+#endif
+}
+
+bool RuntimeLanguage::keep_() {
+#ifdef USE_STORAGE_WORKER
+  const bool same = this->names_->kept_size == this->buf_len_ && this->names_->kept_crc == this->crc_;
+  if (same && strcmp(this->names_->kept, this->names_->loading) == 0)
+    return false;
+  const size_t parts = same ? 0 : parts_of(this->buf_len_);
+  const size_t old_parts = same ? 0 : parts_of(this->max_file_size_);
+  const size_t room = old_parts + parts + 1;
+  auto *items = static_cast<storage::KvItem *>(heap_caps_malloc(
+      room * sizeof(storage::KvItem) + old_parts * PART_KEY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (items == nullptr || storage::global_storage_worker == nullptr) {
+    heap_caps_free(items);
+    this->keep_failed_(items == nullptr ? "no PSRAM" : "no storage worker");
+    return false;
+  }
+  const char slot = this->names_->kept_slot;
+  this->keep_slot_ = same ? slot : slot == KEPT_SLOT_A ? KEPT_SLOT_B : KEPT_SLOT_A;
+  char *keys = reinterpret_cast<char *>(items + room);
+  size_t count = 0;
+  // An unfinished copy may have left texts under these keys.
+  for (size_t i = 0; i < old_parts; i++) {
+    char *key = keys + i * PART_KEY;
+    part_key(key, this->keep_slot_, i);
+    items[count++] = storage::KvItem{key, nullptr, 's'};
+  }
+  if (!same)
+    spread_parts(this->buf_, this->buf_len_);
+  for (size_t i = 0; i < parts; i++)
+    items[count++] = storage::KvItem{keys + i * PART_KEY, this->buf_ + i * PART_SLOT, 's'};
+  snprintf(this->names_->meta, sizeof(this->names_->meta), "%lu %lu %c %s", static_cast<unsigned long>(this->buf_len_),
+           static_cast<unsigned long>(this->crc_), this->keep_slot_, this->names_->loading);
+  items[count++] = storage::KvItem{KEPT_META, this->names_->meta, 's'};
+  this->kv_block_ = items;
+  this->kv_busy_ = true;
+  const StorageError err = storage::global_storage_worker->async_kv_batch(
+      kept_store(), KEPT_NS, items, count, [this](StorageError e) { this->keep_done_(e); });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    this->keep_done_(err);
+  return true;
+#else
+  return false;
+#endif
+}
+
+void RuntimeLanguage::keep_done_(StorageError err) {
+#ifdef USE_STORAGE_WORKER
+  this->kv_busy_ = false;
+  heap_caps_free(this->kv_block_);
+  this->kv_block_ = nullptr;
+  const char old_slot = this->names_->kept_slot;
+  const bool moved = this->keep_slot_ != old_slot;
+  if (moved)
+    join_parts(this->buf_, this->buf_len_);
+  char unused = this->keep_slot_;
+  size_t parts = parts_of(this->buf_len_);
+  if (err == StorageError::STORAGE_ERROR_OK) {
+    unused = old_slot;
+    parts = parts_of(this->names_->kept_size);
+    this->names_->kept_slot = this->keep_slot_;
+    strncpy(this->names_->kept, this->names_->loading, PATH_MAX_LEN);
+    this->names_->kept_size = this->buf_len_;
+    this->names_->kept_crc = this->crc_;
+  } else {
+    this->keep_failed_(err == StorageError::STORAGE_ERROR_WRITE_ERROR ? "no room in NVS"
+                                                                      : storage::error_to_string(err));
+  }
+  if (!moved || !this->kept_erase_(unused, parts, false))
+    this->show_();
+#endif
+}
+
+bool RuntimeLanguage::kept_erase_(char slot, size_t parts, bool meta) {
+#ifdef USE_STORAGE_WORKER
+  if (parts == 0)
+    return false;
+  auto *items = static_cast<storage::KvItem *>(heap_caps_malloc(
+      (parts + 1) * sizeof(storage::KvItem) + parts * PART_KEY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (items == nullptr)
+    return false;
+  char *keys = reinterpret_cast<char *>(items + parts + 1);
+  size_t count = 0;
+  if (meta)
+    items[count++] = storage::KvItem{KEPT_META, nullptr, 's'};
+  for (size_t i = 0; i < parts; i++) {
+    char *key = keys + i * PART_KEY;
+    part_key(key, slot, i);
+    items[count++] = storage::KvItem{key, nullptr, 's'};
+  }
+  this->kv_block_ = items;
+  this->kv_busy_ = true;
+  if (storage::global_storage_worker->async_kv_batch(kept_store(), KEPT_NS, items, count, [this, meta](StorageError) {
+        this->kv_busy_ = false;
+        heap_caps_free(this->kv_block_);
+        this->kv_block_ = nullptr;
+        if (meta)
+          this->kept_clear_();
+        this->show_();
+      }) == StorageError::STORAGE_ERROR_OK)
+    return true;
+  this->kv_busy_ = false;
+  heap_caps_free(this->kv_block_);
+  this->kv_block_ = nullptr;
+#endif
+  return false;
+}
+
+void RuntimeLanguage::keep_failed_(const char *why) {
+  strncpy(this->names_->error, why, sizeof(this->names_->error) - 1);
+  this->not_kept_ = true;
+  ESP_LOGW(TAG, "%s %s: %s", this->names_->loading, NOT_KEPT, why);
+}
+
+void RuntimeLanguage::show_() {
+  if (!this->parse_())
+    return;
+  strncpy(this->names_->path, this->names_->loading, PATH_MAX_LEN);
+  name_of(this->names_->path, this->names_->name, sizeof(this->names_->name));
+  if (this->origin_ == ORIGIN_NEW && this->listed_ && this->list_ != nullptr)
+    this->list_add_(this->names_->name, "");
+  this->save_path_();
+  this->busy_ = BUSY_NONE;
+  ESP_LOGI(TAG, "Language %s", this->names_->path);
+  this->apply();
+  this->change_callbacks_.call();
+  char note[sizeof(Names::error) + 32] = "";
+  if (this->not_kept_)
+    snprintf(note, sizeof(note), "%s: %s", NOT_KEPT, this->names_->error);
+  this->answer_(true, note);
+  this->saved_finished_();
 }
 
 bool RuntimeLanguage::load_now_(const char *path) {
 #ifdef USE_STORAGE_WORKER
   if (this->names_ == nullptr || this->keys_ == nullptr)
     return false;
+  if (this->wait_kept_(path))
+    return true;
   if (this->is_busy()) {
     strncpy(this->names_->error, "busy", sizeof(this->names_->error));
     this->change_callbacks_.call();
@@ -181,6 +777,9 @@ bool RuntimeLanguage::load_now_(const char *path) {
   strncpy(this->names_->loading, path, PATH_MAX_LEN - 1);
   this->names_->loading[PATH_MAX_LEN - 1] = '\0';
   this->names_->error[0] = '\0';
+  this->not_kept_ = false;
+  this->crc_ = 0;
+  this->origin_ = this->call_ != 0 ? ORIGIN_NEW : ORIGIN_FILE;
   this->busy_ = BUSY_LOAD;
   const char *rel = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry != nullptr
@@ -190,13 +789,31 @@ bool RuntimeLanguage::load_now_(const char *path) {
     this->fail_("no storage for this path");
     return false;
   }
-  this->buf_ = static_cast<char *>(heap_caps_malloc(this->max_file_size_ + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  this->buf_ = static_cast<char *>(
+      heap_caps_malloc(block_size(this->max_file_size_), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (this->buf_ == nullptr) {
     this->fail_("no PSRAM for the file");
     return false;
   }
   this->buf_len_ = 0;
   this->buf_cap_ = this->max_file_size_;
+  this->open_();
+  return this->busy_ == BUSY_LOAD;
+#else
+  return false;
+#endif
+}
+
+void RuntimeLanguage::open_() {
+#ifdef USE_STORAGE_WORKER
+  const char *rel = nullptr;
+  storage::PathStorage *ps = storage::global_storage_registry != nullptr
+                                 ? storage::global_storage_registry->resolve_path(this->names_->loading, &rel)
+                                 : nullptr;
+  if (ps == nullptr || storage::global_storage_worker->is_failed()) {
+    this->fail_("no storage for this path");
+    return;
+  }
   const StorageError err = storage::global_storage_worker->begin_read(ps, rel, &this->handle_, [this](StorageError e) {
     if (e != StorageError::STORAGE_ERROR_OK) {
       this->fail_(storage::error_to_string(e));
@@ -204,13 +821,11 @@ bool RuntimeLanguage::load_now_(const char *path) {
     }
     this->defer([this]() { this->read_next_(); });
   });
-  if (err != StorageError::STORAGE_ERROR_OK) {
+  if (err == StorageError::STORAGE_ERROR_NOT_READY) {
+    this->defer([this]() { this->open_(); });
+  } else if (err != StorageError::STORAGE_ERROR_OK) {
     this->fail_(storage::error_to_string(err));
-    return false;
   }
-  return true;
-#else
-  return false;
 #endif
 }
 
@@ -228,6 +843,8 @@ void RuntimeLanguage::read_next_() {
           this->defer([this, e]() { this->read_done_(e); });
           return;
         }
+        this->crc_ = esp_rom_crc32_le(this->crc_, reinterpret_cast<const uint8_t *>(this->buf_ + this->buf_len_),
+                                      static_cast<uint32_t>(this->got_));
         this->buf_len_ += this->got_;
         this->defer([this]() { this->read_next_(); });
       });
@@ -250,15 +867,7 @@ void RuntimeLanguage::read_done_(StorageError err) {
       this->fail_(storage::error_to_string(err));
       return;
     }
-    if (!this->parse_())
-      return;
-    strncpy(this->names_->path, this->names_->loading, PATH_MAX_LEN);
-    this->name_from_path_();
-    this->save_path_();
-    this->busy_ = BUSY_NONE;
-    ESP_LOGI(TAG, "Language file %s", this->names_->path);
-    this->apply();
-    this->change_callbacks_.call();
+    this->loaded_();
   });
   if (closed != StorageError::STORAGE_ERROR_OK)
     this->fail_(storage::error_to_string(closed));
@@ -301,6 +910,74 @@ static const char *skip_blank(const char *p, const char *end) {
   return p;
 }
 
+static const char *skip_bom(const char *p, const char *end) {
+  return end - p >= 3 && memcmp(p, "\xEF\xBB\xBF", 3) == 0 ? p + 3 : p;
+}
+
+static const char *quoted_end(const char *p, const char *end) {
+  while (p < end && *p != '"')
+    p += *p == '\\' && p + 1 < end ? 2 : 1;
+  return p < end ? p + 1 : nullptr;
+}
+
+static const char *line_fault(const char *p, const char *eol) {
+  if (*p != '"')
+    return "a quoted text expected";
+  p = quoted_end(p + 1, eol);
+  if (p != nullptr)
+    p = skip_blank(p, eol);
+  if (p != nullptr && p < eol && *p == ':')
+    p = skip_blank(p + 1, eol);
+  if (p == nullptr || p == eol || *p != '"' || quoted_end(p + 1, eol) == nullptr)
+    return "\"text\": \"translation\" expected";
+  return nullptr;
+}
+
+static bool has_rtl(const char *text) {
+  for (const auto *p = reinterpret_cast<const uint8_t *>(text); *p != 0; p++) {
+    uint32_t code = 0;
+    if ((p[0] & 0xE0) == 0xC0) {
+      code = (p[0] & 0x1Fu) << 6 | (p[1] & 0x3Fu);
+    } else if ((p[0] & 0xF0) == 0xE0 && p[1] != 0) {
+      code = (p[0] & 0x0Fu) << 12 | (p[1] & 0x3Fu) << 6 | (p[2] & 0x3Fu);
+    }
+    if ((code >= 0x0590 && code <= 0x08FF) || (code >= 0xFB1D && code <= 0xFDFF) || (code >= 0xFE70 && code <= 0xFEFF))
+      return true;
+  }
+  return false;
+}
+
+// Before the file replaces the kept copy.
+bool RuntimeLanguage::check_() {
+  const char *p = this->buf_;
+  const char *const end = p + this->buf_len_;
+  if (this->buf_len_ == 0) {
+    this->fail_("the file is empty");
+    return false;
+  }
+  if (memchr(p, '\0', this->buf_len_) != nullptr) {
+    this->fail_("not a text file");
+    return false;
+  }
+  p = skip_bom(p, end);
+  for (unsigned line = 1; p < end; line++) {
+    const char *eol = static_cast<const char *>(memchr(p, '\n', end - p));
+    if (eol == nullptr)
+      eol = end;
+    const char *q = skip_blank(p, eol);
+    const bool blank = q == eol || *q == '#' || (*q == '\r' && q + 1 == eol);
+    const char *fault = blank ? nullptr : line_fault(q, eol);
+    if (fault != nullptr) {
+      char why[64];
+      snprintf(why, sizeof(why), "line %u: %s", line, fault);
+      this->fail_(why);
+      return false;
+    }
+    p = eol + 1;
+  }
+  return true;
+}
+
 bool RuntimeLanguage::parse_() {
   char *const start = this->buf_;
   char *const end = start + this->buf_len_;
@@ -313,14 +990,10 @@ bool RuntimeLanguage::parse_() {
   }
   for (uint16_t k = 0; k < this->count_; k++)
     lang.offsets[k] = NO_TEXT;
-  char *p = start;
-  if (end - p >= 3 && static_cast<uint8_t>(p[0]) == 0xEF && static_cast<uint8_t>(p[1]) == 0xBB &&
-      static_cast<uint8_t>(p[2]) == 0xBF)
-    p += 3;
-  unsigned line = 0;
+  char *p = const_cast<char *>(skip_bom(start, end));
   unsigned unknown = 0;
+  bool rtl = false;
   while (p < end) {
-    line++;
     char *eol = static_cast<char *>(memchr(p, '\n', end - p));
     if (eol == nullptr)
       eol = end;
@@ -331,36 +1004,18 @@ bool RuntimeLanguage::parse_() {
       p = eol + 1;
       continue;
     }
-    if (*q != '"') {
-      heap_caps_free(lang.offsets);
-      char why[48];
-      snprintf(why, sizeof(why), "line %u: a quoted text expected", line);
-      this->fail_(why);
-      return false;
-    }
     char *key = const_cast<char *>(q) + 1;
-    char *after = unquote(key, eol);
-    const char *v = after != nullptr ? skip_blank(after, eol) : nullptr;
-    if (v != nullptr && v < eol && *v == ':')
+    const char *v = skip_blank(unquote(key, eol), eol);
+    if (*v == ':')
       v = skip_blank(v + 1, eol);
-    char *value = nullptr;
-    char *rest = nullptr;
-    if (v != nullptr && v < eol && *v == '"') {
-      value = const_cast<char *>(v) + 1;
-      rest = unquote(value, eol);
-    }
-    if (rest == nullptr) {
-      heap_caps_free(lang.offsets);
-      char why[48];
-      snprintf(why, sizeof(why), "line %u: \"text\": \"translation\" expected", line);
-      this->fail_(why);
-      return false;
-    }
+    char *value = const_cast<char *>(v) + 1;
+    unquote(value, eol);
     const int k = this->find_(key);
     if (k < 0) {
       unknown++;
     } else {
       lang.offsets[k] = static_cast<uint32_t>(value - start);
+      rtl = rtl || has_rtl(value);
     }
     p = eol + 1;
   }
@@ -373,14 +1028,9 @@ bool RuntimeLanguage::parse_() {
         first = k;
     }
   }
-  if (missing != 0) {
-    heap_caps_free(lang.offsets);
-    ESP_LOGW(TAG, "%u texts missing, the first: \"%s\"", missing, this->english(static_cast<uint16_t>(first)));
-    char why[48];
-    snprintf(why, sizeof(why), "%u texts missing", missing);
-    this->fail_(why);
-    return false;
-  }
+  if (missing != 0)
+    ESP_LOGW(TAG, "%u texts missing, shown in English, the first: \"%s\"", missing,
+             this->english(static_cast<uint16_t>(first)));
   if (unknown != 0)
     ESP_LOGI(TAG, "%u texts of the file are not used by this build", unknown);
   char *shrunk = static_cast<char *>(heap_caps_realloc(start, this->buf_len_ + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -390,6 +1040,9 @@ bool RuntimeLanguage::parse_() {
     this->free_(this->next_);
   this->next_ = lang;
   this->next_set_ = true;
+  this->loads_++;
+  if (this->rtl_switch_ != nullptr)
+    this->rtl_switch_(rtl);
   return true;
 }
 
@@ -400,9 +1053,15 @@ void RuntimeLanguage::unload_now_() {
     this->free_(this->next_);
   this->next_ = Language{};
   this->next_set_ = true;
+  this->loads_++;
+  if (this->rtl_switch_ != nullptr)
+    this->rtl_switch_(false);
   this->names_->path[0] = '\0';
   this->names_->name[0] = '\0';
   this->names_->error[0] = '\0';
+  this->names_->wanted[0] = '\0';
+  this->not_kept_ = false;
+  this->answer_(false, "failed: English was chosen meanwhile");
   this->save_path_();
   this->apply();
   this->change_callbacks_.call();
@@ -571,8 +1230,6 @@ void RuntimeLanguage::template_done_(StorageError err) {
 #endif
 }
 
-static const char *const LANGUAGE_SUFFIX = ".yaml";
-
 void RuntimeLanguage::loop() {
 #ifdef USE_RUNTIME_LANGUAGE_LINK
   if (this->list_done_flag_.exchange(false)) {
@@ -623,6 +1280,10 @@ void RuntimeLanguage::list_add_(const char *name, const char *description) {
 }
 
 void RuntimeLanguage::list_now_() {
+  if (this->names_ == nullptr || this->kept_reading_) {
+    this->list_pending_ = true;
+    return;
+  }
   if (this->list_busy_)
     return;
   if (this->list_ == nullptr)
@@ -670,6 +1331,11 @@ void RuntimeLanguage::list_local_() {
                  },
                  this);
   }
+  if (this->names_->kept[0] != '\0') {
+    char name[sizeof(Entry::name)];
+    name_of(this->names_->kept, name, sizeof(name));
+    this->list_add_(name, "");
+  }
   this->list_done_();
 }
 
@@ -683,6 +1349,8 @@ bool RuntimeLanguage::load_name_now_(const char *name) {
   if (this->names_ == nullptr || this->keys_ == nullptr || name == nullptr || name[0] == '\0' ||
       strlen(name) >= sizeof(Entry::name))
     return false;
+  if (this->wait_kept_(name))
+    return true;
   if (this->names_->dir[0] != '\0') {
     char path[PATH_MAX_LEN];
     if (snprintf(path, sizeof(path), "%s/%s%s", this->names_->dir, name, LANGUAGE_SUFFIX) <
@@ -696,6 +1364,10 @@ bool RuntimeLanguage::load_name_now_(const char *name) {
         return this->load_now_(path);
     }
   }
+  char kept[sizeof(Entry::name)];
+  name_of(this->names_->kept, kept, sizeof(kept));
+  if (strcmp(kept, name) == 0)
+    return this->load_kept_();
 #ifdef USE_RUNTIME_LANGUAGE_LINK
   if (this->is_busy()) {
     strncpy(this->names_->error, "busy", sizeof(this->names_->error));
@@ -708,11 +1380,14 @@ bool RuntimeLanguage::load_name_now_(const char *name) {
   strncpy(this->names_->loading, name, PATH_MAX_LEN - 1);
   this->names_->loading[PATH_MAX_LEN - 1] = '\0';
   this->names_->error[0] = '\0';
-  this->buf_ = static_cast<char *>(heap_caps_malloc(this->max_file_size_ + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  this->not_kept_ = false;
+  this->buf_ = static_cast<char *>(
+      heap_caps_malloc(block_size(this->max_file_size_), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (this->buf_ == nullptr) {
     this->fail_("no PSRAM for the file");
     return false;
   }
+  this->origin_ = ORIGIN_NEW;
   this->busy_ = BUSY_LOAD;
   if (!this->link_->submit(&RuntimeLanguage::get_job_, this, 0)) {
     this->fail_("relay link busy");
@@ -736,15 +1411,7 @@ void RuntimeLanguage::remote_load_done_() {
     return;
   }
   this->buf_len_ = this->get_len_;
-  if (!this->parse_())
-    return;
-  strncpy(this->names_->path, this->names_->loading, PATH_MAX_LEN);
-  this->name_from_path_();
-  this->save_path_();
-  this->busy_ = BUSY_NONE;
-  ESP_LOGI(TAG, "Language %s", this->names_->path);
-  this->apply();
-  this->change_callbacks_.call();
+  this->loaded_();
 #endif
 }
 
@@ -782,21 +1449,67 @@ void RuntimeLanguage::get_job_(void *ctx, uint16_t index) {
   self->get_ok_ = self->source_http_(self->get_source_, path.c_str(), reinterpret_cast<uint8_t *>(self->buf_),
                                      self->max_file_size_, &len);
   self->get_len_ = self->get_ok_ ? len : 0;
+  self->crc_ = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(self->buf_), static_cast<uint32_t>(self->get_len_));
   self->get_done_flag_.store(true);
   self->enable_loop_soon_any_context();
 }
 #endif
 
-void RuntimeLanguage::name_from_path_() {
-  const char *base = strrchr(this->names_->path, '/');
-  base = base != nullptr ? base + 1 : this->names_->path;
-  size_t len = strlen(base);
-  const size_t suffix = strlen(LANGUAGE_SUFFIX);
-  if (len > suffix && strcasecmp(base + len - suffix, LANGUAGE_SUFFIX) == 0)
-    len -= suffix;
-  len = std::min(len, sizeof(this->names_->name) - 1);
-  memcpy(this->names_->name, base, len);
-  this->names_->name[len] = '\0';
+static size_t copy_text(const char *text, char *buffer, size_t size) {
+  if (size == 0)
+    return 0;
+  const size_t length = std::min(strlen(text), size - 1);
+  memcpy(buffer, text, length);
+  buffer[length] = '\0';
+  return length;
+}
+
+size_t RuntimeLanguage::command_name(uint16_t index, char *buffer, size_t size) const {
+  return copy_text(index == 0 ? COMMAND_LOAD : "", buffer, size);
+}
+
+size_t RuntimeLanguage::command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const {
+  const bool known = index == 0 && arg < 2;
+  return copy_text(!known ? "" : arg == 0 ? COMMAND_LOAD_ARG : COMMAND_LOAD_NVS, buffer, size);
+}
+
+bool RuntimeLanguage::run_command(const char *name, const char *args, size_t length, uint32_t call_id,
+                                  const char **problem) {
+  if (strcmp(name, COMMAND_LOAD) != 0)
+    return false;
+  JsonDocument document;
+  if (args != nullptr && length != 0)
+    document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
+  const JsonObjectConst root = document.as<JsonObjectConst>();
+  const char *path = root[COMMAND_LOAD_ARG].as<const char *>();
+  if (path == nullptr || path[0] == '\0') {
+    *problem = "missing argument";
+    return false;
+  }
+  if (path[0] != '/' || strlen(path) >= PATH_MAX_LEN) {
+    *problem = "not a file path";
+    return false;
+  }
+  if (this->call_ != 0 || this->is_busy() || this->names_->wanted[0] != '\0') {
+    *problem = "busy";
+    return false;
+  }
+  const JsonVariantConst flag = root[COMMAND_LOAD_NVS];
+  const char *flag_text = flag.as<const char *>();
+  const bool nvs = flag_text != nullptr ? strcmp(flag_text, "true") == 0 || strcmp(flag_text, "1") == 0
+                                        : flag.as<bool>();
+  const char *rel = nullptr;
+  if (!nvs && this->names_->dir[0] != '\0' &&
+      (storage::global_storage_registry == nullptr ||
+       storage::global_storage_registry->resolve_path(this->names_->dir, &rel) == nullptr)) {
+    *problem = NO_FOLDER;
+    return false;
+  }
+  this->call_ = call_id;
+  this->nvs_allowed_ = nvs;
+  if (!this->request_(path))
+    this->answer_(false, this->names_->error[0] != '\0' ? this->names_->error : "failed");
+  return true;
 }
 
 void RuntimeLanguage::set_directory(const std::string &dir) {
@@ -806,6 +1519,23 @@ void RuntimeLanguage::set_directory(const std::string &dir) {
   this->names_->dir[PATH_MAX_LEN - 1] = '\0';
   this->listed_ = false;
   this->change_callbacks_.call();
+}
+
+void RuntimeLanguage::save_directory(const std::string &dir) {
+  if (this->names_ == nullptr || dir == this->names_->dir)
+    return;
+  if (dir.size() >= PATH_MAX_LEN || (!dir.empty() && (dir.front() != '/' || dir.back() == '/'))) {
+    strncpy(this->names_->error, "the language folder must begin with / and not end with it",
+            sizeof(this->names_->error) - 1);
+    this->not_kept_ = false;
+    this->change_callbacks_.call();
+    return;
+  }
+  this->names_->error[0] = '\0';
+  this->not_kept_ = false;
+  if (this->directory_saver_ != nullptr)
+    this->directory_saver_(dir.c_str());
+  this->set_directory(dir);
 }
 
 void RuntimeLanguage::load(const std::string &path) {

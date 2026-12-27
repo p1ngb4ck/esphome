@@ -2,6 +2,7 @@ import re
 
 from esphome import automation
 import esphome.codegen as cg
+from esphome.components.storage import request_storage_worker
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_NAME, CONF_PATH, CONF_PLATFORM
 from esphome.core import CORE, CoroPriority, Lambda, coroutine_with_priority
@@ -12,9 +13,10 @@ DEPENDENCIES = ["storage"]
 
 
 def AUTO_LOAD(config=None) -> list[str]:
+    loads = ["binary_storage", "json"]
     if config and (config.get("relay") or config.get("http_sources")):
-        return ["relay_link"]
-    return []
+        loads.append("relay_link")
+    return loads
 DOMAIN = "runtime_language"
 
 CONF_MAX_FILE_SIZE = "max_file_size"
@@ -29,11 +31,13 @@ char_ptr = cg.global_ns.namespace("char *")
 RuntimeLanguage = runtime_language_ns.class_("RuntimeLanguage", cg.Component)
 LoadAction = runtime_language_ns.class_("LoadAction", automation.Action)
 UnloadAction = runtime_language_ns.class_("UnloadAction", automation.Action)
+LoadSavedAction = runtime_language_ns.class_("LoadSavedAction", automation.Action)
 ListAction = runtime_language_ns.class_("ListAction", automation.Action)
 WriteTemplateAction = runtime_language_ns.class_("WriteTemplateAction", automation.Action)
+SetDirectoryAction = runtime_language_ns.class_("SetDirectoryAction", automation.Action)
 
 def _storage_dir(value):
-    if not value.startswith("/") or value.endswith("/"):
+    if value and (not value.startswith("/") or value.endswith("/")):
         raise cv.Invalid("a directory's storage path, as /sd/languages")
     return value
 
@@ -44,7 +48,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_MAX_FILE_SIZE, default="524288"): cv.All(
             cv.validate_bytes, cv.int_range(min=1024, max=4 * 1024 * 1024)
         ),
-        cv.Optional(CONF_DIRECTORY): cv.All(cv.string_strict, _storage_dir),
+        cv.Optional(CONF_DIRECTORY, default=""): cv.All(cv.string_strict, _storage_dir),
         cv.Optional(CONF_RELAY, default=False): cv.boolean,
         cv.Optional(CONF_HTTP_SOURCES, default=[]): cv.All(cv.ensure_list(cv.url), cv.Length(max=4)),
     }
@@ -75,11 +79,17 @@ def register_text(text: str) -> int | None:
 
 
 def key_expression(key: int):
-    from esphome.components.package_manager.build import package_pass
+    if "package_manager" in CORE.config:
+        from esphome.components.package_manager.build import package_pass
 
-    if package_pass():
-        return cg.MockObj(str(runtime_language_ns.global_runtime_language), "->").english(key)
+        if package_pass() and not _table_in_pass():
+            return cg.MockObj(str(runtime_language_ns.global_runtime_language), "->").english(key)
     return cg.MockObj(KEYS_SYMBOL)[key]
+
+
+def _table_in_pass() -> bool:
+    owned = {item.id for item in CORE.data.get("package_manager_owned", ())}
+    return CORE.config[DOMAIN][CONF_ID].id in owned
 
 
 def bind_expression(label, key: int, copy: bool = False):
@@ -135,13 +145,37 @@ def _scan(value):
             _scan(item)
 
 
+async def _directory_saver(var) -> None:
+    if "package_manager" not in CORE.config:
+        return
+    from esphome.components.package_manager.build import _value_key, pass_name
+
+    package = pass_name()
+    if not package:
+        return
+    manager = await cg.get_variable(CORE.config["package_manager"][CONF_ID])
+    key = _value_key(f"{DOMAIN}.0.{CONF_DIRECTORY}")
+    cg.add(
+        var.set_directory_saver(
+            cg.RawExpression(
+                "[](const char *dir) { "
+                f"{manager}->for_each([dir](const esphome::package_manager::Package &p) {{ "
+                f'if (strcmp(p.name, "{package}") == 0) {manager}->setting_set(p, "{key}", dir); }}); }}'
+            )
+        )
+    )
+
+
 async def to_code(config):
+    request_storage_worker()
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add_define("USE_RUNTIME_LANGUAGE")
+    cg.add_define("USE_BINARY_STORAGE_NVS")
+    CORE.data.setdefault("binary_storage_device_types", set()).add("nvs")
     cg.add(var.set_max_file_size(config[CONF_MAX_FILE_SIZE]))
-    if CONF_DIRECTORY in config:
-        cg.add(var.set_directory(config[CONF_DIRECTORY]))
+    cg.add(var.set_directory(config[CONF_DIRECTORY]))
+    await _directory_saver(var)
     if config[CONF_RELAY] or config[CONF_HTTP_SOURCES]:
         from esphome.components import relay_link
 
@@ -155,6 +189,7 @@ async def to_code(config):
         lvgl_conf = CORE.config["lvgl"]
         lvgl_conf = lvgl_conf[0] if isinstance(lvgl_conf, list) else lvgl_conf
         cg.add(var.set_lvgl(await cg.get_variable(lvgl_conf[CONF_ID])))
+        cg.add(var.set_rtl_switch(cg.RawExpression("esphome::lvgl::set_rtl_text")))
 
     @coroutine_with_priority(CoroPriority.FINAL)
     async def _tables():
@@ -216,12 +251,32 @@ async def list_action_to_code(config, action_id, template_arg, args):
     return var
 
 
+@automation.register_action("runtime_language.load_saved", LoadSavedAction, LANGUAGE_ACTION_SCHEMA)
+async def load_saved_action_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
 @automation.register_action(
     "runtime_language.unload", UnloadAction, LANGUAGE_ACTION_SCHEMA, synchronous=True
 )
 async def unload_action_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+@automation.register_action(
+    "runtime_language.set_directory",
+    SetDirectoryAction,
+    LANGUAGE_ACTION_SCHEMA.extend({cv.Required(CONF_DIRECTORY): cv.templatable(cv.string)}),
+    synchronous=True,
+)
+async def set_directory_action_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_directory(await cg.templatable(config[CONF_DIRECTORY], args, cg.std_string)))
     return var
 
 
