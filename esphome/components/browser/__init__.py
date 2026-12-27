@@ -21,16 +21,25 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(): cv.declare_id(Browser),
         cv.GenerateID(CONF_REMOTE_DESKTOP_ID): cv.use_id(RemoteDesktop),
         cv.Optional(CONF_PROTOCOL, default="auto"): cv.one_of(*PROTOCOLS, lower=True),
-        cv.Required(CONF_HOST): cv.string_strict,
+        cv.Optional(CONF_HOST, default=""): cv.All(cv.string_strict, cv.Length(max=63)),
         cv.Optional(CONF_PORT, default=5900): cv.port,
-        cv.Optional(CONF_PASSWORD, default=""): cv.string,
+        cv.Optional(CONF_PASSWORD, default=""): cv.sensitive(
+            cv.All(cv.string, cv.Length(max=63))
+        ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
 
 async def to_code(config):
     cg.add_define("USE_BROWSER")
-    var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(Browser), "::").create())
+    try:
+        from esphome.components.package_manager.build import package_pass
+    except ImportError:
+        package_pass = None
+    if package_pass is not None and package_pass():
+        var = cg.new_Pvariable(config[CONF_ID])
+    else:
+        var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(Browser), "::").create())
     await cg.register_component(var, config)
     cg.add(var.set_remote_desktop(await cg.get_variable(config[CONF_REMOTE_DESKTOP_ID])))
     cg.add(var.set_protocol(PROTOCOLS[config[CONF_PROTOCOL]]))
