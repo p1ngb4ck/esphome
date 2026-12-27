@@ -93,7 +93,6 @@ struct KeyName {
   const char *name;
 };
 extern const KeyName KEY_NAMES[];
-extern const uint16_t KEY_NAMES_COUNT;
 
 /// The table's name of a key, or "page:usage" in hex for one it has none for.
 std::string key_name(uint16_t page, uint16_t usage);
@@ -119,8 +118,18 @@ struct HIDDeviceDetails {
 // typed text, pointer motion and every other control, for automations, sensors, LVGL and
 // key_provider (key_collector) alike. Typed characters go to key_provider as well when they
 // are ASCII, Enter as '\n' and Backspace as '\b'.
+struct TouchContact {
+  uint8_t id;
+  uint16_t x;
+  uint16_t y;
+};
+
+static constexpr uint32_t PAD_DRIVER_BUTTONS =PAD_SOUTH | PAD_EAST | PAD_WEST | PAD_NORTH | PAD_L1 | PAD_R1 |
+                                                PAD_SELECT | PAD_START | PAD_L3 | PAD_R3 | PAD_HOME | PAD_L2 | PAD_R2;
+
 class HIDInput : public key_provider::KeyProvider {
  public:
+  ~HIDInput();
   void set_layout(const KeyboardLayout *layout) { this->layout_ = layout; }
   const KeyboardLayout *get_layout() const { return this->layout_; }
   /// What the layout puts on a keyboard key (page 7) with the modifiers and Caps Lock as they are now,
@@ -147,9 +156,15 @@ class HIDInput : public key_provider::KeyProvider {
   template<typename F> void add_on_pointer_callback(F &&cb) { this->pointer_cb_.add(std::forward<F>(cb)); }
   /// (page, usage, value) for every other control: axes, hat switches, sliders.
   template<typename F> void add_on_control_callback(F &&cb) { this->control_cb_.add(std::forward<F>(cb)); }
+  template<typename F> void add_on_touch_callback(F &&cb) { this->touch_cb_.add(std::forward<F>(cb)); }
+  void report_touch(const TouchContact *contacts, uint8_t count) { this->touch_cb_.call(contacts, count); }
 
   /// HIDDeviceKind bits of the devices connected behind this input; 0 when none is.
   virtual uint8_t get_device_kinds() const { return 0; }
+  virtual uint32_t get_button_mask() const { return 0; }
+  uint32_t pad_buttons() const {
+    return this->pad_ != nullptr ? PAD_DRIVER_BUTTONS : this->get_button_mask();
+  }
 
   /// Main loop: the devices behind it.
   virtual void list_devices(std::vector<InputDevice> &out) const {}
@@ -245,6 +260,7 @@ class HIDInput : public key_provider::KeyProvider {
   CallbackManager<void(const std::string &)> text_cb_;
   CallbackManager<void(int16_t, int16_t, int16_t, int16_t, uint8_t)> pointer_cb_;
   CallbackManager<void(uint16_t, uint16_t, int32_t)> control_cb_;
+  CallbackManager<void(const TouchContact *, uint8_t)> touch_cb_;
   CallbackManager<void()> devices_cb_;
   /// The layout typed with: the device's own where it has one (device_layout_), else the input's.
   const KeyboardLayout *active_layout_() const {
@@ -272,5 +288,11 @@ class HIDInput : public key_provider::KeyProvider {
   HIDDeviceDetails details_;
   HIDBus bus_{HIDBus::USB};
 };
+
+void register_input(HIDInput *input);
+void unregister_input(HIDInput *input);
+const std::vector<HIDInput *> &registered_inputs();
+CallbackManager<void(HIDInput *, bool)> &input_callbacks();
+template<typename F> void add_on_inputs_callback(F &&cb) { input_callbacks().add(std::forward<F>(cb)); }
 
 }  // namespace esphome::hid

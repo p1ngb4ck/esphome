@@ -146,6 +146,7 @@ enum HIDDeviceKind : uint8_t {
   HID_DEVICE_MOUSE = 1 << 1,  // mice, touchpads, pointers
   HID_DEVICE_GAMEPAD = 1 << 2,
   HID_DEVICE_REMOTE = 1 << 3,  // consumer or system controls alone
+  HID_DEVICE_TOUCHSCREEN = 1 << 4,
 };
 
 class HIDReportMap {
@@ -169,6 +170,7 @@ class HIDReportMap {
   HIDUsage application_usage(uint16_t collection_id) const;
   /// HIDDeviceKind bits of the device this descriptor belongs to.
   uint8_t device_kinds() const;
+  uint32_t button_mask() const;
   void reset_runtime_state();
 
   const std::vector<HIDReportSchema> &reports() const { return this->reports_; }

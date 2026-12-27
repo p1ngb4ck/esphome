@@ -155,23 +155,19 @@ def _c32(code: int) -> str:
     return f"0x{code:04X}" if code else "0"
 
 
-def _emit_key_names() -> None:
+def emit_key_names() -> None:
     data = CORE.data.setdefault(DOMAIN, {})
     if data.get(KEY_EMITTED):
         return
     data[KEY_EMITTED] = True
-    entries = ",\n".join(
-        f'  {{0x{page:02X}, 0x{usage:02X}, "{name}"}}'
+    entries = [
+        cg.ArrayInitializer(page, usage, name)
         for name, (page, usage) in sorted(KEY_NAMES.items(), key=lambda x: x[1])
-    )
-    cg.add_global(
-        cg.RawStatement(
-            "namespace esphome::hid {\n"
-            "extern const KeyName KEY_NAMES[];\n"
-            f"const KeyName KEY_NAMES[] = {{\n{entries}\n}};\n"
-            f"const uint16_t KEY_NAMES_COUNT = {len(KEY_NAMES)};\n"
-            "}  // namespace esphome::hid"
-        )
+    ]
+    cg.extern_progmem_array(
+        "esphome::hid::KEY_NAMES",
+        hid_ns.struct("KeyName"),
+        cg.ArrayInitializer(*entries, cg.ArrayInitializer(0, 0, cg.nullptr), multiline=True),
     )
 
 
@@ -219,7 +215,7 @@ def _emit_layout(config) -> str:
 
 def setup_hid_layout(var, layout_config, num_lock: bool) -> None:
     """Layout and Num Lock of a HIDInput."""
-    _emit_key_names()
+    emit_key_names()
     layout = _emit_layout(layout_config)
     cg.add(var.set_layout(cg.RawExpression(f"&esphome::hid::{layout}")))
     cg.add(var.set_num_lock(num_lock))
@@ -229,6 +225,7 @@ async def setup_hid_input(var, config) -> None:
     """Layout, Num Lock and automations of a transport configured with HID_INPUT_SCHEMA."""
     setup_hid_layout(var, config[CONF_LAYOUT], config[CONF_NUM_LOCK])
     cg.add(var.set_log_name(str(config[CONF_ID])))
+    cg.add(hid_ns.register_input(var))
     for conf in config.get(CONF_ON_KEY, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
         if (key := conf.get(CONF_KEY)) is not None:

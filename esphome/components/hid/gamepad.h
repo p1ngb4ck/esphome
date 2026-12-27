@@ -115,4 +115,7 @@ std::unique_ptr<GamepadDriver> make_gamepad_driver(HIDInput *input, HIDBus bus, 
 /// a USB transport keeps the pad's interrupt OUT pipe.
 bool has_gamepad_driver(HIDBus bus, uint16_t vid, uint16_t pid);
 
+using BluetoothAddressSource = const uint8_t *(*) ();
+void set_bluetooth_address_source(BluetoothAddressSource source);
+
 }  // namespace esphome::hid

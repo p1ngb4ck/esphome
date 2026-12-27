@@ -35,7 +35,7 @@ static constexpr uint16_t KEY_LEFT_CTRL = 0xE0;
 static constexpr uint16_t KEY_RIGHT_GUI = 0xE7;
 
 std::string key_name(uint16_t page, uint16_t usage) {
-  for (uint16_t i = 0; i < KEY_NAMES_COUNT; i++) {
+  for (uint16_t i = 0; KEY_NAMES[i].name != nullptr; i++) {
     if (KEY_NAMES[i].page == page && KEY_NAMES[i].usage == usage)
       return KEY_NAMES[i].name;
   }
@@ -423,6 +423,37 @@ void HIDInput::type_(char32_t c) {
   if (c < 0x80)
     this->send_key_(static_cast<uint8_t>(c));
   this->text_cb_.call(text);
+}
+
+static std::vector<HIDInput *> &inputs_list() {
+  static std::vector<HIDInput *> list;
+  return list;
+}
+
+CallbackManager<void(HIDInput *, bool)> &input_callbacks() {
+  static CallbackManager<void(HIDInput *, bool)> callbacks;
+  return callbacks;
+}
+
+const std::vector<HIDInput *> &registered_inputs() { return inputs_list(); }
+
+HIDInput::~HIDInput() { unregister_input(this); }
+
+void register_input(HIDInput *input) {
+  auto &list = inputs_list();
+  if (input == nullptr || std::find(list.begin(), list.end(), input) != list.end())
+    return;
+  list.push_back(input);
+  input_callbacks().call(input, true);
+}
+
+void unregister_input(HIDInput *input) {
+  auto &list = inputs_list();
+  auto it = std::find(list.begin(), list.end(), input);
+  if (it == list.end())
+    return;
+  list.erase(it);
+  input_callbacks().call(input, false);
 }
 
 }  // namespace esphome::hid

@@ -176,6 +176,26 @@ HIDUsage HIDReportMap::application_usage(uint16_t collection_id) const {
   return {};
 }
 
+uint32_t HIDReportMap::button_mask() const {
+  static constexpr uint16_t BUTTON_PAGE = 0x09;
+  uint32_t mask = 0;
+  auto add = [&mask](uint32_t first, uint32_t last) {
+    for (uint32_t usage = std::max<uint32_t>(first, 1); usage <= std::min<uint32_t>(last, 32); usage++)
+      mask |= 1u << (usage - 1);
+  };
+  for (const auto &field : this->fields_) {
+    if (field.kind != HIDReportKind::INPUT || field.is_constant())
+      continue;
+    if (field.has_usage_range && field.usage_minimum.page == BUTTON_PAGE)
+      add(field.usage_minimum.usage, field.usage_maximum.usage);
+    for (const auto &usage : field.usages) {
+      if (usage.page == BUTTON_PAGE)
+        add(usage.usage, usage.usage);
+    }
+  }
+  return mask;
+}
+
 uint8_t HIDReportMap::device_kinds() const {
   static constexpr uint16_t GENERIC_DESKTOP = 0x01;
   static constexpr uint16_t CONSUMER = 0x0C;

@@ -14,13 +14,22 @@
 #include <cstdio>
 #include <cstring>
 
-#ifdef USE_BT_CLASSIC
-#include <esp_bt_device.h>
-#endif
-
 namespace esphome::hid {
 
 static const char *const TAG = "hid.gamepad";
+
+static BluetoothAddressSource s_bt_address = nullptr;
+
+static void clear_bluetooth_address_source(void *, void *source, void *) {
+  if (reinterpret_cast<void *>(s_bt_address) == source)
+    s_bt_address = nullptr;
+}
+
+void set_bluetooth_address_source(BluetoothAddressSource source) {
+  s_bt_address = source;
+  if (source != nullptr)
+    note_registration(clear_bluetooth_address_source, nullptr, reinterpret_cast<void *>(source), nullptr);
+}
 
 static inline uint16_t le16(const uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 static inline int32_t neg16(int32_t v) { return std::clamp<int32_t>(-v, -32768, 32767); }
@@ -79,14 +88,12 @@ class SixaxisDriver : public GamepadDriver {
     if (id == 0xF5) {
       if (len != 0)
         this->input_->send_output_report(data, 1);
-#ifdef USE_BT_CLASSIC
       // Pair it to this device: plugged in once, it connects here over Bluetooth after.
-      if (const uint8_t *mac = esp_bt_dev_get_address()) {
+      if (const uint8_t *mac = s_bt_address != nullptr ? s_bt_address() : nullptr) {
         uint8_t master[9] = {0xF5, 0x01, 0x00};
         memcpy(master + 3, mac, 6);
         this->input_->set_report(HIDReportKind::FEATURE, master, sizeof(master));
       }
-#endif
       this->outputs(this->input_->get_gamepad_outputs());
     }
   }
