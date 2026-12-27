@@ -49,6 +49,10 @@ class BufferedFileReader {
   bool open(const char *path);
   void close();
   bool is_open() const { return this->open_; }
+  bool busy() const {
+    return this->fill_in_flight_.load(std::memory_order_acquire) ||
+           this->op_.load(std::memory_order_acquire) != Op::NONE || this->sync_out_.load(std::memory_order_acquire) != 0;
+  }
   /// A read of the file failed; seek() starts over.
   bool failed() const { return this->fill_err_.load(std::memory_order_acquire); }
 
@@ -146,6 +150,7 @@ class BufferedFileReader {
   TaskHandle_t waiting_task_{nullptr};
   std::atomic<TaskHandle_t> data_waiter_{nullptr};
   std::atomic<bool> sync_done_{false};
+  std::atomic<uint8_t> sync_out_{0};
   storage::StorageError sync_result_{storage::StorageError::STORAGE_ERROR_OK};
   const volatile bool *abort_flag_{nullptr};
 

@@ -165,6 +165,16 @@ class AVIParser {
   /// Video frames read so far: the next frame read has this number.
   uint32_t current_frame() const { return this->current_frame_; }
 
+  bool take_range(bool &seekable, uint32_t &start_ms, uint32_t &length_ms) {
+    if (!this->range_new_)
+      return false;
+    this->range_new_ = false;
+    seekable = this->range_seekable_;
+    start_ms = this->range_start_ms_;
+    length_ms = this->range_length_ms_;
+    return true;
+  }
+
   /**
    * @brief Seek to beginning of file (rewind)
    * @return true on success
@@ -213,6 +223,10 @@ class AVIParser {
 
   static constexpr size_t TITLE_MAX = 128;
   char title_[TITLE_MAX]{};
+  bool range_new_{false};
+  bool range_seekable_{false};
+  uint32_t range_start_ms_{0};
+  uint32_t range_length_ms_{0};
 
   // File reader
   BufferedFileReader *reader_{nullptr};

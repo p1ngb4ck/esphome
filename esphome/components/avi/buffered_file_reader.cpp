@@ -99,15 +99,20 @@ void BufferedFileReader::service() {
 }
 
 bool BufferedFileReader::submit_(Op op, uint32_t seq) {
-  auto done = [this, seq](storage::StorageError e) { this->on_sync_done_(seq, e); };
+  auto done = [this, seq](storage::StorageError e) {
+    this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
+    this->on_sync_done_(seq, e);
+  };
   storage::StorageWorker *worker = storage::global_storage_worker;
   storage::StorageError err;
+  this->sync_out_.fetch_add(1, std::memory_order_acq_rel);
   switch (op) {
     case Op::BEGIN_READ: {
       const char *rel = nullptr;
       storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->op_path_.c_str(), &rel);
       if (ps == nullptr) {
         ESP_LOGE(TAG, "'%s' does not resolve to a mounted storage", this->op_path_.c_str());
+        this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
         this->on_sync_done_(seq, storage::StorageError::STORAGE_ERROR_NOT_FOUND);
         return true;
       }
@@ -124,8 +129,11 @@ bool BufferedFileReader::submit_(Op op, uint32_t seq) {
       err = worker->tell(this->handle_, &this->op_tell_, done);
       break;
     default:
+      this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
       return true;
   }
+  if (err != storage::StorageError::STORAGE_ERROR_OK)
+    this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
   if (err == storage::StorageError::STORAGE_ERROR_NOT_READY)
     return false;
   if (err != storage::StorageError::STORAGE_ERROR_OK)

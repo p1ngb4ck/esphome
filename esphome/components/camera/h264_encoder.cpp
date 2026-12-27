@@ -4,6 +4,7 @@
 
 #include "h264_encoder.h"
 
+#include <atomic>
 #include <cinttypes>
 
 extern "C" {
@@ -19,6 +20,7 @@ namespace esphome::camera {
 ESPHOME_LOG_TAG(TAG, "camera_encoder.h264");
 
 static constexpr uint32_t OUTPUT_ALIGNMENT = 64;
+static std::atomic<const H264Encoder *> hardware_user{nullptr};
 
 bool H264Output::set_buffer_size(size_t size) {
   if (size > this->capacity_)
@@ -61,6 +63,9 @@ static bool raw_format(camera::PixelFormat format, esp_h264_raw_format_t *out) {
     case camera::PIXEL_FORMAT_UYVY:
       *out = ESP_H264_RAW_FMT_UYVY;
       return true;
+    case camera::PIXEL_FORMAT_YUV420:
+      *out = ESP_H264_RAW_FMT_O_UYY_E_VYY;
+      return true;
     case camera::PIXEL_FORMAT_GRAYSCALE:
       break;
   }
@@ -76,10 +81,18 @@ bool H264Encoder::start(const camera::CameraImageSpec &spec) {
     ESP_LOGE(TAG, "Pixel format %s cannot be encoded", camera::to_string(spec.format));
     return false;
   }
-  if (spec.width % 16 != 0 || spec.height % 16 != 0) {
-    ESP_LOGE(TAG, "%ux%u: width and height must be multiples of 16", spec.width, spec.height);
+  if (spec.width % 16 != 0 || spec.height % 2 != 0) {
+    ESP_LOGE(TAG, "%ux%u: the width must be a multiple of 16, the height of 2", spec.width, spec.height);
     return false;
   }
+  const H264Encoder *user = nullptr;
+  if (!hardware_user.compare_exchange_strong(user, this)) {
+    if (!this->waiting_)
+      ESP_LOGW(TAG, "The H.264 encoder is in use by the other camera; this stream starts when it is free");
+    this->waiting_ = true;
+    return false;
+  }
+  this->waiting_ = false;
   esp_h264_enc_cfg_hw_t cfg{};
   cfg.pic_type = format;
   cfg.gop = this->gop_.load();
@@ -93,6 +106,7 @@ bool H264Encoder::start(const camera::CameraImageSpec &spec) {
   if (err != ESP_H264_ERR_OK || this->handle_ == nullptr) {
     ESP_LOGE(TAG, "No encoder for %ux%u (error %d)", spec.width, spec.height, static_cast<int>(err));
     this->handle_ = nullptr;
+    this->stop();
     return false;
   }
   esp_h264_enc_param_hw_handle_t param = nullptr;
@@ -103,21 +117,27 @@ bool H264Encoder::start(const camera::CameraImageSpec &spec) {
     return false;
   }
   this->param_ = &param->base;
-  const size_t pixels = static_cast<size_t>(spec.width) * spec.height;
-  if (!this->output_.allocate(pixels + pixels / 2)) {
-    ESP_LOGE(TAG, "No PSRAM for the output (%zu bytes)", pixels + pixels / 2);
+  camera::CameraImageSpec blocks = spec;
+  blocks.height = (spec.height + 15) & ~15;
+  const size_t pixels = static_cast<size_t>(blocks.width) * blocks.height;
+  if (!this->output_.allocate(pixels / 2)) {
+    ESP_LOGE(TAG, "No PSRAM for the output (%zu bytes)", pixels / 2);
     this->stop();
     return false;
   }
   this->width_ = spec.width;
   this->height_ = spec.height;
-  camera::CameraImageSpec copy = spec;
-  this->frame_size_ = copy.bytes_per_image();
+  this->frame_size_ = blocks.bytes_per_image();
   this->pts_ = 0;
   this->key_frame_ = false;
   this->rate_changed_.store(false);
   ESP_LOGI(TAG, "Encoding %ux%u at %" PRIu32 " bit/s, GOP %u", spec.width, spec.height, cfg.rc.bitrate, cfg.gop);
   return true;
+}
+
+bool H264Encoder::busy() const {
+  const H264Encoder *user = hardware_user.load();
+  return user != nullptr && user != this;
 }
 
 void H264Encoder::stop() {
@@ -126,6 +146,8 @@ void H264Encoder::stop() {
     esp_h264_enc_del(this->handle_);
     this->handle_ = nullptr;
   }
+  const H264Encoder *user = this;
+  hardware_user.compare_exchange_strong(user, nullptr);
   this->param_ = nullptr;
   this->output_.release();
   this->width_ = 0;

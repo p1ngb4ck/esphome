@@ -3,13 +3,10 @@
 #include "esphome/core/defines.h"
 #ifdef USE_MEDIA_PLAYER_QUEUE
 
+#include "esphome/components/media_player/media_player.h"
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
-#include "media_player.h"
-#ifdef USE_MEDIA_PLAYER_QUEUE_RELAY
-#include "esphome/components/relay_link/relay_link.h"
-#endif
 
 #include <string>
 #include <vector>
@@ -23,12 +20,12 @@ class MediaQueue : public Component {
   static MediaQueue *create();
 
   void setup() override;
+  void on_shutdown() override { this->teardown(); }
+  void on_safe_shutdown() override { this->rebooting_ = true; }
+  bool teardown() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
 
   void set_player(MediaPlayer *player) { this->player_ = player; }
-#ifdef USE_MEDIA_PLAYER_QUEUE_RELAY
-  void set_relay(relay_link::RelayLink *relay) { this->relay_ = relay; }
-#endif
   void set_max_entries(size_t max) { this->max_ = max; }
   void add_on_change_callback(std::function<void()> &&callback) { this->callbacks_.add(std::move(callback)); }
 
@@ -76,9 +73,6 @@ class MediaQueue : public Component {
 #endif
 
   MediaPlayer *player_{nullptr};
-#ifdef USE_MEDIA_PLAYER_QUEUE_RELAY
-  relay_link::RelayLink *relay_{nullptr};
-#endif
   std::vector<Entry, RAMAllocator<Entry>> entries_{RAMAllocator<Entry>(RAMAllocator<Entry>::ALLOC_EXTERNAL)};
   std::vector<uint16_t, RAMAllocator<uint16_t>> order_{RAMAllocator<uint16_t>(RAMAllocator<uint16_t>::ALLOC_EXTERNAL)};
   size_t max_{500};
@@ -88,6 +82,8 @@ class MediaQueue : public Component {
   bool started_{false};
   bool shuffle_{false};
   uint8_t repeat_{REPEAT_OFF};
+  bool stopping_{false};
+  bool rebooting_{false};
   uint32_t started_ms_{0};
   uint32_t generation_{0};
   MediaPlayerState last_{MEDIA_PLAYER_STATE_NONE};

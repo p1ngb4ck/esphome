@@ -20,7 +20,7 @@ SCREENCAST_TARGETS = {"local": 1, "relay": 2, "both": 3}
 
 
 def AUTO_LOAD(config=None) -> list[str]:
-    load = ["avi", "json", "ring_buffer"]
+    load = ["avi", "json", "microphone", "ring_buffer"]
     if config and config.get(CONF_RELAY):
         load.append("relay_link")
     return load
@@ -34,6 +34,8 @@ ScreencastAction = screen_capture_ns.class_("ScreencastAction", automation.Actio
 
 def _storage_dir(value):
     value = cv.string_strict(value)
+    if value == "":
+        return value
     if not value.startswith("/") or value.endswith("/"):
         raise cv.Invalid("a directory's storage path, as /sd/screenshots")
     return value
@@ -59,17 +61,6 @@ def capture_schema(directory=cv.Required):
 
 
 def _standalone(config):
-    if CONF_SCREENSHOT_DIRECTORY not in config and any(
-        key in config
-        for key in (
-            CONF_SCREENCAST_DIRECTORY,
-            CONF_MICROPHONE,
-            CONF_ON_SCREENSHOT,
-            CONF_ON_SCREENCAST_STARTED,
-            CONF_ON_SCREENCAST_STOPPED,
-        )
-    ):
-        raise cv.Invalid(f"{CONF_SCREENSHOT_DIRECTORY} is required")
     return config
 
 
@@ -103,8 +94,10 @@ FINAL_VALIDATE_SCHEMA = _final_validate
 
 async def capture_to_code(var, capture):
     cg.add_define("USE_SCREEN_CAPTURE")
-    cg.add(var.set_screenshot_directory(capture[CONF_SCREENSHOT_DIRECTORY]))
-    cg.add(var.set_screencast_directory(capture.get(CONF_SCREENCAST_DIRECTORY, capture[CONF_SCREENSHOT_DIRECTORY])))
+    if CONF_SCREENSHOT_DIRECTORY in capture:
+        cg.add(var.set_screenshot_directory(capture[CONF_SCREENSHOT_DIRECTORY]))
+    if (cast_dir := capture.get(CONF_SCREENCAST_DIRECTORY, capture.get(CONF_SCREENSHOT_DIRECTORY))) is not None:
+        cg.add(var.set_screencast_directory(cast_dir))
     cg.add(var.set_capture_quality(capture[CONF_JPEG_QUALITY]))
     cg.add(var.set_screencast_fps(capture[CONF_FPS]))
     cg.add(var.set_screencast_target(SCREENCAST_TARGETS[capture[CONF_TARGET]]))
@@ -124,17 +117,19 @@ async def capture_to_code(var, capture):
 
 
 async def to_code(config):
-    if CONF_SCREENSHOT_DIRECTORY not in config:
-        return
     cg.add_define("USE_SCREEN_CAPTURE_COMPONENT")
-    var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(ScreenCaptureComponent), "::").create())
+    try:
+        from esphome.components.package_manager.build import package_pass
+    except ImportError:
+        package_pass = None
+    if package_pass is not None and package_pass():
+        var = cg.new_Pvariable(config[CONF_ID])
+    else:
+        var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(ScreenCaptureComponent), "::").create())
     await cg.register_component(var, config)
     cg.add(var.set_lvgl(await cg.get_variable(CORE.config["lvgl"][0][CONF_ID])))
     if config[CONF_RELAY]:
-        from esphome.components import relay_link
-
         cg.add_define("USE_SCREEN_CAPTURE_RELAY")
-        cg.add(var.set_relay(await relay_link.get_relay_link()))
     await capture_to_code(var, config)
 
 
@@ -164,3 +159,93 @@ def _register_screencast(name, command):
 
 for _name, _command in SCREENCAST_COMMANDS.items():
     _register_screencast(_name, _command)
+
+
+CONF_ON_READ = "on_read"
+CONF_ON_CHANGE = "on_change"
+CONF_ON_CAST_STARTED = "on_cast_started"
+CONF_ON_CAST_STOPPED = "on_cast_stopped"
+StateReadAction = screen_capture_ns.class_("StateReadAction", automation.Action)
+WatchAction = screen_capture_ns.class_("WatchAction", automation.Action)
+
+
+@automation.register_action(
+    "screen_capture.state_read",
+    StateReadAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(ScreenCaptureComponent),
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def state_read_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [
+            (cg.std_string, "screenshot_directory"),
+            (cg.std_string, "screencast_directory"),
+            (cg.bool_, "running"),
+            (cg.int_, "target_index"),
+            (cg.bool_, "sound"),
+            (cg.int_, "quality"),
+            (cg.int_, "fps"),
+            (cg.std_string, "cast_file"),
+        ],
+        config[CONF_ON_READ],
+    )
+    return var
+
+
+@automation.register_action(
+    "screen_capture.watch",
+    WatchAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(ScreenCaptureComponent),
+            cv.Optional(CONF_ON_CHANGE): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_CAST_STARTED): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_CAST_STOPPED): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def watch_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    for key, getter in (
+        (CONF_ON_CHANGE, var.get_change_trigger),
+        (CONF_ON_CAST_STARTED, var.get_cast_started_trigger),
+        (CONF_ON_CAST_STOPPED, var.get_cast_stopped_trigger),
+    ):
+        if key in config:
+            await automation.build_automation(getter(), [], config[key])
+    return var
+
+
+CONDITION_SCHEMA = automation.maybe_simple_id({cv.GenerateID(): cv.use_id(ScreenCaptureComponent)})
+
+
+def _register_condition(name, class_name):
+    cls = screen_capture_ns.class_(class_name, automation.Condition)
+
+    @automation.register_condition(f"screen_capture.{name}", cls, CONDITION_SCHEMA)
+    async def _to_code(config, condition_id, template_arg, args):
+        var = cg.new_Pvariable(condition_id, template_arg)
+        await cg.register_parented(var, config[CONF_ID])
+        return var
+
+    return _to_code
+
+
+for _name, _class in (
+    ("is_running", "IsRunningCondition"),
+    ("is_casting", "IsCastingCondition"),
+    ("casts_to_relay", "CastsToRelayCondition"),
+    ("has_microphone", "HasMicrophoneCondition"),
+    ("sound_on", "SoundOnCondition"),
+):
+    _register_condition(_name, _class)

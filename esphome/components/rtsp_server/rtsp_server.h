@@ -34,13 +34,17 @@ class RTSPServer : public Component, public camera::CameraListener {
 
   void setup() override;
   void loop() override;
+  bool teardown() override;
   void dump_config() override;
   float get_setup_priority() const override;
 
   void on_camera_image(const std::shared_ptr<camera::CameraImage> &image) override;
   void set_initial_format(camera::ImageFormat format) { this->format_ = format; }
+  void set_port(uint16_t port) { this->port_ = port; }
   void set_format(camera::ImageFormat format);
   camera::ImageFormat get_format() const { return this->format_; }
+  void set_camera_source(uint8_t source) { this->camera_source_ = source; }
+  camera::Camera *source_camera() const { return camera::Camera::pick(this->camera_source_ != 0); }
 #ifdef USE_SOCKET_IPV4_ALLOW
   void set_allow(const socket::Ipv4AllowEntry *entries, size_t count) { this->allow_.set(entries, count); }
 #endif
@@ -52,6 +56,7 @@ class RTSPServer : public Component, public camera::CameraListener {
  protected:
   void accept_new_connections_(uint32_t now);
   void socket_failed_(const char *what);
+  void open_listener_();
 #ifdef USE_RTSP_SERVER_CAPTURE
   /// Allocates the buffers and offers the audio track to the sessions; video keeps working if this fails.
   void setup_audio_();
@@ -103,8 +108,10 @@ class RTSPServer : public Component, public camera::CameraListener {
   uint16_t port_;
   bool streaming_{false};
   bool frame_warned_{false};
+  uint8_t camera_source_{0};
   camera::ImageFormat format_{camera::IMAGE_FORMAT_JPEG};
   camera::ImageFormat stream_format_{camera::IMAGE_FORMAT_JPEG};
+  camera::Camera *stream_camera_{nullptr};
 };
 
 }  // namespace esphome::rtsp_server

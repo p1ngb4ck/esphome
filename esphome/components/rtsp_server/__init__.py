@@ -1,5 +1,6 @@
 import esphome.codegen as cg
 from esphome.components import microphone, network, socket
+from esphome.components.camera import CAMERA_SOURCES, CONF_CAMERA_SOURCE
 from esphome.components.const import (
     CONF_ALLOWED_IPS,
     CONF_JPEG_QUALITY,
@@ -75,6 +76,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_MAX_CONNECTIONS, default=2): cv.int_range(min=1, max=4),
             cv.Optional(CONF_ALLOWED_IPS): socket.IPV4_ALLOW_SCHEMA,
             cv.Optional(CONF_FORMAT, default="MJPEG"): cv.enum(FORMATS, upper=True),
+            cv.Optional(CONF_CAMERA_SOURCE, default="CSI"): cv.enum(CAMERA_SOURCES, upper=True),
             cv.Optional(CONF_MICROPHONE): cv.All(
                 cv.only_on_esp32,
                 microphone.microphone_source_schema(
@@ -95,7 +97,7 @@ def _final_validate(config: ConfigType) -> None:
         microphone.final_validate_microphone_source_schema(
             DOMAIN, sample_rate=G711_SAMPLE_RATE if g711 else cv.UNDEFINED
         )(mic)
-    camera = fv.full_config.get().get(ESP32_CAMERA_DOMAIN)
+    camera =fv.full_config.get().get(ESP32_CAMERA_DOMAIN)
     if camera is None:
         return
     pixel_format = camera[CONF_PIXEL_FORMAT]
@@ -124,10 +126,16 @@ def _final_validate(config: ConfigType) -> None:
 FINAL_VALIDATE_SCHEMA = _final_validate
 
 
+def PACKAGE_LIVE_OPTIONS(config: ConfigType) -> tuple[str, ...]:
+    return (CONF_CAMERA_SOURCE,)
+
+
 async def to_code(config: ConfigType) -> None:
     var = await cg.new_component(config, config[CONF_PORT])
     cg.add_define("MAX_RTSP_CONNECTIONS", config[CONF_MAX_CONNECTIONS])
-    cg.add(var.set_initial_format(config[CONF_FORMAT]))
+    cg.add(var.set_port(config[CONF_PORT]))
+    cg.add(var.set_format(config[CONF_FORMAT]))
+    cg.add(var.set_camera_source(config[CONF_CAMERA_SOURCE]))
     socket.add_ipv4_allow(var.set_allow, config.get(CONF_ALLOWED_IPS), config[CONF_ID])
     if (mic := config.get(CONF_MICROPHONE)) is not None:
         cg.add_define("USE_RTSP_SERVER_AUDIO")

@@ -98,8 +98,8 @@ class ScreenCapture {
       this->screencast_stop();
     }
   }
-  bool camera_screenshot();
-  bool camera_record_start(uint16_t width, uint16_t height);
+  bool camera_screenshot(bool usb = false);
+  bool camera_record_start(uint16_t width, uint16_t height, bool usb = false);
   void set_camera_record_h264(bool on) { this->cast_h264_wanted_ = on; }
   bool get_camera_record_h264() const { return this->cast_h264_wanted_; }
   bool is_camera_recording_h264() const { return this->is_camera_recording() && this->cap_h264_; }
@@ -117,6 +117,7 @@ class ScreenCapture {
            !this->cam_cap_finished_.load(std::memory_order_acquire);
   }
   bool screencast_running() const { return this->cast_state_ != CAST_IDLE; }
+  bool camera_recording() const { return this->cast_state_ != CAST_IDLE && this->cap_camera_; }
   jpeg_encoder_handle_t shared_jpeg_encoder();
   bool screencast_mic_on() const {
 #ifdef USE_SCREEN_CAPTURE_MIC
@@ -132,6 +133,8 @@ class ScreenCapture {
   void add_on_capture_callback(std::function<void()> &&callback) { this->cap_callbacks_.add(std::move(callback)); }
   bool give_back(uint8_t blocked);
   void relay_exchange(bool start) { this->cast_relay_task_(start); }
+  bool stop_work();
+  bool stop_tasks();
 
  protected:
   class CaptureSink : public lvgl::LvglComponent::FrameCapture {
@@ -165,6 +168,7 @@ class ScreenCapture {
     CAPN_STOP = 1 << 4,
     CAPN_CAST_SHOT = 1 << 5,
     CAPN_CAM = 1 << 6,
+    CAPN_END = 1 << 7,
   };
   enum : uint8_t { CAP_OWNER_FREE, CAP_OWNER_ENCODING, CAP_OWNER_SWAPPING };
   enum : uint8_t { CAP_SINK_FILE = 1, CAP_SINK_RELAY = 2 };
@@ -308,18 +312,23 @@ class ScreenCapture {
   bool cap_ekey_{false};
   std::atomic<bool> cap_need_key_{true};
 #ifdef USE_CAMERA
-  class CameraH264Feed : public camera::CameraListener {
+  class CameraFeed : public camera::CameraListener {
    public:
-    explicit CameraH264Feed(ScreenCapture *capture) : capture_(capture) {}
+    explicit CameraFeed(ScreenCapture *capture) : capture_(capture) {}
     void on_camera_image(const std::shared_ptr<camera::CameraImage> &image) override {
-      this->capture_->camera_h264_image_(image);
+      this->capture_->camera_image_(image);
+    }
+    void on_requests_dropped(uint8_t requesters) override {
+      if ((requesters & (1U << camera::RECORD_REQUESTER)) != 0)
+        this->capture_->camera_capture_end();
     }
 
    protected:
     ScreenCapture *capture_;
   };
-  CameraH264Feed cam_h264_feed_{this};
-  void camera_h264_image_(const std::shared_ptr<camera::CameraImage> &image);
+  CameraFeed cam_feed_{this};
+  camera::Camera *cam_record_{nullptr};
+  void camera_image_(const std::shared_ptr<camera::CameraImage> &image);
 #endif
   bool cam_cap_shot_{false};
   std::atomic<bool> cam_cap_busy_{false};
@@ -359,6 +368,7 @@ class ScreenCapture {
   uint64_t cast_op_pos_{0};
   std::atomic<uint8_t> cap_relay_{CAP_RELAY_NONE};
   std::atomic<uint16_t> cap_relay_port_{0};
+  std::atomic<uint32_t> cap_relay_addr_{0};
   char cap_relay_token_[48]{};
   uint32_t cap_relay_asked_{0};
   TaskHandle_t cap_tx_task_{nullptr};
@@ -366,6 +376,11 @@ class ScreenCapture {
   std::atomic<bool> cap_tx_connect_{false};
   std::atomic<bool> cap_tx_send_{false};
   std::atomic<bool> cap_tx_close_{false};
+  std::atomic<bool> ending_{false};
+  std::atomic<bool> cap_tasks_end_{false};
+  std::atomic<bool> cap_task_parked_{false};
+  std::atomic<bool> cap_tx_parked_{false};
+  bool cast_closing_{false};
 };
 
 }

@@ -45,10 +45,6 @@ struct ov02c10_cam {
 #define OV02C10_FETCH_DGAIN_FINE_H(val)  (val >> 2)
 #define OV02C10_FETCH_DGAIN_FINE_L(val)  (((val) & 0x01) << 6)
 
-#define OV02C10_GROUP_HOLD_START        0x00
-#define OV02C10_GROUP_HOLD_END          0x10
-#define OV02C10_GROUP_HOLD_DELAY_FRAMES 0x11
-
  #define OV02C10_IO_MUX_LOCK(mux)
  #define OV02C10_IO_MUX_UNLOCK(mux)
  #define OV02C10_ENABLE_OUT_CLOCK(pin,clk)
@@ -957,6 +953,7 @@ static const ov02c10_gain_t ov02c10_gain_map[] = {
              .pclk = 81666700,
              .vts = 1164,
              .hts = 2280,
+             .tline_ns = 27918,
              .gain_def = 0x01,
              .exp_def = 0x46c,
              .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
@@ -969,6 +966,7 @@ static const ov02c10_gain_t ov02c10_gain_map[] = {
 
              .vts = 1164,
              .hts = 2280,
+             .tline_ns = 27918,
              .gain_def = 0x01,
              .exp_def = 0x46c,
              .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
@@ -981,6 +979,7 @@ static const ov02c10_gain_t ov02c10_gain_map[] = {
              .pclk = 81666700,
              .vts = 2328,
              .hts = 1140,
+             .tline_ns = 27918,
              .gain_def = 0x01,
              .exp_def = 0x46c,
              .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
@@ -1295,13 +1294,11 @@ const esp_cam_sensor_format_t ov02c10_format_1920x1080_raw10_30fps = {
     uint32_t value_buf = MAX(u32_val, s_ov02c10_exp_min);
     value_buf = MIN(value_buf, cam_ov02c10->ov02c10_para.exposure_max);
 
-    ESP_LOGI(TAG, "set exposure 0x%" PRIx32, value_buf);
+    ESP_LOGD(TAG, "set exposure 0x%" PRIx32, value_buf);
 
-    ESP_LOGI(TAG,"OV02C10_FETCH_EXP_M(value_buf) = 0x%"PRIx32,OV02C10_FETCH_EXP_M(value_buf));
     ret = ov02c10_write(dev->sccb_handle,
                         OV02C10_REG_SHUTTER_TIME_M,
                         OV02C10_FETCH_EXP_M(value_buf));
-    ESP_LOGI(TAG,"OV02C10_FETCH_EXP_M(value_buf) = 0x%"PRIx32,OV02C10_FETCH_EXP_L(value_buf));
     ret |= ov02c10_write(dev->sccb_handle,
                         OV02C10_REG_SHUTTER_TIME_L,
                         OV02C10_FETCH_EXP_L(value_buf));
@@ -1420,12 +1417,17 @@ static esp_err_t ov02c10_set_para_value(esp_cam_sensor_device_t *dev, uint32_t i
     }
     case ESP_CAM_SENSOR_GROUP_EXP_GAIN: {
         esp_cam_sensor_gh_exp_gain_t *value = (esp_cam_sensor_gh_exp_gain_t *)arg;
-        uint32_t ori_exp = EXPOSURE_V4L2_TO_OV02C10(value->exposure_us, dev->cur_format);
-        ret = ov02c10_write(dev->sccb_handle, OV02C10_REG_GROUP_HOLD, OV02C10_GROUP_HOLD_START);
-        ret |= ov02c10_set_exp_val(dev, ori_exp);
+        uint32_t ori_exp = 0;
+        if (value->exposure_us != 0) {
+            ori_exp = EXPOSURE_V4L2_TO_OV02C10(value->exposure_us, dev->cur_format);
+        } else if (value->exposure_val != 0) {
+            ori_exp = value->exposure_val;
+        } else {
+            ret = ESP_ERR_INVALID_ARG;
+            break;
+        }
+        ret = ov02c10_set_exp_val(dev, ori_exp);
         ret |= ov02c10_set_total_gain_val(dev, value->gain_index);
-        ret |= ov02c10_write(dev->sccb_handle, OV02C10_REG_GROUP_HOLD_DELAY, OV02C10_GROUP_HOLD_DELAY_FRAMES);
-        ret |= ov02c10_write(dev->sccb_handle, OV02C10_REG_GROUP_HOLD, OV02C10_GROUP_HOLD_END);
         break;
     }
     case ESP_CAM_SENSOR_VFLIP: {

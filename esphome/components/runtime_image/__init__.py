@@ -23,6 +23,17 @@ CONF_DOUBLE_BUFFER = "double_buffer"
 CONF_PLACEHOLDER = "placeholder"
 CONF_TRANSPARENCY = "transparency"
 
+
+
+def _require_jpeg_backend() -> None:
+    if CORE.is_esp32:
+        from esphome.components.esp32 import require_hw_jpeg
+
+        require_hw_jpeg()
+
+
+PACKAGE_CORE_REQUIRES = (_require_jpeg_backend,)
+
 runtime_image_ns = cg.esphome_ns.namespace("runtime_image")
 
 # Base decoder classes
@@ -101,11 +112,9 @@ class JPEGFormat(Format):
             # source of truth also used by the avi media player.
             require_hw_jpeg()
         else:
-            cg.add_library(
-                "JPEGDEC",
-                "1.8.4",
-                "https://github.com/esphome-libs/JPEGDEC#1.8.4-esphome.4",
-            )
+            from esphome.components.esp32 import JPEGDEC_LIBRARY
+
+            cg.add_library(*JPEGDEC_LIBRARY)
             cg.add_define("USE_JPEGDEC")
             if CORE.is_host:
                 # JPEGDEC's host detection checks __MACH__/__LINUX__, but gcc only

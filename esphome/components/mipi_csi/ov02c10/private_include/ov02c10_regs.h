@@ -10,9 +10,6 @@
 extern "C" {
 #endif
 
-#define OV02C10_REG_GROUP_HOLD              0x3208
-#define OV02C10_REG_GROUP_HOLD_DELAY        0x3800
-
 #define OV02C10_REG_DIG_COARSE_GAIN         0x3509
 #define OV02C10_REG_DIG_FINE_GAIN_H         0x350b
 #define OV02C10_REG_DIG_FINE_GAIN_L         0x350c

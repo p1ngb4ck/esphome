@@ -77,6 +77,7 @@ pixformat_t ESP32CameraJPEGEncoder::to_internal_(camera::PixelFormat format) {
     case camera::PIXEL_FORMAT_YUYV:
       return PIXFORMAT_YUV422;
     case camera::PIXEL_FORMAT_UYVY:
+    case camera::PIXEL_FORMAT_YUV420:
       break;
   }
 

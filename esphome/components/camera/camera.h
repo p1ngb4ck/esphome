@@ -4,6 +4,7 @@
 #include "esphome/core/component.h"
 #include "esphome/core/entity_base.h"
 #include "esphome/core/helpers.h"
+#include <algorithm>
 
 namespace esphome::camera {
 
@@ -44,6 +45,7 @@ enum PixelFormat : uint8_t {
   PIXEL_FORMAT_BGR888,         ///< RGB pixel data in 8-bit format, stored as B, G, R (1 byte each).
   PIXEL_FORMAT_YUYV,
   PIXEL_FORMAT_UYVY,
+  PIXEL_FORMAT_YUV420,
 };
 
 /// Returns string name for a given PixelFormat.
@@ -59,6 +61,8 @@ inline const char *to_string(PixelFormat format) {
       return "PIXEL_FORMAT_YUYV";
     case PIXEL_FORMAT_UYVY:
       return "PIXEL_FORMAT_UYVY";
+    case PIXEL_FORMAT_YUV420:
+      return "PIXEL_FORMAT_YUV420";
   }
   return "PIXEL_FORMAT_UNKNOWN";
 }
@@ -76,7 +80,23 @@ class CameraListener {
   virtual void on_camera_image(const std::shared_ptr<CameraImage> &image) {}
   virtual void on_stream_start() {}
   virtual void on_stream_stop() {}
+  virtual void on_requests_dropped(uint8_t requesters) {}
 };
+
+template<typename V> bool has_listener(const V &listeners, const CameraListener *listener) {
+  return std::find(listeners.begin(), listeners.end(), listener) != listeners.end();
+}
+
+template<typename V> void note_listener(V &listeners, CameraListener *listener) {
+  note_registration(
+      [](void *target, void *removed, void *unused) {
+        auto &list = *static_cast<V *>(target);
+        auto it = std::find(list.begin(), list.end(), static_cast<CameraListener *>(removed));
+        if (it != list.end())
+          list.erase(it);
+      },
+      &listeners, listener, nullptr);
+}
 
 /** Abstract camera image base class.
  *  Encapsulates the JPEG encoded data and it is shared among
@@ -126,12 +146,16 @@ struct CameraImageSpec {
       case PIXEL_FORMAT_YUYV:
       case PIXEL_FORMAT_UYVY:
         return 2;
+      case PIXEL_FORMAT_YUV420:
+        return 1;
     }
 
     return 1;
   }
-  size_t bytes_per_row() { return bytes_per_pixel() * width; }
-  size_t bytes_per_image() { return bytes_per_pixel() * width * height; }
+  size_t bytes_per_row() {
+    return format == PIXEL_FORMAT_YUV420 ? static_cast<size_t>(width) * 3 / 2 : bytes_per_pixel() * width;
+  }
+  size_t bytes_per_image() { return bytes_per_row() * height; }
 };
 
 /** Abstract camera base class. Collaborates with API.
@@ -148,7 +172,7 @@ struct CameraImageSpec {
  */
 class Camera : public EntityBase, public Component {
  public:
-  Camera();
+  Camera() : Camera(false) {}
   /// Add a listener to receive camera events
   virtual void add_listener(CameraListener *listener) = 0;
   /// Returns a new camera image reader that keeps track of the JPEG data in the camera image.
@@ -172,10 +196,15 @@ class Camera : public EntityBase, public Component {
   virtual ~Camera() {}
   /// The singleton instance of the camera implementation.
   static Camera *instance();
+  static Camera *pick(bool second);
+  static bool present(const Camera *camera);
+  static void listen(CameraListener *listener);
 
  protected:
+  explicit Camera(bool second);
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
   static Camera *global_camera;
+  static Camera *second_camera;
 };
 
 }  // namespace esphome::camera

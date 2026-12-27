@@ -66,6 +66,7 @@ class Encoder {
   virtual ImageFormat get_format() const { return IMAGE_FORMAT_JPEG; }
   virtual bool start(const CameraImageSpec &spec) { return true; }
   virtual void stop() {}
+  virtual bool busy() const { return false; }
   virtual bool is_key_frame() const { return true; }
   virtual void request_key_frame() {}
   virtual ~Encoder() = default;

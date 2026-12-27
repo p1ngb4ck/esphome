@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import re
 from typing import Any
+import zlib
 
 from PIL import Image, UnidentifiedImageError
 
@@ -23,6 +24,7 @@ from esphome.components.image import (
     add_metadata,
     get_image_type_enum,
     get_transparency_enum,
+    image_ns,
     is_svg_file,
     validate_byte_order,
     validate_settings,
@@ -50,6 +52,9 @@ from esphome.types import ConfigType
 CODEOWNERS = ["@esphome/core"]
 
 _LOGGER = logging.getLogger(__name__)
+
+CONF_PACKED = "packed"
+PackedImage = image_ns.class_("PackedImage", Image_)
 
 SOURCE_LOCAL = "local"
 SOURCE_WEB = "web"
@@ -252,10 +257,22 @@ async def new_image(config: ConfigType) -> MockObj:
     Used by the built-in ``file`` platform; encodes the image data, registers
     the C++ variable and records its metadata for other components to consume.
     """
-    prog_arr, width, height, image_type, trans_value, _ = await write_image(config)
+    if config.get(CONF_PACKED):
+        data, width, height, encoder, _ = encode_image(config)
+        packed = zlib.compress(bytes(data), level=9, wbits=-zlib.MAX_WBITS)
+        source = [
+            cg.progmem_array(config[CONF_RAW_DATA_ID], [HexInt(x) for x in packed]),
+            len(packed),
+            len(data),
+        ]
+        image_type = get_image_type_enum(config[CONF_TYPE])
+        trans_value = get_transparency_enum(encoder.transparency)
+    else:
+        prog_arr, width, height, image_type, trans_value, _ = await write_image(config)
+        source = [prog_arr]
     var = cg.new_Pvariable(
         config[CONF_ID],
-        prog_arr,
+        *source,
         width,
         height,
         image_type,
@@ -268,9 +285,9 @@ async def new_image(config: ConfigType) -> MockObj:
     return var
 
 
-async def write_image(
+def encode_image(
     config: ConfigType, all_frames: bool = False
-) -> tuple[MockObj, int, int, MockObj, MockObj, int]:
+) -> tuple[list[int], int, int, ImageEncoder, int]:
     path = Path(config[CONF_FILE])
     if not path.is_file():
         raise core.EsphomeError(f"Could not load image file {path}")
@@ -346,9 +363,16 @@ async def write_image(
         encoder.end_image()
         combined_data.extend(encoder.data)
 
-    rhs = [HexInt(x) for x in combined_data]
+    return combined_data, width, height, encoder, frame_count
+
+
+async def write_image(
+    config: ConfigType, all_frames: bool = False
+) -> tuple[MockObj, int, int, MockObj, MockObj, int]:
+    data, width, height, encoder, frame_count = encode_image(config, all_frames)
+    rhs = [HexInt(x) for x in data]
     prog_arr = cg.progmem_array(config[CONF_RAW_DATA_ID], rhs)
-    image_type = get_image_type_enum(type)
+    image_type = get_image_type_enum(config[CONF_TYPE])
     trans_value = get_transparency_enum(encoder.transparency)
 
     return prog_arr, width, height, image_type, trans_value, frame_count
@@ -356,7 +380,23 @@ async def write_image(
 
 # The built-in static-image platform: pixels embedded at compile time from a
 # local file, a downloaded web image, or a Material Design Icon.
-CONFIG_SCHEMA = cv.All(image_schema(Image_), validate_settings)
+def _packed_class(config: ConfigType) -> ConfigType:
+    if config[CONF_PACKED]:
+        config[CONF_ID].type = PackedImage
+    return config
+
+
+CONFIG_SCHEMA = cv.All(
+    image_schema(Image_).extend(
+        {
+            cv.Optional(CONF_PACKED, default=False): cv.All(
+                cv.boolean, cv.Any(False, cv.only_on_esp32)
+            ),
+        }
+    ),
+    validate_settings,
+    _packed_class,
+)
 
 FINAL_VALIDATE_SCHEMA = validate_image_final
 

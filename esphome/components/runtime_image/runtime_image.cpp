@@ -8,6 +8,9 @@
 #include <cstring>
 #include <limits>
 
+#ifdef USE_HWJPG
+#include "esp_heap_caps.h"
+#endif
 #ifdef USE_RUNTIME_IMAGE_BMP
 #include "bmp_decoder.h"
 #endif
@@ -50,11 +53,7 @@ RuntimeImage::RuntimeImage(ImageFormat format, image::ImageType type, image::Tra
       placeholder_(placeholder) {}
 
 RuntimeImage::~RuntimeImage() {
-#ifdef USE_LVGL_IMAGE
-  for (lv_obj_t *obj : this->lvgl_widgets_)
-    lv_obj_remove_event_cb_with_user_data(obj, lvgl_widget_deleted, this);
-  this->lvgl_widgets_.clear();
-#endif
+  image::notify_image_changed(this, true);
   this->release();
 }
 
@@ -183,51 +182,7 @@ void RuntimeImage::map_chroma_key(Color &color) {
   }
 }
 
-#ifdef USE_LVGL
-lv_image_dsc_t *RuntimeImage::get_lv_image_dsc() {
-  if (this->data_start_ == nullptr && this->placeholder_ != nullptr) {
-    this->dsc_ = *this->placeholder_->get_lv_image_dsc();
-    return &this->dsc_;
-  }
-  return Image::get_lv_image_dsc();
-}
-#endif
-
-#ifdef USE_LVGL_IMAGE
-void RuntimeImage::add_lvgl_widget(lv_obj_t *obj) {
-  if (std::find(this->lvgl_widgets_.begin(), this->lvgl_widgets_.end(), obj) != this->lvgl_widgets_.end())
-    return;
-  this->lvgl_widgets_.push_back(obj);
-  lv_obj_add_event_cb(obj, lvgl_widget_deleted, LV_EVENT_DELETE, this);
-}
-
-void RuntimeImage::lvgl_widget_deleted(lv_event_t *event) {
-  auto *image = static_cast<RuntimeImage *>(lv_event_get_user_data(event));
-  auto &widgets = image->lvgl_widgets_;
-  widgets.erase(std::remove(widgets.begin(), widgets.end(), lv_event_get_target_obj(event)), widgets.end());
-}
-#endif
-
-void RuntimeImage::refresh_lvgl_() {
-#ifdef USE_LVGL
-  // Not a virtual call: this also runs from the destructor
-  lv_image_dsc_t *dsc = this->RuntimeImage::get_lv_image_dsc();
-#ifdef USE_LVGL_IMAGE
-  auto &widgets = this->lvgl_widgets_;
-  for (size_t i = 0; i < widgets.size();) {
-    lv_obj_t *obj = widgets[i];
-    if (lv_image_get_src(obj) == dsc) {
-      // Setting the same source makes the widget read the size again, and redraws it
-      ::lv_image_set_src(obj, dsc);
-      i++;
-    } else {
-      lv_obj_remove_event_cb_with_user_data(obj, lvgl_widget_deleted, this);
-      widgets.erase(widgets.begin() + i);
-    }
-  }
-#endif
-#endif
-}
+void RuntimeImage::refresh_lvgl_() { image::notify_image_changed(this); }
 
 void RuntimeImage::draw(int x, int y, display::Display *display, Color color_on, Color color_off) {
   if (this->data_start_) {
@@ -448,6 +403,15 @@ size_t RuntimeImage::resize_buffer_(int width, int height) {
   }
 
   ESP_LOGD(TAG, "Allocating buffer: %dx%d, %zu bytes", width, height, new_size);
+#ifdef USE_HWJPG
+  this->buffer_ = static_cast<uint8_t *>(heap_caps_aligned_calloc(
+      BUFFER_ALIGN, 1, this->buffer_capacity(width, height), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!this->buffer_) {
+    ESP_LOGE(TAG, "Failed to allocate %zu bytes. Largest free block: %zu", this->buffer_capacity(width, height),
+             heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    return 0;
+  }
+#else
   RAMAllocator<uint8_t> allocator;
   this->buffer_ = allocator.allocate(new_size);
 
@@ -459,6 +423,7 @@ size_t RuntimeImage::resize_buffer_(int width, int height) {
 
   // Clear buffer
   memset(this->buffer_, 0, new_size);
+#endif
 
   this->buffer_width_ = width;
   this->buffer_height_ = height;

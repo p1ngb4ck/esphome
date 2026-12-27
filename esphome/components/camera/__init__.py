@@ -14,6 +14,8 @@ CONF_GOP = "gop"
 CONF_FPS = "fps"
 CONF_QP_MIN = "qp_min"
 CONF_QP_MAX = "qp_max"
+CONF_CAMERA_SOURCE = "camera_source"
+CAMERA_SOURCES = {"CSI": 0, "USB": 1}
 ENCODER_JPEG = "jpeg"
 ENCODER_H264 = "h264"
 

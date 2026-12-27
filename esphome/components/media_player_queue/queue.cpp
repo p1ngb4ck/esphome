@@ -4,6 +4,9 @@
 
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#ifdef USE_MEDIA_PLAYER_QUEUE_RELAY
+#include "esphome/components/relay_link/relay_link.h"
+#endif
 #ifdef USE_STORAGE
 #include "esphome/components/storage/storage.h"
 #include "esphome/components/storage/storage_worker.h"
@@ -27,10 +30,12 @@ MediaQueue *MediaQueue::create() {
 }
 
 void MediaQueue::setup() {
+  if (this->player_ == nullptr)
+    return;
   this->player_->add_on_state_callback([this](MediaPlayerState state) {
     const MediaPlayerState last = this->last_;
     this->last_ = state;
-    if (!this->playing_)
+    if (!this->playing_ || this->stopping_)
       return;
     if (state == MEDIA_PLAYER_STATE_PLAYING) {
       this->started_ = true;
@@ -40,6 +45,26 @@ void MediaQueue::setup() {
       return;
     this->defer([this]() { this->advance_(false); });
   });
+}
+
+bool MediaQueue::teardown() {
+  if (!this->stopping_) {
+    this->stopping_ = true;
+    if (this->playing_) {
+      this->playing_ = false;
+      if (this->player_ != nullptr)
+        this->player_->make_call().set_command(MEDIA_PLAYER_COMMAND_STOP).perform();
+    }
+  }
+#ifdef USE_STORAGE
+  if (this->folder_ != nullptr)
+    return this->rebooting_;
+#endif
+  decltype(this->entries_)(this->entries_.get_allocator()).swap(this->entries_);
+  decltype(this->order_)(this->order_.get_allocator()).swap(this->order_);
+  this->current_ = false;
+  this->pos_ = 0;
+  return true;
 }
 
 std::string MediaQueue::title(size_t index) const {
@@ -53,7 +78,7 @@ std::string MediaQueue::title(size_t index) const {
 }
 
 void MediaQueue::add(const std::string &path, const std::string &title) {
-  if (path.empty() || this->entries_.size() >= this->max_)
+  if (this->stopping_ || path.empty() || this->entries_.size() >= this->max_)
     return;
   this->entries_.push_back(Entry{path, title});
   this->order_.push_back(static_cast<uint16_t>(this->entries_.size() - 1));
@@ -93,7 +118,7 @@ void MediaQueue::reorder_() {
 }
 
 void MediaQueue::start_(size_t pos) {
-  if (pos >= this->order_.size())
+  if (this->stopping_ || this->player_ == nullptr || pos >= this->order_.size())
     return;
   this->pos_ = pos;
   this->current_ = true;
@@ -103,8 +128,9 @@ void MediaQueue::start_(size_t pos) {
   const Entry &entry = this->entries_[this->order_[pos]];
   ESP_LOGD(TAG, "Track %u: %s", static_cast<unsigned>(this->order_[pos]), entry.path.c_str());
 #ifdef USE_MEDIA_PLAYER_QUEUE_RELAY
-  if (this->relay_ != nullptr && entry.path.rfind("media-source://", 0) == 0) {
-    this->relay_->ha_play(entry.path);
+  relay_link::RelayLink *relay = relay_link::global_relay_link;
+  if (relay != nullptr && entry.path.rfind("media-source://", 0) == 0) {
+    relay->ha_play(entry.path);
     this->callbacks_.call();
     return;
   }
@@ -148,7 +174,7 @@ void MediaQueue::play(size_t index) {
 
 void MediaQueue::play_or_resume() {
   this->defer([this]() {
-    if (this->order_.empty())
+    if (this->stopping_ || this->player_ == nullptr || this->order_.empty())
       return;
     if (this->player_->state == MEDIA_PLAYER_STATE_PAUSED && this->playing_) {
       this->player_->make_call().set_command(MEDIA_PLAYER_COMMAND_PLAY).perform();
@@ -182,7 +208,7 @@ void MediaQueue::previous() {
 
 void MediaQueue::stop() {
   this->defer([this]() {
-    if (!this->playing_)
+    if (!this->playing_ || this->player_ == nullptr)
       return;
     this->playing_ = false;
     this->player_->make_call().set_command(MEDIA_PLAYER_COMMAND_STOP).perform();
@@ -200,6 +226,8 @@ void MediaQueue::set_shuffle(bool shuffle) {
 
 #ifdef USE_STORAGE
 void MediaQueue::play_folder(const std::string &path, std::vector<std::string> extensions) {
+  if (this->stopping_)
+    return;
   const size_t slash = path.rfind('/');
   if (slash == std::string::npos || slash == 0 || this->folder_ != nullptr || storage::global_storage_registry == nullptr ||
       storage::global_storage_worker == nullptr) {
@@ -245,6 +273,11 @@ void MediaQueue::play_folder(const std::string &path, std::vector<std::string> e
 void MediaQueue::folder_listed_(bool ok) {
   Folder *folder = this->folder_;
   this->folder_ = nullptr;
+  if (this->stopping_) {
+    folder->~Folder();
+    RAMAllocator<Folder>(RAMAllocator<Folder>::ALLOC_EXTERNAL).deallocate(folder, 1);
+    return;
+  }
   if (!ok)
     ESP_LOGW(TAG, "Listing %s failed", folder->dir.c_str());
   if (this->playing_)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "download_buffer.h"
+#include "esphome/components/display/display.h"
 #include "esphome/components/runtime_image/runtime_image.h"
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
@@ -57,6 +58,11 @@ class OnlineImage final : public PollingComponent,
               image::Transparency transparency, image::Image *placeholder, uint32_t buffer_size,
               bool is_big_endian = false);
 
+  void setup() override {
+    if (this->display_client_ != nullptr)
+      this->set_fixed_size_(this->display_client_->get_view_width(), this->display_client_->get_view_height());
+  }
+  void set_display_client(display::DisplayClient *client) { this->display_client_ = client; }
   void update() override;
   /** Download now when `update` is true (the `update` flag of `online_image.set_url`). */
   void update_if(bool update) {
@@ -101,6 +107,7 @@ class OnlineImage final : public PollingComponent,
   }
 
  protected:
+  display::DisplayClient *display_client_{nullptr};
   bool validate_url_(const std::string &url);
   void end_connection_();
   void finish_download_();

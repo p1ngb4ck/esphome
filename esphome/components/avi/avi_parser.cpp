@@ -464,13 +464,15 @@ static inline uint32_t le32(const uint8_t *p) {
 }
 
 static constexpr uint32_t FOURCC_JUNK = 0x4B4E554A;  // 'JUNK'
+static constexpr uint32_t FOURCC_rnge = 0x65676E72;
+static constexpr uint32_t RANGE_SIZE = 12;
 static constexpr uint32_t MAX_RECOVERIES = 32;          // in a row: then the file is given up
 static constexpr size_t SCAN_LIMIT = 4 * 1024 * 1024;  // looked through for a chunk header
 static constexpr uint32_t DAMAGE_LOG_MAX = 3;
 
 static bool is_digit(uint8_t c) { return c >= '0' && c <= '9'; }
 
-enum class ChunkKind : uint8_t { VIDEO, AUDIO, LIST, SKIP, INVALID };
+enum class ChunkKind : uint8_t { VIDEO, AUDIO, LIST, SKIP, RANGE, INVALID };
 
 // What a chunk header in the movi list is; INVALID for one that cannot be (damage). Its size must
 // fit in what is left of the list (when known).
@@ -485,6 +487,8 @@ static ChunkKind chunk_kind(const uint8_t *hdr, uint64_t remaining) {
     return ChunkKind::VIDEO;
   if (id == FOURCC_01wb)
     return ChunkKind::AUDIO;
+  if (id == FOURCC_rnge)
+    return size == RANGE_SIZE ? ChunkKind::RANGE : ChunkKind::INVALID;
   if (is_digit(hdr[0]) && is_digit(hdr[1])) {
     const char a = static_cast<char>(hdr[2]), b = static_cast<char>(hdr[3]);
     if ((a == 'd' && (b == 'c' || b == 'b')) || (a == 'w' && b == 'b') || (a == 'p' && b == 'c') ||
@@ -600,6 +604,17 @@ int AVIParser::read_next_frame(AVIFrame &frame, uint8_t *buffer, size_t buffer_s
           return 0;
         this->current_offset_ += chunk_size + (chunk_size & 1);
         continue;
+      case ChunkKind::RANGE: {
+        uint8_t range[RANGE_SIZE];
+        if (this->reader_->read(range, sizeof(range)) != static_cast<int>(sizeof(range)))
+          return 0;
+        this->current_offset_ += sizeof(range);
+        this->range_seekable_ = (le32(range) & 1) != 0;
+        this->range_start_ms_ = le32(range + 4);
+        this->range_length_ms_ = le32(range + 8);
+        this->range_new_ = true;
+        continue;
+      }
       case ChunkKind::AUDIO:
         // An empty audio chunk carries nothing: ffmpeg writes one for every gap in a VBR track's
         // timestamps (write_skip_frames, libavformat/avienc.c -- FLAC and MP3, not PCM).

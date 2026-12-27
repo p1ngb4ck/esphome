@@ -5,6 +5,8 @@ Screenshots and screencasts of what LVGL shows.
 - `screen_capture.*`: one capture - the frame read from the display (or LVGL's buffer), JPEG through the hardware
   encoder, written through the storage worker; screencasts as AVI (MJPEG + sound from a microphone source and / or
   what the device plays), locally or to the relay link.
+- The CSI camera's screenshots and recordings take the camera's own JPEG / H.264 (a `CameraListener` as
+  RECORD_REQUESTER); a USB camera's frames come through `camera_capture_frame()`.
 - `screen_capture_component.*`: the YAML component, triggers, the action.
 - Captures never block the main loop; frame reads happen at frame end so the picture is consistent.
 

@@ -1,7 +1,15 @@
 #pragma once
 
+#include "esphome/core/automation.h"
 #include "esphome/core/entity_base.h"
 #include "esphome/core/helpers.h"
+#ifdef USE_TEXT
+#include "esphome/components/text/text.h"
+#endif
+
+namespace esphome::display {
+class VideoOverlay;
+}
 
 namespace esphome::media_player {
 
@@ -161,6 +169,12 @@ class MediaPlayer : public EntityBase {
 
   virtual bool is_muted() const { return false; }
 
+  virtual float position() const { return 0.0f; }
+  virtual float duration() const { return 0.0f; }
+  virtual bool can_seek() const { return false; }
+  virtual void seek(float seconds) {}
+  virtual void set_video_overlay(display::VideoOverlay *overlay) {}
+
   virtual MediaPlayerTraits get_traits() = 0;
 
  protected:
@@ -170,5 +184,25 @@ class MediaPlayer : public EntityBase {
 
   LazyCallbackManager<void(MediaPlayerState)> state_callback_{};
 };
+
+#ifdef USE_TEXT
+template<typename... Ts> class PlayTextAction : public Action<Ts...>, public Parented<MediaPlayer> {
+ public:
+  void set_text(text::Text *text) { this->text_ = text; }
+  TEMPLATABLE_VALUE(bool, announcement)
+  void play(const Ts &...x) override {
+    if (this->text_ == nullptr || this->text_->state.empty())
+      return;
+    const std::string &value = this->text_->state;
+    auto call = this->parent_->make_call();
+    call.set_media_url(value.find("://") != std::string::npos ? value : "file://" + value);
+    call.set_announcement(this->announcement_.value(x...));
+    call.perform();
+  }
+
+ protected:
+  text::Text *text_{nullptr};
+};
+#endif
 
 }  // namespace esphome::media_player

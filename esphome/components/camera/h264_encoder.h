@@ -39,6 +39,7 @@ class H264Encoder final : public camera::Encoder {
   camera::ImageFormat get_format() const override { return camera::IMAGE_FORMAT_H264; }
   bool start(const camera::CameraImageSpec &spec) override;
   void stop() override;
+  bool busy() const override;
   bool is_key_frame() const override { return this->key_frame_; }
   void request_key_frame() override { this->key_wanted_.store(true); }
 
@@ -62,6 +63,7 @@ class H264Encoder final : public camera::Encoder {
   size_t frame_size_{0};
   uint32_t pts_{0};
   bool key_frame_{false};
+  bool waiting_{false};
   std::atomic<bool> key_wanted_{false};
   std::atomic<bool> rate_changed_{false};
 };

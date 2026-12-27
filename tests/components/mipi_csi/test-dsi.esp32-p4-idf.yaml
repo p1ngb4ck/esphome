@@ -13,3 +13,6 @@ esp32:
 display:
   - platform: mipi_dsi
     model: WAVESHARE-P4-NANO-10.1
+
+mipi_csi:
+  init_ldo: false

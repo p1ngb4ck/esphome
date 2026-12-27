@@ -54,8 +54,7 @@ void ScreenCapture::setup() {
   if (this->cast_dir_.empty())
     this->cast_dir_ = this->shot_dir_;
 #ifdef USE_CAMERA
-  if (camera::Camera::instance() != nullptr)
-    camera::Camera::instance()->add_listener(&this->cam_h264_feed_);
+  camera::Camera::listen(&this->cam_feed_);
 #endif
 #ifdef USE_SCREEN_CAPTURE_MIC
   if (this->cap_mic_ != nullptr) {
@@ -75,7 +74,7 @@ void ScreenCapture::setup() {
 }
 
 jpeg_encoder_handle_t ScreenCapture::shared_jpeg_encoder() {
-  if (this->cap_encoder_ == nullptr) {
+  if (this->cap_encoder_ == nullptr && !this->ending_.load(std::memory_order_acquire)) {
     jpeg_encode_engine_cfg_t cfg{};
     cfg.timeout_ms = CAP_ENCODE_TIMEOUT_MS;
     if (jpeg_new_encoder_engine(&cfg, &this->cap_encoder_) != ESP_OK) {
@@ -128,10 +127,10 @@ bool ScreenCapture::capture_ready_() {
 bool ScreenCapture::capture_take_(bool cast) {
   auto take = [this](size_t size) { return this->host_->capture_alloc(size); };
   bool ok = (this->cap_frame_[0] = take(this->cap_frame_bytes_)) != nullptr &&
+            (!cast || (this->cap_frame_[1] = take(this->cap_frame_bytes_)) != nullptr) &&
             (this->cap_jpeg_[0] = take(CAP_JPEG_BYTES)) != nullptr;
   if (ok && cast) {
-    ok = (this->cap_frame_[1] = take(this->cap_frame_bytes_)) != nullptr &&
-         (this->cap_jpeg_[1] = take(CAP_JPEG_BYTES)) != nullptr &&
+    ok = (this->cap_jpeg_[1] = take(CAP_JPEG_BYTES)) != nullptr &&
          (this->cap_index_ = take(CAP_INDEX_BYTES)) != nullptr;
 #ifdef USE_SCREEN_CAPTURE_MIC
     if (ok && this->cast_sound_ && this->cap_mic_ != nullptr)
@@ -284,6 +283,11 @@ void ScreenCapture::capture_task_loop_() {
   while (true) {
     uint32_t bits = 0;
     xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+    if (bits & CAPN_END) {
+      this->cap_task_parked_.store(true, std::memory_order_release);
+      while (true)
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
     if (bits & CAPN_SYNC)
       this->capture_sync_();
     if (bits & CAPN_CAM)
@@ -560,6 +564,8 @@ void ScreenCapture::capture_sink_done_(uint8_t sink) {
 //==================================================================================================
 
 bool ScreenCapture::screenshot() {
+  if (this->ending_.load(std::memory_order_acquire))
+    return false;
   this->host_->capture_wake();
   auto refuse = [this](const char *why) {
     ESP_LOGW(TAG, "No screenshot: %s", why);
@@ -667,6 +673,8 @@ void ScreenCapture::shot_done_(bool ok) {
 }
 
 bool ScreenCapture::screencast_start() {
+  if (this->ending_.load(std::memory_order_acquire))
+    return false;
   this->host_->capture_wake();
   auto refuse = [this](const char *why) {
     ESP_LOGW(TAG, "No screencast: %s", why);
@@ -722,7 +730,9 @@ bool ScreenCapture::screencast_start() {
   return this->capture_cast_begin_(target);
 }
 
-bool ScreenCapture::camera_screenshot() {
+bool ScreenCapture::camera_screenshot(bool usb) {
+  if (this->ending_.load(std::memory_order_acquire))
+    return false;
   this->host_->capture_wake();
   auto refuse = [this](const char *why) {
     ESP_LOGW(TAG, "No camera screenshot: %s", why);
@@ -750,10 +760,18 @@ bool ScreenCapture::camera_screenshot() {
   this->shot_busy_ = true;
   this->shot_jpeg_ = -1;
   this->cam_cap_ = 1;
+#ifdef USE_CAMERA
+  if (camera::Camera *cam = usb ? nullptr : camera::Camera::instance(); cam != nullptr) {
+    camera::Camera::listen(&this->cam_feed_);
+    cam->request_image(camera::RECORD_REQUESTER);
+  }
+#endif
   return true;
 }
 
-bool ScreenCapture::camera_record_start(uint16_t width, uint16_t height) {
+bool ScreenCapture::camera_record_start(uint16_t width, uint16_t height, bool usb) {
+  if (this->ending_.load(std::memory_order_acquire))
+    return false;
   this->host_->capture_wake();
   auto refuse = [this](const char *why) {
     ESP_LOGW(TAG, "No camera recording: %s", why);
@@ -798,7 +816,7 @@ bool ScreenCapture::camera_record_start(uint16_t width, uint16_t height) {
   this->cap_camera_ = true;
   this->cap_h264_ = false;
 #ifdef USE_CAMERA
-  camera::Camera *cam = camera::Camera::instance();
+  camera::Camera *cam = usb ? nullptr : camera::Camera::instance();
   if (this->cast_h264_wanted_) {
     if (cam != nullptr && cam->supports_format(camera::IMAGE_FORMAT_H264)) {
       this->cap_h264_ = true;
@@ -814,16 +832,26 @@ bool ScreenCapture::camera_record_start(uint16_t width, uint16_t height) {
     return false;
   }
 #ifdef USE_CAMERA
-  if (this->cap_h264_)
-    cam->start_stream_as(camera::RECORD_REQUESTER, camera::IMAGE_FORMAT_H264);
+  this->cam_record_ = cam;
+  if (cam != nullptr) {
+    camera::Camera::listen(&this->cam_feed_);
+    cam->start_stream_as(camera::RECORD_REQUESTER,
+                         this->cap_h264_ ? camera::IMAGE_FORMAT_H264 : camera::IMAGE_FORMAT_JPEG);
+  }
 #endif
   return true;
 }
 
 #ifdef USE_CAMERA
-void ScreenCapture::camera_h264_image_(const std::shared_ptr<camera::CameraImage> &image) {
-  if (!this->cap_h264_ || image->get_format() != camera::IMAGE_FORMAT_H264 ||
-      !image->was_requested_by(camera::RECORD_REQUESTER))
+void ScreenCapture::camera_image_(const std::shared_ptr<camera::CameraImage> &image) {
+  if (!image->was_requested_by(camera::RECORD_REQUESTER))
+    return;
+  if (image->get_format() == camera::IMAGE_FORMAT_JPEG) {
+    this->camera_capture_frame(image->get_data_buffer(), image->get_data_length(), FrameFormat::MJPEG, this->cap_w_,
+                               this->cap_h_, [image]() {});
+    return;
+  }
+  if (!this->cap_h264_)
     return;
   this->cam_cap_key_ = image->is_key_frame();
   if (!this->camera_capture_frame(image->get_data_buffer(), image->get_data_length(), FrameFormat::H264,
@@ -840,6 +868,11 @@ void ScreenCapture::camera_record_stop() {
 }
 
 void ScreenCapture::camera_capture_end() {
+  if (this->cam_cap_done_) {
+    auto done = std::move(this->cam_cap_done_);
+    this->cam_cap_done_ = nullptr;
+    done();
+  }
   if (this->cam_cap_ == 1 && !this->cam_cap_busy_.load(std::memory_order_acquire)) {
     this->cam_cap_ = 0;
     this->shot_done_(false);
@@ -850,6 +883,8 @@ void ScreenCapture::camera_capture_end() {
 
 bool ScreenCapture::camera_capture_frame(const uint8_t *data, size_t length, FrameFormat format,
                                              uint16_t width, uint16_t height, std::function<void()> &&done) {
+  if (this->ending_.load(std::memory_order_acquire))
+    return false;
   this->host_->capture_wake();
   const bool recording = this->cap_camera_ && this->cast_state_ == CAST_RUNNING;
   const bool h264 = format == FrameFormat::H264;
@@ -970,6 +1005,59 @@ bool ScreenCapture::give_back(uint8_t blocked) {
                                                                   : R_VIDEO);
   }
   return this->cap_frame_[0] == nullptr && this->cap_jpeg_[0] == nullptr;
+}
+
+bool ScreenCapture::stop_work() {
+  this->ending_.store(true, std::memory_order_release);
+  if (this->cap_single_) {
+    this->cap_single_ = false;
+    this->lvgl_->set_frame_capture(nullptr);
+    this->shot_done_(false);
+  }
+  this->capture_end_("");
+  this->camera_capture_end();
+  this->loop();
+  return this->idle() && !this->cast_closing_;
+}
+
+bool ScreenCapture::stop_tasks() {
+  if (this->cap_timer_ != nullptr) {
+    esp_timer_stop(this->cap_timer_);
+    esp_timer_delete(this->cap_timer_);
+    this->cap_timer_ = nullptr;
+  }
+  if (!this->cap_tasks_end_.exchange(true, std::memory_order_acq_rel)) {
+    this->capture_notify_(CAPN_END);
+    if (this->cap_tx_task_ != nullptr)
+      xTaskNotifyGive(this->cap_tx_task_);
+  }
+  if ((this->cap_task_ != nullptr && !this->cap_task_parked_.load(std::memory_order_acquire)) ||
+      (this->cap_tx_task_ != nullptr && !this->cap_tx_parked_.load(std::memory_order_acquire)))
+    return false;
+  if (this->cap_task_ != nullptr) {
+    vTaskDeleteWithCaps(this->cap_task_);
+    this->cap_task_ = nullptr;
+  }
+  if (this->cap_tx_task_ != nullptr) {
+    vTaskDeleteWithCaps(this->cap_tx_task_);
+    this->cap_tx_task_ = nullptr;
+  }
+  if (this->cap_ppa_ != nullptr) {
+    if (ppa_unregister_client(this->cap_ppa_) != ESP_OK)
+      return false;
+    this->cap_ppa_ = nullptr;
+  }
+  if (this->cap_encoder_ != nullptr) {
+    jpeg_del_encoder_engine(this->cap_encoder_);
+    this->cap_encoder_ = nullptr;
+  }
+  if (this->cap_sync_sem_ != nullptr) {
+    vSemaphoreDelete(this->cap_sync_sem_);
+    this->cap_sync_sem_ = nullptr;
+  }
+  this->capture_free_frames_();
+  this->capture_free_rest_();
+  return true;
 }
 
 void ScreenCapture::loop() {
@@ -1130,8 +1218,10 @@ void ScreenCapture::capture_finished_() {
   }
   const bool written = this->cast_file_ == CF_DONE;
 #ifdef USE_CAMERA
-  if (this->cap_h264_ && camera::Camera::instance() != nullptr)
-    camera::Camera::instance()->stop_stream_as(camera::RECORD_REQUESTER, camera::IMAGE_FORMAT_H264);
+  if (camera::Camera::present(this->cam_record_))
+    this->cam_record_->stop_stream_as(camera::RECORD_REQUESTER,
+                                      this->cap_h264_ ? camera::IMAGE_FORMAT_H264 : camera::IMAGE_FORMAT_JPEG);
+  this->cam_record_ = nullptr;
 #endif
   this->cap_h264_ = false;
   this->cap_camera_ = false;
@@ -1246,7 +1336,9 @@ void ScreenCapture::cast_file_fail_() {
     this->cast_file_pending_ = false;
     this->capture_sink_done_(CAP_SINK_FILE);
   }
-  storage::global_storage_worker->end_write(this->cast_handle_, [](storage::StorageError) {});
+  const storage::StorageError closing = storage::global_storage_worker->end_write(
+      this->cast_handle_, [this](storage::StorageError) { this->cast_closing_ = false; });
+  this->cast_closing_ = closing == storage::StorageError::STORAGE_ERROR_OK;
 }
 
 // The next step of the file: the header, the batches, a segment's end, the file's end.
@@ -1374,14 +1466,31 @@ void ScreenCapture::cast_relay_task_(bool start) {
   }
   if (body != nullptr)
     heap_caps_free(body);
+  uint32_t address = 0;
+  if (ok && port != 0) {
+    std::string host = this->host_->capture_relay_url();
+    const size_t scheme = host.find("://");
+    if (scheme != std::string::npos)
+      host.erase(0, scheme + 3);
+    host = host.substr(0, host.find_first_of(":/"));
+    struct addrinfo hints {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *found = nullptr;
+    if (::getaddrinfo(host.c_str(), nullptr, &hints, &found) == 0 && found != nullptr) {
+      address = reinterpret_cast<struct sockaddr_in *>(found->ai_addr)->sin_addr.s_addr;
+      ::freeaddrinfo(found);
+    }
+  }
   if (this->cap_relay_.load(std::memory_order_acquire) != CAP_RELAY_ASKED)
     return;  // given up meanwhile
-  if (!ok || port == 0) {
+  if (!ok || port == 0 || address == 0) {
     this->cap_relay_.store(CAP_RELAY_FAILED, std::memory_order_release);
     App.wake_loop_threadsafe();
     return;
   }
   this->cap_relay_port_.store(port, std::memory_order_relaxed);
+  this->cap_relay_addr_.store(address, std::memory_order_relaxed);
   if (this->cap_tx_task_ == nullptr &&
       !create_psram_task(&ScreenCapture::cast_tx_entry_, "screen_cast_tx", CAP_TASK_STACK, this, 3,
                          &this->cap_tx_task_, 0)) {
@@ -1420,52 +1529,47 @@ void ScreenCapture::cast_tx_close_() {
 void ScreenCapture::cast_tx_loop_() {
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (this->cap_tasks_end_.load(std::memory_order_acquire)) {
+      this->cast_tx_close_();
+      this->cap_tx_parked_.store(true, std::memory_order_release);
+      while (true)
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
     // The last screencast's connection first, before a new one's.
     if (this->cap_tx_close_.exchange(false, std::memory_order_acq_rel))
       this->cast_tx_close_();
     if (this->cap_tx_connect_.exchange(false, std::memory_order_acq_rel)) {
       bool ok = false;
-      // The media relay's host: the relay link's URL's.
-      std::string host = this->host_->capture_relay_url();
-      const size_t scheme = host.find("://");
-      if (scheme != std::string::npos)
-        host.erase(0, scheme + 3);
-      host = host.substr(0, host.find_first_of(":/"));
-      struct addrinfo hints {};
-      hints.ai_family = AF_INET;
-      hints.ai_socktype = SOCK_STREAM;
-      struct addrinfo *found = nullptr;
-      char port_text[6];
-      std::snprintf(port_text, sizeof(port_text), "%u", this->cap_relay_port_.load(std::memory_order_relaxed));
-      if (::getaddrinfo(host.c_str(), port_text, &hints, &found) == 0 && found != nullptr) {
-        this->cap_sock_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (this->cap_sock_ >= 0) {
-          struct timeval tv = {.tv_sec = CAP_TX_TIMEOUT_MS / 1000, .tv_usec = 0};
-          ::setsockopt(this->cap_sock_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-          int one = 1;
-          ::setsockopt(this->cap_sock_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-          // Connected within the timeout, else given up.
-          const int flags = ::fcntl(this->cap_sock_, F_GETFL, 0);
-          ::fcntl(this->cap_sock_, F_SETFL, flags | O_NONBLOCK);
-          bool connected = ::connect(this->cap_sock_, found->ai_addr, found->ai_addrlen) == 0;
-          if (!connected && errno == EINPROGRESS) {
-            fd_set writable;
-            FD_ZERO(&writable);
-            FD_SET(this->cap_sock_, &writable);
-            int error = 0;
-            socklen_t error_len = sizeof(error);
-            connected = ::select(this->cap_sock_ + 1, nullptr, &writable, nullptr, &tv) == 1 &&
-                        ::getsockopt(this->cap_sock_, SOL_SOCKET, SO_ERROR, &error, &error_len) == 0 && error == 0;
-          }
-          ::fcntl(this->cap_sock_, F_SETFL, flags);
-          if (connected) {
-            char line[64];
-            const int n = std::snprintf(line, sizeof(line), "MEDIACAST %s\n", this->cap_relay_token_);
-            ok = this->cast_tx_send_(reinterpret_cast<const uint8_t *>(line), static_cast<size_t>(n)) &&
-                 this->cast_tx_send_(this->cap_index_, this->cap_avi_.header_size());
-          }
+      struct sockaddr_in to {};
+      to.sin_family = AF_INET;
+      to.sin_port = htons(this->cap_relay_port_.load(std::memory_order_relaxed));
+      to.sin_addr.s_addr = this->cap_relay_addr_.load(std::memory_order_relaxed);
+      this->cap_sock_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      if (this->cap_sock_ >= 0) {
+        struct timeval tv = {.tv_sec = CAP_TX_TIMEOUT_MS / 1000, .tv_usec = 0};
+        ::setsockopt(this->cap_sock_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        int one = 1;
+        ::setsockopt(this->cap_sock_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        // Connected within the timeout, else given up.
+        const int flags = ::fcntl(this->cap_sock_, F_GETFL, 0);
+        ::fcntl(this->cap_sock_, F_SETFL, flags | O_NONBLOCK);
+        bool connected = ::connect(this->cap_sock_, reinterpret_cast<struct sockaddr *>(&to), sizeof(to)) == 0;
+        if (!connected && errno == EINPROGRESS) {
+          fd_set writable;
+          FD_ZERO(&writable);
+          FD_SET(this->cap_sock_, &writable);
+          int error = 0;
+          socklen_t error_len = sizeof(error);
+          connected = ::select(this->cap_sock_ + 1, nullptr, &writable, nullptr, &tv) == 1 &&
+                      ::getsockopt(this->cap_sock_, SOL_SOCKET, SO_ERROR, &error, &error_len) == 0 && error == 0;
         }
-        ::freeaddrinfo(found);
+        ::fcntl(this->cap_sock_, F_SETFL, flags);
+        if (connected) {
+          char line[64];
+          const int n = std::snprintf(line, sizeof(line), "MEDIACAST %s\n", this->cap_relay_token_);
+          ok = this->cast_tx_send_(reinterpret_cast<const uint8_t *>(line), static_cast<size_t>(n)) &&
+               this->cast_tx_send_(this->cap_index_, this->cap_avi_.header_size());
+        }
       }
       if (!ok)
         this->cast_tx_close_();

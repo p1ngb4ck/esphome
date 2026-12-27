@@ -1,19 +1,20 @@
 from esphome import automation
 import esphome.codegen as cg
-from esphome.components import media_player, speaker, touchscreen
+from esphome.components import media_player, speaker
 from esphome.components.esp32 import VARIANT_ESP32P4, add_idf_sdkconfig_option, only_on_variant
 from esphome.components.lvgl.defines import CONF_LVGL_ID
 from esphome.components.lvgl.widgets.canvas import lv_canvas_t
 from esphome.components.lvgl.video_output import (
     CONF_CANVASES,
     CONF_VIDEO_OUTPUT,
+    CONF_VIDEO_OUTPUT_ID,
     VIDEO_OUTPUT_SCHEMA,
+    VideoCanvas,
     final_validate_video_output,
     video_output_to_code,
 )
 import esphome.config_validation as cv
 from esphome.const import (
-    CONF_CHANNELS,
     CONF_HEIGHT,
     CONF_ID,
     CONF_NUM_CHANNELS,
@@ -23,39 +24,29 @@ from esphome.const import (
     CONF_SPEAKER,
     CONF_WIDTH,
 )
+from esphome.core import ID
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
 from .. import stream_receiver_ns
 
 DEPENDENCIES = ["esp32", "psram", "network"]
-CONF_WIDGET_ID = "widget_id"
-
-
-def AUTO_LOAD(config=None) -> list[str]:
-    if config and CONF_CHANNELS in config:
-        return ["relay_link"]
-    return []
+AUTO_LOAD = ["hid"]
 
 CONF_MAX_FRAME_SIZE = "max_frame_size"
-CONF_TOUCHSCREEN_ID = "touchscreen_id"
 CONF_AVI_PLAYER = "avi_player"
 CONF_SOUND = "sound"
 CONF_RESAMPLER = "resampler"
+CONF_RESAMPLERS = "resamplers"
+CONF_AVI = "avi"
 CONF_CODECS = "codecs"
 CONF_CANVAS_ID = "canvas_id"
 CONF_CANVAS_PAGE = "canvas_page"
 
 StreamMediaPlayer = stream_receiver_ns.class_("StreamMediaPlayer", cg.Component, media_player.MediaPlayer)
 AviMediaPlayer = cg.esphome_ns.namespace("avi").class_("AviMediaPlayer", cg.Component, media_player.MediaPlayer)
-ChannelsAction = stream_receiver_ns.class_("ChannelsAction", automation.Action)
 OutputAction = stream_receiver_ns.class_("OutputAction", automation.Action)
-
-
-def _channels(value):
-    from esphome.components.lvgl.widgets.dropdown import lv_dropdown_t
-
-    return cv.Schema({cv.Optional(CONF_WIDGET_ID): cv.use_id(lv_dropdown_t)})(value or {})
+PlayingCondition = stream_receiver_ns.class_("PlayingCondition", automation.Condition)
 
 CONFIG_SCHEMA = cv.All(
     media_player.media_player_schema(StreamMediaPlayer)
@@ -63,12 +54,10 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.Required(CONF_PORT): cv.port,
             cv.Optional(CONF_SPEAKER): cv.use_id(speaker.Speaker),
-            cv.Optional(CONF_TOUCHSCREEN_ID): cv.use_id(touchscreen.Touchscreen),
             cv.Optional(CONF_AVI_PLAYER): cv.use_id(AviMediaPlayer),
             cv.Optional(CONF_MAX_FRAME_SIZE, default="128kB"): cv.All(
                 cv.validate_bytes, cv.Range(min=16 * 1024, max=1024 * 1024)
             ),
-            cv.Optional(CONF_CHANNELS): _channels,
             cv.Optional(CONF_CANVAS_ID): cv.use_id(lv_canvas_t),
         }
     )
@@ -79,6 +68,14 @@ CONFIG_SCHEMA = cv.All(
 )
 
 CODEC_BITS = {"pcm": 1, "mp3": 2, "flac": 4}
+
+
+def _of_platform(fconf, domain: str, platform: str) -> list:
+    return [
+        conf
+        for conf in fconf.get(domain) or []
+        if isinstance(conf, dict) and conf.get(CONF_PLATFORM) == platform
+    ]
 
 
 def _final_validate(config: ConfigType) -> ConfigType:
@@ -94,12 +91,17 @@ def _final_validate(config: ConfigType) -> ConfigType:
             channels = 1 if speaker_conf.get("channel") in ("mono", "left", "right") else 2
         own[CONF_SOUND] = (int(rate), min(int(channels), 2))
         own[CONF_RESAMPLER] = resampler
-    codecs = 1
+    own[CONF_RESAMPLERS] = bool(_of_platform(fconf, "speaker", "resampler"))
+    players = _of_platform(fconf, "media_player", "avi")
+    own[CONF_AVI] = bool(players)
     if CONF_AVI_PLAYER in config:
-        avi_conf = fconf.get_config_for_path(fconf.get_path_for_id(config[CONF_AVI_PLAYER])[:-1])
+        players = [fconf.get_config_for_path(fconf.get_path_for_id(config[CONF_AVI_PLAYER])[:-1])]
+    codecs = 1
+    if players:
         codecs = 0
-        for codec in avi_conf.get("audio_codecs", ["pcm"]):
-            codecs |= CODEC_BITS.get(codec, 0)
+        for avi_conf in players:
+            for codec in avi_conf.get("audio_codecs", ["pcm"]):
+                codecs |= CODEC_BITS.get(codec, 0)
     own[CONF_CODECS] = codecs
     if CONF_CANVAS_ID in config:
         lvgl = fconf.get_config_for_path(fconf.get_path_for_id(config[CONF_LVGL_ID])[:-1])
@@ -125,34 +127,26 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_max_frame_size(config[CONF_MAX_FRAME_SIZE]))
     cg.add(var.set_codecs(config[CONF_CODECS]))
     await video_output_to_code(var, config)
+    if config[CONF_RESAMPLERS]:
+        cg.add_define("USE_STREAM_RESAMPLER")
+    if config[CONF_AVI]:
+        cg.add_define("USE_STREAM_AVI")
     if CONF_SPEAKER in config:
         spkr = await cg.get_variable(config[CONF_SPEAKER])
         cg.add(var.set_speaker(spkr))
         rate, channels = config[CONF_SOUND]
         cg.add(var.set_sound(rate, channels))
         if config[CONF_RESAMPLER]:
-            cg.add_define("USE_STREAM_RESAMPLER")
             cg.add(var.set_resampler(spkr))
-    if CONF_TOUCHSCREEN_ID in config:
-        cg.add_define("USE_STREAM_TOUCH")
-        cg.add(var.set_touchscreen(await cg.get_variable(config[CONF_TOUCHSCREEN_ID])))
+    cg.add_define("USE_STREAM_TOUCH")
     if CONF_AVI_PLAYER in config:
-        cg.add_define("USE_STREAM_AVI")
         cg.add(var.set_avi_player(await cg.get_variable(config[CONF_AVI_PLAYER])))
     if (canvas_page := config.get(CONF_CANVAS_PAGE)) is not None:
-        cg.add_define("USE_STREAM_CANVAS")
-        cg.add(var.set_canvas_page(*canvas_page))
-    if (channels := config.get(CONF_CHANNELS)) is not None:
-        from esphome.components import relay_link
-
-        cg.add_define("USE_STREAM_CHANNELS")
-        cg.add_define("USE_RELAY_LINK_CHANNELS")
-        relay = await relay_link.get_relay_link()
-        cg.add(relay.set_stream_port(config[CONF_PORT]))
-        if CONF_WIDGET_ID in channels:
-            cg.add_define("USE_RELAY_LINK_WIDGET")
-            cg.add(relay.set_channel_widget(await cg.get_variable(channels[CONF_WIDGET_ID])))
-            cg.add(relay.set_lvgl(await cg.get_variable(config[CONF_LVGL_ID])))
+        index, width, height = canvas_page
+        canvas = await cg.get_variable(
+            ID(f"{config[CONF_VIDEO_OUTPUT_ID].id}_canvas_{index}", is_declaration=False, type=VideoCanvas)
+        )
+        cg.add(var.set_canvas(canvas, width, height))
     try:
         from esphome.components import network
 
@@ -169,36 +163,14 @@ async def to_code(config: ConfigType) -> None:
             request()
 
 
-CHANNELS_ACTION_SCHEMA = automation.maybe_simple_id({cv.GenerateID(): cv.use_id(StreamMediaPlayer)})
-
-
-@automation.register_action("media_player.channels.refresh", ChannelsAction, CHANNELS_ACTION_SCHEMA, synchronous=True)
-async def channels_refresh_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    cg.add(var.set_mode(0))
-    return var
-
-
-@automation.register_action("media_player.channels.stop", ChannelsAction, CHANNELS_ACTION_SCHEMA, synchronous=True)
-async def channels_stop_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    cg.add(var.set_mode(2))
-    return var
-
-
-@automation.register_action(
-    "media_player.channels.play",
-    ChannelsAction,
-    cv.Schema({cv.GenerateID(): cv.use_id(StreamMediaPlayer), cv.Required("index"): cv.templatable(cv.int_range(min=0))}),
-    synchronous=True,
+@automation.register_condition(
+    "media_player.stream.is_playing",
+    PlayingCondition,
+    automation.maybe_simple_id({cv.GenerateID(): cv.use_id(StreamMediaPlayer)}),
 )
-async def channels_play_to_code(config, action_id, template_arg, args):
-    var = cg.new_Pvariable(action_id, template_arg)
+async def stream_playing_to_code(config, condition_id, template_arg, args):
+    var = cg.new_Pvariable(condition_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
-    cg.add(var.set_mode(1))
-    cg.add(var.set_index(await cg.templatable(config["index"], args, cg.int_)))
     return var
 
 

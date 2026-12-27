@@ -58,6 +58,16 @@ bool DownloadSource::seek(uint32_t position) {
   return true;
 }
 
+void DownloadBuffer::release() {
+  if (this->buffer_ != nullptr) {
+    RAMAllocator<uint8_t> allocator;
+    allocator.deallocate(this->buffer_, this->size_);
+    this->buffer_ = nullptr;
+  }
+  this->size_ = 0;
+  this->unread_ = 0;
+}
+
 bool DownloadBuffer::grow(size_t size) {
   if (this->size_ >= size)
     return true;

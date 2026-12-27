@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esphome/components/image/image.h"
+#include "esphome/core/defines.h"
 #include "esphome/core/helpers.h"
 
 #include <vector>
@@ -56,13 +57,8 @@ class RuntimeImage : public image::Image {
   void map_chroma_key(Color &color);
   int get_buffer_width() const { return this->buffer_width_; }
   int get_buffer_height() const { return this->buffer_height_; }
-#ifdef USE_LVGL
-  /// Until an image is loaded, the placeholder's descriptor if there is one
-  lv_image_dsc_t *get_lv_image_dsc() override;
-#endif
-#ifdef USE_LVGL_IMAGE
-  void add_lvgl_widget(lv_obj_t *obj) override;
-#endif
+  image::Image *get_placeholder() const override { return this->placeholder_; }
+  bool can_change() const override { return true; }
 
   // Image drawing interface
   void draw(int x, int y, display::Display *display, Color color_on, Color color_off) override;
@@ -191,6 +187,13 @@ class RuntimeImage : public image::Image {
    * Returns 0 for dimensions the image cannot decode at.
    */
   size_t get_buffer_size(int width, int height) const;
+#ifdef USE_HWJPG
+  static constexpr size_t BUFFER_ALIGN = 128;
+  size_t buffer_capacity(int width, int height) const {
+    return (this->get_buffer_size(width, height) + BUFFER_ALIGN - 1) & ~(BUFFER_ALIGN - 1);
+  }
+  bool has_external_buffer() const { return this->external_buffer_; }
+#endif
 
   /**
    * @brief Set whether to allow progressive display during decode.
@@ -271,10 +274,14 @@ class RuntimeImage : public image::Image {
   // Decoding state
   size_t decoded_bytes_{0};
 
+  void set_fixed_size_(int width, int height) {
+    this->fixed_width_ = width;
+    this->fixed_height_ = height;
+  }
   /** Fixed width requested on configuration, or 0 if not specified. */
-  const int fixed_width_{0};
+  int fixed_width_{0};
   /** Fixed height requested on configuration, or 0 if not specified. */
-  const int fixed_height_{0};
+  int fixed_height_{0};
 
   /** Placeholder image to show when the runtime image is not available. */
   image::Image *placeholder_{nullptr};
@@ -284,11 +291,6 @@ class RuntimeImage : public image::Image {
   bool double_buffer_{false};
   /** Whether buffer_ belongs to the caller, so it must not be freed or resized here. */
   bool external_buffer_{false};
-#ifdef USE_LVGL_IMAGE
-  static void lvgl_widget_deleted(lv_event_t *event);
-  /// Widgets given this image. One moved to another image is dropped at the next refresh
-  std::vector<lv_obj_t *> lvgl_widgets_;
-#endif
 
   friend class ImageDecoder;
 };

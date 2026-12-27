@@ -7,7 +7,81 @@ pick any of them. The driver for the selected sensor is the only one built.
 
 Sensors not listed here are still accepted when their driver comes from a separate IDF component;
 those get no Kconfig options from this table.
+
+SENSOR_MODES: the MIPI-CSI modes (width, height, fps) of a sensor whose formats are no Kconfig options, as its
+driver's format table lists them (OV02C10: mipi_csi/ov02c10/ov02c10.c).
+
+SENSOR_ARRAYS: the sensor's pixel array. A mode reads the whole array (or skips / bins by 2 or 4), or it is a cut-out
+of it: most small modes are (OV02C10 640x480 is a third of the width). whole_picture() tells them apart; a sensor that
+is not listed has one mode, scales by itself or converts HDMI.
+
+SENSORS_TUNED: the sensors esp_cam_sensor has an ISP tuning (cfg/*.json) for.
 """
+
+SENSORS_TUNED = {
+    "GC2053",
+    "GC2607",
+    "GC4053",
+    "MIRA220",
+    "MIT245",
+    "OS02N10",
+    "OS04C10",
+    "OV02C10",
+    "OV2710",
+    "OV5647",
+    "OV9281",
+    "SC035HGS",
+    "SC132GS",
+    "SC1346",
+    "SC202CS",
+    "SC2331",
+    "SC2336",
+    "SC2337P",
+    "STI2250",
+}
+
+SENSOR_MODES = {
+    "OV02C10": [
+        (1288, 728, 30),
+        (640, 480, 30),
+        (800, 600, 30),
+        (480, 640, 30),
+        (640, 368, 30),
+        (1920, 1080, 30),
+    ],
+}
+
+SENSOR_ARRAYS = {
+    "GC2053": (1920, 1080),
+    "GC2607": (1920, 1080),
+    "MIT245": (1920, 1080),
+    "OS02N10": (1920, 1080),
+    "OS04C10": (2688, 1520),
+    "OV02C10": (1920, 1080),
+    "OV2710": (1920, 1080),
+    "OV5645": (2592, 1944),
+    "OV5647": (2592, 1944),
+    "OV9281": (1280, 800),
+    "SC035HGS": (640, 480),
+    "SC121AT": (1280, 960),
+    "SC132GS": (1080, 1280),
+    "SC1346": (1280, 720),
+    "SC202CS": (1600, 1200),
+    "SC2331": (1920, 1080),
+    "SC2336": (1920, 1080),
+    "SC2337P": (1920, 1080),
+}
+
+
+def whole_picture(sensor: str, width: int, height: int) -> bool:
+    """False for a mode that shows only a part of what the sensor sees."""
+    if (array := SENSOR_ARRAYS.get(sensor)) is None:
+        return True
+    return any(
+        0.93 * array[0] <= width * step <= 1.05 * array[0] and 0.93 * array[1] <= height * step <= 1.05 * array[1]
+        for step in (1, 2, 4)
+    )
+
 
 SENSOR_FORMATS = {
     "GC2053": [

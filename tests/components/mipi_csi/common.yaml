@@ -8,7 +8,6 @@ mipi_csi:
   pixel_format: RGB565
   jpeg_quality: 50
   framerate: 10 fps
-  idle_framerate: 0.1 fps
   sccb_frequency: 100kHz
   frame_buffer_count: 2
   horizontal_flip: false

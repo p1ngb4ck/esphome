@@ -14,6 +14,7 @@ from esphome.components.esp32 import (
     KEY_SDKCONFIG_OPTIONS,
 )
 from esphome.components.mipi_csi import FINAL_VALIDATE_SCHEMA
+from esphome.components.mipi_csi.const import CONF_INIT_LDO
 from esphome.config import Config
 import esphome.config_validation as cv
 from esphome.const import CONF_FRAMEWORK, CONF_PLATFORM, KEY_ESP32
@@ -35,7 +36,7 @@ def _final_validate(
     if displays:
         full["display"] = [{CONF_PLATFORM: platform} for platform in displays]
     final_validate.full_config.set(full)
-    FINAL_VALIDATE_SCHEMA({})
+    FINAL_VALIDATE_SCHEMA({CONF_INIT_LDO: False})
 
 
 @pytest.mark.parametrize(

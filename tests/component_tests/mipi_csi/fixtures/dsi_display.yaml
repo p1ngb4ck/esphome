@@ -31,3 +31,4 @@ mipi_csi:
   sensor: OV5647
   resolution: 1280x960
   sccb_frequency: 100kHz
+  init_ldo: false

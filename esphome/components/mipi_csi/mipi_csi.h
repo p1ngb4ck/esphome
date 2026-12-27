@@ -11,18 +11,19 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <driver/ppa.h>
 #include <esp_cam_sensor_types.h>
 
 #include "esphome/components/camera/camera.h"
 #include "esphome/components/camera/encoder.h"
 #include "esphome/components/i2c/i2c_bus.h"
 #include "esphome/core/automation.h"
+#include "esphome/core/gpio.h"
 #include "esphome/core/helpers.h"
 
 #include "jpeg_encoder.h"
 #ifdef USE_CSI_VIDEO_OUTPUT
-#include "esphome/components/display/video_output.h"
-#include <driver/ppa.h>
+#include "esphome/components/lvgl/video_output.h"
 #endif
 
 namespace esphome::mipi_csi {
@@ -36,6 +37,7 @@ enum class PixelFormat : uint8_t {
   PIXEL_FORMAT_RGB888,
   PIXEL_FORMAT_YUV422,
   PIXEL_FORMAT_GRAYSCALE,
+  PIXEL_FORMAT_YUV420,
 };
 
 /// Payload handed to the `on_image` automation.
@@ -135,7 +137,7 @@ class MipiCsiCamera final : public camera::Camera {
   bool can_show(uint16_t width, uint16_t height, uint8_t fps) const {
     return this->output_->fits(width, height, fps, false, this);
   }
-  void show_on_canvas(bool on);
+  void show_on_canvas(bool on, display::VideoCanvas *canvas = nullptr);
   bool is_shown_on_canvas() const { return this->output_on_; }
 #endif
   void set_buffer_allocator(BufferAlloc alloc, BufferFree free) {
@@ -147,11 +149,19 @@ class MipiCsiCamera final : public camera::Camera {
   void set_h264_encoder(camera::Encoder *encoder) { this->h264_encoder_ = encoder; }
   camera::Encoder *get_h264_encoder() const { return this->h264_encoder_; }
   void set_sensor_name(const char *sensor_name) { this->sensor_name_ = sensor_name; }
+  const char *get_sensor_name() const { return this->sensor_name_; }
+  using SensorDetect = esp_cam_sensor_device_t *(*) (void *config);
+  void set_sensor(const char *name, SensorDetect detect, uint16_t sccb_addr, const void *tuning);
+  bool has_sensor() const { return this->detect_entry_.detect != nullptr; }
   void set_resolution(uint16_t width, uint16_t height) {
+    this->auto_resolution_ = width == 0 || height == 0;
     this->width_ = width;
     this->height_ = height;
   }
-  void set_pixel_format(PixelFormat format) { this->pixel_format_ = format; }
+  void set_pixel_format(PixelFormat format) {
+    this->pixel_format_ = format;
+    this->capture_format_ = format;
+  }
   void set_jpeg_quality(uint8_t quality) { this->jpeg_quality_ = quality; }
   void set_horizontal_flip(bool flip) { this->horizontal_flip_ = flip; }
   void set_vertical_flip(bool flip) { this->vertical_flip_ = flip; }
@@ -162,14 +172,16 @@ class MipiCsiCamera final : public camera::Camera {
   /// The sensor's flips as controls (applied at once while streaming)
   void set_mirror(bool on);
   void set_upside_down(bool on);
+  void set_turned(bool turned) { this->turned_ = turned; }
+  bool is_turned() const { return this->turned_; }
   uint8_t get_framerate() const { return this->framerate_; }
   uint8_t get_jpeg_quality() const { return this->jpeg_quality_; }
   void set_frame_buffer_count(uint8_t count) { this->frame_buffer_count_ = count; }
   void set_i2c_bus(i2c::InternalI2CBus *bus) { this->i2c_bus_ = bus; }
   void set_sccb_frequency(uint32_t frequency) { this->sccb_frequency_ = frequency; }
   void set_init_ldo(bool init_ldo) { this->init_ldo_ = init_ldo; }
-  void set_reset_pin(int8_t pin) { this->reset_pin_ = pin; }
-  void set_power_pin(int8_t pin) { this->power_pin_ = pin; }
+  void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }
+  void set_power_pin(GPIOPin *pin) { this->power_pin_ = pin; }
   void set_external_clock(int8_t pin, uint32_t frequency) {
     this->xclk_pin_ = pin;
     this->xclk_frequency_ = frequency;
@@ -179,8 +191,15 @@ class MipiCsiCamera final : public camera::Camera {
   void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
+  void on_shutdown() override { this->teardown(); }
+  bool teardown() override;
 
-  void add_listener(camera::CameraListener *listener) override { this->listeners_.push_back(listener); }
+  void add_listener(camera::CameraListener *listener) override {
+    if (camera::has_listener(this->listeners_, listener))
+      return;
+    this->listeners_.push_back(listener);
+    camera::note_listener(this->listeners_, listener);
+  }
   camera::CameraImageReader *create_image_reader() override { return new MipiCsiImageReader(this); }  // NOLINT
   void request_image(camera::CameraRequester requester) override;
   void start_stream(camera::CameraRequester requester) override;
@@ -198,7 +217,7 @@ class MipiCsiCamera final : public camera::Camera {
   /// Main loop: every frame copied raw (the capture format) into @p buffer while it is set; the stream runs while
   /// set. nullptr ends it: the buffer goes back through the released callback once no copy into it is under way.
   void set_preview_buffer(uint8_t *buffer, size_t size);
-  size_t frame_size() const { return static_cast<size_t>(this->width_) * this->height_ * this->bytes_per_pixel_(); }
+  size_t frame_size() const { return static_cast<size_t>(this->width_) * this->height_ * this->bits_per_pixel_() / 8; }
   uint16_t get_width() const { return this->width_; }
   uint16_t get_height() const { return this->height_; }
   void add_on_preview_frame_callback(std::function<void()> &&callback) { this->preview_callback_.add(std::move(callback)); }
@@ -214,7 +233,7 @@ class MipiCsiCamera final : public camera::Camera {
   void add_on_direct_frame_callback(std::function<void(const uint8_t *, uint16_t, uint16_t)> &&callback) {
     this->direct_callback_.add(std::move(callback));
   }
-  PixelFormat get_pixel_format() const { return this->pixel_format_; }
+  PixelFormat get_pixel_format() const { return this->capture_format_; }
   /// A reader gave its image back (any task): the main loop checks whether the next frame can be asked for.
   void on_image_returned() { this->enable_loop_soon_any_context(); }
 
@@ -239,6 +258,8 @@ class MipiCsiCamera final : public camera::Camera {
   enum class State : uint8_t { IDLE, RUNNING, STOPPING };
 
   bool start_external_clock_();
+  void power_up_();
+  void power_off_();
   bool init_video_();
   bool select_sensor_format_();
   bool configure_device_();
@@ -246,50 +267,66 @@ class MipiCsiCamera final : public camera::Camera {
   bool start_capture_();
   /// Main loop, once the capture task has parked: everything start_capture_() set up given back.
   void finish_stop_();
+  void release_device_();
+  void release_engines_();
   bool queue_buffer_(uint32_t index);
+  void queue_returned_();
+  void stop_capture_();
+  void drop_requests_();
+  void tell_dropped_(uint8_t requesters);
   /// Main loop: the JPEG output (a pool piece) and the engine while API images are asked for; given back after.
   bool open_jpeg_();
+  bool open_jpeg_source_();
+  size_t encode_jpeg_(const FrameBuffer &frame);
   void close_jpeg_();
   void release_own_jpeg_engine_();
   /// Logs every MIPI-CSI format the sensor offers, used when the configured resolution is rejected.
   void log_sensor_formats_();
   void collect_resolutions_();
+  void fit_resolution_();
   /// Ranks two sensor formats of the same resolution against each other.
   bool is_better_sensor_format_(const esp_cam_sensor_format_t &candidate, const esp_cam_sensor_format_t &current) const;
   /// Reduces the configured frame rate to one the driver can actually produce.
+  uint8_t reachable_framerate_(uint8_t sensor_fps) const;
   uint8_t resolve_framerate_(uint8_t sensor_fps) const;
   /// Applies a V4L2 user control, logging a warning if the sensor does not support it.
   void apply_control_(uint32_t id, int32_t value, const char *name);
   /// Reads back the format the driver settled on, which the JPEG encoder has to match exactly.
-  bool read_back_format_(uint32_t expected_fourcc, uint8_t bytes_per_pixel, const char *name);
-  bool has_requested_image_() const {
+  bool read_back_format_(uint32_t expected_fourcc, uint8_t bits_per_pixel, const char *name);  bool has_requested_image_() const {
     return this->single_requesters_ != 0 || this->stream_requesters_ != 0 || this->preview_buffer_.load() != nullptr ||
            this->direct_.load() || this->h264_requesters_.load() != 0 || this->h264_started_;
   }
   bool h264_spec_(camera::CameraImageSpec *spec) const;
   void h264_step_();
   void encode_h264_(const FrameBuffer &frame);
-  uint8_t bytes_per_pixel_() const;
+  uint8_t bits_per_pixel_() const;
   bool settled_(uint32_t index);
   int32_t frame_level_(const FrameBuffer &frame) const;
 
   static void capture_task(void *param);
 
+  static void undo_sensor_(void *target, void *detect, void *unused);
+
   const char *sensor_name_{""};
+  esp_cam_sensor_detect_fn_t detect_entry_{};
+  const void *tuning_{nullptr};
   /// Configured capture size, or zero to keep whatever resolution the sensor driver starts with.
   uint16_t width_{0};
   uint16_t height_{0};
   PixelFormat pixel_format_{PixelFormat::PIXEL_FORMAT_RGB565};
+  PixelFormat capture_format_{PixelFormat::PIXEL_FORMAT_RGB565};
   uint8_t jpeg_quality_{40};
   optional<bool> horizontal_flip_;
   optional<bool> vertical_flip_;
   uint8_t framerate_{10};
-  uint8_t frame_buffer_count_{4};
+  uint8_t frame_buffer_count_{3};
   i2c::InternalI2CBus *i2c_bus_{nullptr};
   uint32_t sccb_frequency_{100000};
   bool init_ldo_{true};
-  int8_t reset_pin_{-1};
-  int8_t power_pin_{-1};
+  GPIOPin *reset_pin_{nullptr};
+  GPIOPin *power_pin_{nullptr};
+  bool sensor_ready_{false};
+  bool powering_{false};
   int8_t xclk_pin_{-1};
   uint32_t xclk_frequency_{0};
 
@@ -314,6 +351,9 @@ class MipiCsiCamera final : public camera::Camera {
   FixedVector<FrameBuffer> buffers_;
   JpegEncoder encoder_;
   uint8_t *jpeg_output_{nullptr};
+  ppa_client_handle_t jpeg_ppa_{nullptr};
+  uint8_t *jpeg_source_{nullptr};
+  size_t jpeg_source_size_{0};
   // The capture task: its stack from the allocator, its TCB internal (FreeRTOS), both only while streaming
   TaskHandle_t capture_task_handle_{nullptr};
   StaticTask_t *capture_tcb_{nullptr};
@@ -328,6 +368,8 @@ class MipiCsiCamera final : public camera::Camera {
   /// Main loop -> task: stop streaming and park; task -> main loop: parked, everything can be given back.
   std::atomic<bool> stop_wanted_{false};
   std::atomic<bool> parked_{false};
+  std::atomic<bool> release_wanted_{false};
+  std::atomic<bool> released_{false};
   /// Set by the capture task when the driver failed; the stream is then given up.
   std::atomic<bool> failed_{false};
   // Preview: the caller's buffer (set on the main loop), copied into by the task while preview_busy_
@@ -346,14 +388,19 @@ class MipiCsiCamera final : public camera::Camera {
   std::atomic<int8_t> direct_returned_{-1};
   std::atomic<bool> direct_ready_{false};
   bool direct_given_{false};
+  uint8_t direct_users_{0};
   CallbackManager<void(const uint8_t *, uint16_t, uint16_t)> direct_callback_;
   Resolution resolutions_[MAX_RESOLUTIONS]{};
   uint8_t resolution_count_{0};
+  bool auto_resolution_{true};
+  bool turned_{true};
 #ifdef USE_CSI_VIDEO_OUTPUT
-  bool holds_() const { return this->canvas_ != nullptr && this->canvas_->held_by(this); }
+  bool holds_() const { return this->canvas_ != nullptr && this->output_->held(this) == this->canvas_; }
   display::VideoOutput *output_{nullptr};
   display::VideoCanvas *canvas_{nullptr};
+  display::VideoCanvas *wanted_canvas_{nullptr};
   bool output_on_{false};
+  void show_embedded_(int8_t held);
   bool fit_start_(const uint8_t *frame);
   void fit_finish_();
   void fit_free_();

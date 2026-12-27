@@ -9,6 +9,7 @@
 #include "esp_cache.h"
 #include "esp_heap_caps.h"
 
+#include <algorithm>
 #include <cinttypes>
 
 namespace esphome::avi {
@@ -21,6 +22,8 @@ static constexpr uint32_t FLIP_WAIT_MS = 100;
 static constexpr size_t SOUND_RING = 64 * 1024;
 static constexpr size_t SOUND_DECODER_IN = 64 * 1024;
 static constexpr size_t SOUND_DECODER_OUT = 32 * 1024;
+static constexpr size_t PCM_CHUNK = 4096;
+static constexpr size_t INDEX_BYTES = 256 * 1024;
 
 #ifdef USE_SPEAKER
 class PsramRing : public ring_buffer::RingBuffer {
@@ -33,6 +36,7 @@ class PsramRing : public ring_buffer::RingBuffer {
     auto ring = std::make_shared<PsramRing>();
     if (xRingbufferCreateStatic(len, RINGBUF_TYPE_BYTEBUF, storage, &ring->structure_) != ring->handle_())
       return nullptr;
+    ring->size_ = len;
     ring->created_ = true;
     return ring;
   }
@@ -65,7 +69,77 @@ void AviMediaPlayer::dump_config() {
 media_player::MediaPlayerTraits AviMediaPlayer::get_traits() {
   media_player::MediaPlayerTraits traits;
   traits.set_supports_pause(true);
+  traits.add_feature_flags(media_player::MediaPlayerEntityFeature::SEEK);
   return traits;
+}
+
+float AviMediaPlayer::position() const {
+  const float played =
+      static_cast<float>(static_cast<uint64_t>(this->position_frame_.load()) * this->frame_us_) / 1000000.0f;
+  if (this->stream_source_)
+    return static_cast<float>(this->stream_start_ms_.load()) / 1000.0f + played;
+  return played;
+}
+
+float AviMediaPlayer::duration() const {
+  if (this->stream_source_)
+    return static_cast<float>(this->stream_length_ms_.load()) / 1000.0f;
+  return static_cast<float>(static_cast<uint64_t>(this->total_frames_.load()) * this->frame_us_) / 1000000.0f;
+}
+
+bool AviMediaPlayer::can_seek() const {
+  const uint8_t run = this->run_.load();
+  if (run != RUN_PLAYING && run != RUN_PAUSED)
+    return false;
+  if (this->stream_source_)
+    return this->stream_seekable_.load() && this->stream_length_ms_.load() != 0 && this->stream_seek_cb_ != nullptr;
+  return !this->seek_failed_ && this->total_frames_.load() != 0;
+}
+
+void AviMediaPlayer::seek(float seconds) {
+  if (!this->can_seek())
+    return;
+  if (this->stream_source_) {
+    const uint32_t length = this->stream_length_ms_.load();
+    const float wanted = seconds * 1000.0f;
+    const uint32_t mark = wanted <= 0.0f ? 0 : std::min<uint32_t>(static_cast<uint32_t>(wanted), length);
+    this->stream_seek_cb_(this->room_arg_, mark);
+    return;
+  }
+  if (this->task_handle_ == nullptr || this->frame_us_ == 0)
+    return;
+  const uint32_t last = this->total_frames_.load() - 1;
+  const float wanted = seconds * 1000000.0f / static_cast<float>(this->frame_us_);
+  const uint32_t frame = wanted <= 0.0f ? 0 : std::min<uint32_t>(static_cast<uint32_t>(wanted), last);
+  this->seek_frame_.store(frame);
+  this->position_frame_.store(frame);
+  this->seek_pending_.store(true);
+  xTaskNotifyGive(this->task_handle_);
+}
+
+void AviMediaPlayer::set_video_overlay(display::VideoOverlay *overlay) {
+  if (overlay == this->overlay_)
+    return;
+  if (this->overlay_ != nullptr)
+    this->overlay_->set_repaint(nullptr, nullptr);
+  this->overlay_ = overlay;
+  if (overlay != nullptr)
+    overlay->set_repaint(&AviMediaPlayer::repaint_cb_, this);
+}
+
+void AviMediaPlayer::repaint_cb_(void *arg) {
+  auto *player = static_cast<AviMediaPlayer *>(arg);
+  player->repaint_.store(true);
+  if (player->task_handle_ != nullptr)
+    xTaskNotifyGive(player->task_handle_);
+}
+
+void AviMediaPlayer::overlay_end_() {
+  if (!this->overlay_on_)
+    return;
+  this->overlay_on_ = false;
+  if (this->overlay_ != nullptr)
+    this->overlay_->overlay_close();
 }
 
 void AviMediaPlayer::play_index_(size_t index) {
@@ -80,7 +154,87 @@ void AviMediaPlayer::play_index_(size_t index) {
   }
   this->advance_ = true;
   this->stream_source_ = false;
+  const bool canvas = !this->fullscreen_ && this->file_canvas_ != nullptr && !this->file_canvas_->turns_in_software();
+  if (this->in_canvas_.exchange(canvas) != canvas)
+    this->target_changed_.store(true);
   this->start_(this->list_[index]);
+}
+
+void AviMediaPlayer::set_canvas(display::VideoCanvas *canvas, uint16_t width, uint16_t height) {
+  this->file_canvas_ = canvas;
+  this->file_canvas_w_ = canvas != nullptr ? width : 0;
+  this->file_canvas_h_ = canvas != nullptr ? height : 0;
+  if (canvas != nullptr)
+    note_registration(&AviMediaPlayer::undo_canvas_, this, canvas, nullptr);
+}
+
+void AviMediaPlayer::undo_canvas_(void *target, void *canvas, void *unused) {
+  auto *player = static_cast<AviMediaPlayer *>(target);
+  if (player->file_canvas_ == canvas)
+    player->set_canvas(nullptr, 0, 0);
+  if (player->canvas_ != canvas || !player->holds_() || !retry_registration_undo())
+    return;
+  player->advance_ = false;
+  player->pending_ = -1;
+  player->stop_();
+}
+
+void AviMediaPlayer::set_fullscreen(bool fullscreen) {
+  if (this->fullscreen_ == fullscreen)
+    return;
+  this->fullscreen_ = fullscreen;
+  const uint8_t run = this->run_.load();
+  if (this->stream_source_ || (run != RUN_PLAYING && run != RUN_PAUSED) || this->file_canvas_ == nullptr)
+    return;
+  const bool canvas = !fullscreen && !this->file_canvas_->turns_in_software() &&
+                      ((this->video_w_ <= this->file_canvas_w_ && this->video_h_ <= this->file_canvas_h_) ||
+                       this->file_canvas_->scale_fits(this->video_w_, this->video_h_, this->video_fps_));
+  if (canvas == this->in_canvas_.load())
+    return;
+  this->switch_pending_.store(true);
+  if (this->task_handle_ != nullptr)
+    xTaskNotifyGive(this->task_handle_);
+}
+
+display::VideoCanvas *AviMediaPlayer::open_canvas_(uint32_t width, uint32_t height, uint32_t fps) {
+  display::VideoCanvas *canvas = nullptr;
+  if (this->stream_source_) {
+    if (this->stream_canvas_ != nullptr)
+      canvas = this->output_->open_on(this->stream_canvas_, width, height, fps, false, this);
+  } else if (this->in_canvas_.load()) {
+    if (width <= this->file_canvas_w_ && height <= this->file_canvas_h_) {
+      canvas = this->output_->open_on(this->file_canvas_, width, height, fps, false, this);
+    } else if (this->file_canvas_->scale_fits(width, height, fps)) {
+      canvas = this->output_->open_on(this->file_canvas_, width, height, fps, false, this, true);
+    }
+  }
+  if (canvas == nullptr && this->in_canvas_.exchange(false))
+    this->target_changed_.store(true);
+  if (canvas == nullptr && !(this->stream_source_ && this->stream_canvas_ != nullptr))
+    canvas = this->output_->open(width, height, fps, false, this);
+  return canvas;
+}
+
+void AviMediaPlayer::switch_canvas_() {
+  const bool canvas = !this->fullscreen_ && this->file_canvas_ != nullptr && !this->file_canvas_->turns_in_software();
+  if (this->in_canvas_.exchange(canvas) != canvas)
+    this->target_changed_.store(true);
+  if (this->canvas_ != nullptr) {
+    this->canvas_->stop_feed();
+    this->canvas_->set_overlay(nullptr);
+    this->canvas_->close();
+  }
+  this->canvas_ = this->open_canvas_(this->video_w_, this->video_h_, this->video_fps_);
+  if (this->canvas_ == nullptr) {
+    ESP_LOGE(TAG, "%s is %" PRIu32 "x%" PRIu32 " at %" PRIu32 " fps: no canvas or screen output takes it",
+             this->path_.c_str(), this->video_w_, this->video_h_, this->video_fps_);
+    this->error_.store(ERROR_FORMAT);
+    return;
+  }
+  if (this->overlay_on_)
+    this->canvas_->set_overlay(this->overlay_);
+  if (this->shown_len_ != 0)
+    this->canvas_->repaint(this->frame_, this->shown_len_, FLIP_WAIT_MS);
 }
 
 void AviMediaPlayer::control(const media_player::MediaPlayerCall &call) {
@@ -90,6 +244,7 @@ void AviMediaPlayer::control(const media_player::MediaPlayerCall &call) {
     std::string url = call.get_media_url().value();
     if (url.rfind("file://", 0) == 0)
       url.erase(0, 7);
+    this->resume_frame_ = 0;
     if (enqueue) {
       this->list_.push_back(url);
       if (this->run_.load() == RUN_IDLE && this->pending_ < 0)
@@ -168,8 +323,12 @@ bool AviMediaPlayer::start_(const std::string &path) {
   }
   this->path_ = path;
   this->error_.store(ERROR_NONE);
-  if (this->latency_fn_)
+#ifdef USE_SPEAKER
+  this->sound_out_ = this->speaker_;
+#endif
+  if (this->latency_fn_ != nullptr)
     this->set_audio_latency(this->latency_fn_());
+  this->sound_hold_ms_ = this->audio_latency_us_ < 0 ? static_cast<uint32_t>(-this->audio_latency_us_ / 1000) : 0;
   this->ring_ = psram_piece(this->ring_size_);
   this->frame_ = psram_piece(this->frame_size_);
   if (this->ring_ == nullptr || this->frame_ == nullptr) {
@@ -192,12 +351,20 @@ bool AviMediaPlayer::start_(const std::string &path) {
   this->abort_ = false;
   this->ended_.store(false);
   this->frame_failed_ = false;
+  this->seek_failed_.store(false);
+  this->seek_pending_.store(false);
+  this->repaint_.store(false);
+  this->position_frame_.store(0);
+  this->shown_len_ = 0;
   this->run_.store(RUN_STARTING);
+  this->overlay_on_ = this->overlay_ != nullptr && this->output_ == &this->own_output_ &&
+                      this->overlay_->overlay_open(this->display_, this->stream_source_);
   if (xTaskCreatePinnedToCoreWithCaps(&AviMediaPlayer::task_entry_, "avi_play", 8192, this, 1, &this->task_handle_, 0,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
     this->task_handle_ = nullptr;
     this->run_.store(RUN_IDLE);
     this->release_();
+    this->overlay_end_();
     return false;
   }
   this->state = media_player::MEDIA_PLAYER_STATE_PLAYING;
@@ -206,17 +373,30 @@ bool AviMediaPlayer::start_(const std::string &path) {
   return true;
 }
 
-bool AviMediaPlayer::play_stream(void (*room)(void *), void *arg) {
+bool AviMediaPlayer::play_stream(void (*room)(void *), void (*seek)(void *, uint32_t), void *arg,
+                                 display::VideoCanvas *canvas) {
   if (this->run_.load() != RUN_IDLE)
     return false;
+  this->stream_seekable_.store(false);
+  this->stream_start_ms_.store(0);
+  this->stream_length_ms_.store(0);
+  this->stream_seek_cb_ = seek;
   this->list_.clear();
   this->index_ = 0;
   this->advance_ = false;
   this->pending_ = -1;
   this->stream_source_ = true;
+  this->stream_canvas_ = canvas;
+  this->in_canvas_.store(canvas != nullptr);
   this->room_cb_ = room;
   this->room_arg_ = arg;
-  return this->start_("network stream");
+  if (this->start_("network stream"))
+    return true;
+  this->room_cb_ = nullptr;
+  this->stream_seek_cb_ = nullptr;
+  this->room_arg_ = nullptr;
+  this->stream_canvas_ = nullptr;
+  return false;
 }
 
 void AviMediaPlayer::stop_() {
@@ -238,11 +418,74 @@ void AviMediaPlayer::loop() {
     this->reader_->service();
   if (this->ended_.exchange(false))
     this->end_();
+  if (this->target_changed_.exchange(false))
+    this->publish_state();
   if (this->run_.load() == RUN_IDLE && !this->holds_())
     this->disable_loop();
 }
 
+bool AviMediaPlayer::teardown() {
+  std::vector<std::string>().swap(this->list_);
+  this->index_ = 0;
+  this->advance_ = false;
+  this->pending_ = -1;
+  this->stop_();
+  this->loop();
+  if (this->run_.load() != RUN_IDLE || this->holds_())
+    return false;
+  this->room_cb_ = nullptr;
+  this->room_arg_ = nullptr;
+  if (this->overlay_ != nullptr) {
+    this->overlay_->set_repaint(nullptr, nullptr);
+    this->overlay_ = nullptr;
+  }
+  note_registration_target_gone(this);
+  return true;
+}
+
+#ifdef USE_SPEAKER
+void AviMediaPlayer::set_speaker(speaker::Speaker *speaker) {
+  this->speaker_ = speaker;
+  if (speaker != nullptr)
+    note_registration(&AviMediaPlayer::undo_speaker_, this, speaker, nullptr);
+  if (this->sound_out_ == nullptr || this->sound_out_ == speaker)
+    return;
+  this->advance_ = false;
+  this->pending_ = -1;
+  this->stop_();
+}
+
+void AviMediaPlayer::undo_speaker_(void *target, void *speaker, void *unused) {
+  auto *player = static_cast<AviMediaPlayer *>(target);
+  if (player->speaker_ == speaker)
+    player->set_speaker(nullptr);
+  if (player->sound_out_ != speaker || !retry_registration_undo())
+    return;
+  player->advance_ = false;
+  player->pending_ = -1;
+  player->stop_();
+}
+#endif
+
+void AviMediaPlayer::set_audio_latency_lambda(int32_t (*latency)()) {
+  this->latency_fn_ = latency;
+  if (latency != nullptr)
+    note_registration(&AviMediaPlayer::undo_latency_, this, reinterpret_cast<void *>(latency), nullptr);
+}
+
+void AviMediaPlayer::undo_latency_(void *target, void *latency, void *unused) {
+  auto *player = static_cast<AviMediaPlayer *>(target);
+  if (reinterpret_cast<void *>(player->latency_fn_) == latency)
+    player->latency_fn_ = nullptr;
+}
+
 void AviMediaPlayer::end_() {
+  this->sink_.store(nullptr);
+  if (this->sink_users_.load() != 0 || (package_stopping && this->reader_ != nullptr && this->reader_->busy())) {
+    this->run_.store(RUN_STOPPING);
+    this->ended_.store(true);
+    return;
+  }
   this->release_();
   if (this->task_handle_ != nullptr) {
     vTaskDeleteWithCaps(this->task_handle_);
@@ -258,6 +501,7 @@ void AviMediaPlayer::end_() {
   }
   if (this->run_.load() != RUN_IDLE)
     return;
+  this->overlay_end_();
   this->state = media_player::MEDIA_PLAYER_STATE_IDLE;
   this->publish_state();
   if (!this->holds_())
@@ -274,21 +518,77 @@ void AviMediaPlayer::release_() {
   this->sound_ring_.reset();
   heap_caps_free(this->sound_mem_);
   this->sound_mem_ = nullptr;
+  this->pcm_chunk_ = nullptr;
+  this->pcm_held_ = false;
+  this->sound_out_ = nullptr;
 #endif
   this->sink_.store(nullptr);
   this->parser_.reset();
   this->reader_.reset();
+  this->room_cb_ = nullptr;
+  this->stream_seek_cb_ = nullptr;
+  this->room_arg_ = nullptr;
+  this->stream_canvas_ = nullptr;
   if (this->pace_timer_ != nullptr) {
     esp_timer_stop(this->pace_timer_);
     esp_timer_delete(this->pace_timer_);
     this->pace_timer_ = nullptr;
   }
+  if (this->canvas_ != nullptr)
+    this->canvas_->set_overlay(nullptr);
   if (this->holds_())
     this->canvas_->close();
   heap_caps_free(this->ring_);
   this->ring_ = nullptr;
   heap_caps_free(this->frame_);
   this->frame_ = nullptr;
+  heap_caps_free(this->index_mem_);
+  this->index_mem_ = nullptr;
+  this->total_frames_.store(0);
+  this->shown_len_ = 0;
+}
+
+BufferedFileReader *AviMediaPlayer::take_sink_() {
+  this->sink_users_.fetch_add(1);
+  BufferedFileReader *sink = this->sink_.load();
+  if (sink == nullptr)
+    this->sink_users_.fetch_sub(1);
+  return sink;
+}
+
+size_t AviMediaPlayer::stream_room() {
+  BufferedFileReader *sink = this->take_sink_();
+  if (sink == nullptr)
+    return 0;
+  const size_t room = sink->stream_room();
+  this->sink_users_.fetch_sub(1);
+  return room;
+}
+
+size_t AviMediaPlayer::want_stream_room() {
+  BufferedFileReader *sink = this->take_sink_();
+  if (sink == nullptr)
+    return 0;
+  sink->want_room();
+  const size_t room = sink->stream_room();
+  this->sink_users_.fetch_sub(1);
+  return room;
+}
+
+void AviMediaPlayer::push_stream(const uint8_t *data, size_t len) {
+  BufferedFileReader *sink = this->take_sink_();
+  if (sink == nullptr)
+    return;
+  sink->push(data, len);
+  this->sink_users_.fetch_sub(1);
+}
+
+void AviMediaPlayer::end_stream() {
+  BufferedFileReader *sink = this->take_sink_();
+  if (sink == nullptr)
+    return;
+  sink->end_stream();
+  this->sink_users_.fetch_sub(1);
 }
 
 void AviMediaPlayer::task_entry_(void *arg) {
@@ -346,21 +646,31 @@ bool AviMediaPlayer::open_() {
   }
   this->frame_us_ = static_cast<uint32_t>(1000000ull * video->fps_den / video->fps_num);
   const uint32_t fps = (video->fps_num + video->fps_den - 1) / video->fps_den;
-  this->canvas_ = this->output_->open(video->width, video->height, fps, false, this);
+  this->video_w_ = video->width;
+  this->video_h_ = video->height;
+  this->video_fps_ = fps;
+  this->canvas_ = nullptr;
+  this->switch_pending_.store(false);
+  this->canvas_ = this->open_canvas_(video->width, video->height, fps);
   if (this->canvas_ == nullptr) {
     ESP_LOGE(TAG, "%s is %" PRIu32 "x%" PRIu32 " at %" PRIu32 " fps: no canvas or screen output takes it",
              this->path_.c_str(), video->width, video->height, fps);
     this->error_.store(ERROR_FORMAT);
     return false;
   }
+  this->total_frames_.store(video->total_frames);
+  if (this->overlay_on_)
+    this->canvas_->set_overlay(this->overlay_);
   this->pcm_ = false;
 #ifdef USE_SPEAKER
   const AVIStreamInfo *audio = this->parser_->get_audio_info();
-  if (this->speaker_ != nullptr && audio != nullptr) {
+  if (this->sound_out_ != nullptr && audio != nullptr) {
     if (static_cast<AVIAudioCodec>(audio->codec) == AVIAudioCodec::PCM && audio->bits_per_sample == 16) {
-      this->speaker_->set_audio_stream_info(
+      this->sound_out_->set_audio_stream_info(
           audio::AudioStreamInfo(16, static_cast<uint8_t>(audio->channels), audio->sample_rate));
       this->pcm_ = true;
+      if (this->sound_hold_ms_ > 0 && !this->pcm_hold_start_(audio))
+        ESP_LOGW(TAG, "%s: no PSRAM to hold its sound %" PRIu32 " ms", this->path_.c_str(), this->sound_hold_ms_);
     } else if (!this->sound_start_(audio)) {
       ESP_LOGW(TAG, "%s: its sound (codec 0x%04" PRIX32 ") is not played", this->path_.c_str(), audio->codec);
     }
@@ -370,17 +680,25 @@ bool AviMediaPlayer::open_() {
 }
 
 void AviMediaPlayer::task_() {
-  if (!this->open_())
-    return;
-  this->run_.store(RUN_PLAYING);
-  this->played_to_end_.store(false);
-  this->play_();
-  this->played_to_end_.store(this->run_.load() == RUN_PLAYING);
-  if (this->canvas_ != nullptr)
-    this->canvas_->stop_feed();
+  if (this->open_()) {
+    if (this->resume_frame_ != 0) {
+      this->seek_frame_.store(this->resume_frame_);
+      this->position_frame_.store(this->resume_frame_);
+      this->seek_pending_.store(true);
+      this->resume_frame_ = 0;
+    }
+    this->run_.store(RUN_PLAYING);
+    this->played_to_end_.store(false);
+    this->play_();
+    this->played_to_end_.store(this->run_.load() == RUN_PLAYING);
+    if (this->canvas_ != nullptr)
+      this->canvas_->stop_feed();
 #ifdef USE_SPEAKER
-  this->sound_stop_();
+    this->sound_stop_();
 #endif
+  }
+  if (this->reader_ != nullptr)
+    this->reader_->close();
 }
 
 void AviMediaPlayer::play_() {
@@ -389,28 +707,49 @@ void AviMediaPlayer::play_() {
                      || this->sound_ring_ != nullptr
 #endif
       ;
-  int64_t due = esp_timer_get_time() + (sound ? this->audio_latency_us_ : 0);
+  const int64_t lead = sound && this->audio_latency_us_ > 0 ? this->audio_latency_us_ : 0;
+  int64_t due = esp_timer_get_time() + lead;
+  bool step = false;
   while (true) {
     uint8_t run = this->run_.load();
-    if (run == RUN_PAUSED && this->canvas_ != nullptr)
+    if (this->switch_pending_.exchange(false))
+      this->switch_canvas_();
+    if (run == RUN_PAUSED && !step && this->canvas_ != nullptr)
       this->canvas_->stop_feed();
-    while (run == RUN_PAUSED) {
+    while (run == RUN_PAUSED && !step && !this->seek_pending_.load() && !this->switch_pending_.load()) {
+      if (this->repaint_.exchange(false) && this->shown_len_ != 0 && this->canvas_ != nullptr)
+        this->canvas_->repaint(this->frame_, this->shown_len_, FLIP_WAIT_MS);
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
       run = this->run_.load();
       due = esp_timer_get_time();
     }
-    if (run != RUN_PLAYING)
+    if (run != RUN_PLAYING && run != RUN_PAUSED)
       return;
+    if (this->switch_pending_.load())
+      continue;
+    if (this->seek_pending_.exchange(false)) {
+      this->seek_now_();
+      step = run == RUN_PAUSED;
+      due = esp_timer_get_time() + lead;
+    }
     AVIFrame frame{};
     int n = this->parser_->read_next_frame(frame, this->frame_, this->frame_size_);
     while (n > 0 && frame.stream_type != AVIStreamType::VIDEO) {
-      if (frame.stream_type == AVIStreamType::AUDIO && this->pcm_)
+      if (frame.stream_type == AVIStreamType::AUDIO && this->pcm_ && !this->pcm_held_)
         this->sound_(this->frame_, static_cast<size_t>(n));
 #ifdef USE_SPEAKER
       if (frame.stream_type == AVIStreamType::AUDIO && this->sound_ring_ != nullptr)
         this->sound_chunk_(this->frame_, static_cast<size_t>(n));
 #endif
       n = this->parser_->read_next_frame(frame, this->frame_, this->frame_size_);
+    }
+    bool range_seekable = false;
+    uint32_t range_start = 0;
+    uint32_t range_length = 0;
+    if (this->stream_source_ && this->parser_->take_range(range_seekable, range_start, range_length)) {
+      this->stream_start_ms_.store(range_start);
+      this->stream_length_ms_.store(range_length);
+      this->stream_seekable_.store(range_seekable);
     }
     if (n == AVIParser::REPEAT_FRAME) {
       due += this->frame_us_;
@@ -419,15 +758,44 @@ void AviMediaPlayer::play_() {
     }
     if (n <= 0)
       return;
+    this->position_frame_.store(this->parser_->current_frame());
     this->wait_until_(due);
     due += this->frame_us_;
+    this->repaint_.store(false);
     const bool shown = this->show_picture_(this->frame_, static_cast<size_t>(n));
+    this->shown_len_ = shown ? static_cast<size_t>(n) : 0;
+    step = false;
     if (!shown && !this->frame_failed_) {
       ESP_LOGW(TAG, "Frames of %s not decoded", this->path_.c_str());
       this->error_.store(ERROR_DECODE);
     }
     this->frame_failed_ = !shown;
   }
+}
+
+void AviMediaPlayer::seek_now_() {
+  this->shown_len_ = 0;
+  if (this->index_mem_ == nullptr) {
+    this->index_mem_ = psram_piece(INDEX_BYTES);
+    if (this->index_mem_ == nullptr) {
+      ESP_LOGE(TAG, "No PSRAM for the seek index of %s (%zu bytes)", this->path_.c_str(), INDEX_BYTES);
+      this->seek_failed_.store(true);
+      this->position_frame_.store(this->parser_->current_frame());
+      return;
+    }
+    this->parser_->set_index_memory(reinterpret_cast<uint32_t *>(this->index_mem_), INDEX_BYTES);
+  }
+  if (!this->parser_->load_index(this->frame_, this->frame_size_) ||
+      !this->parser_->seek_to_frame(this->seek_frame_.load())) {
+    this->seek_failed_.store(true);
+    this->position_frame_.store(this->parser_->current_frame());
+    return;
+  }
+#ifdef USE_SPEAKER
+  if (this->sound_ring_ != nullptr)
+    this->sound_ring_->reset();
+#endif
+  this->position_frame_.store(this->parser_->current_frame());
 }
 
 bool AviMediaPlayer::show_picture_(const uint8_t *data, size_t len) {
@@ -437,7 +805,7 @@ bool AviMediaPlayer::show_picture_(const uint8_t *data, size_t len) {
 void AviMediaPlayer::sound_(const uint8_t *data, size_t len) {
 #ifdef USE_SPEAKER
   while (len > 0 && this->run_.load() == RUN_PLAYING) {
-    const size_t written = this->speaker_->play(data, len, pdMS_TO_TICKS(20));
+    const size_t written = this->sound_out_->play(data, len, pdMS_TO_TICKS(20));
     data += written;
     len -= written;
   }
@@ -472,14 +840,34 @@ bool AviMediaPlayer::sound_start_(const AVIStreamInfo *info) {
   if (this->sound_ring_ == nullptr)
     return false;
   std::weak_ptr<ring_buffer::RingBuffer> source = this->sound_ring_;
-  if (this->sound_decoder_->add_source(source) != ESP_OK || this->sound_decoder_->add_sink(this->speaker_) != ESP_OK)
+  if (this->sound_decoder_->add_source(source) != ESP_OK || this->sound_decoder_->add_sink(this->sound_out_) != ESP_OK)
     return false;
-  this->speaker_->set_audio_stream_info(
+  this->sound_out_->set_audio_stream_info(
       audio::AudioStreamInfo(16, static_cast<uint8_t>(info->channels), info->sample_rate));
   if (this->sound_decoder_->start(type) != ESP_OK)
     return false;
   if (info->stream_header_len != 0 && static_cast<AVIAudioCodec>(info->codec) == AVIAudioCodec::FLAC)
     this->sound_ring_->write(info->stream_header, info->stream_header_len);
+  return this->sound_task_start_();
+}
+
+bool AviMediaPlayer::pcm_hold_start_(const AVIStreamInfo *info) {
+  const size_t frame_bytes = 2u * info->channels;
+  const size_t hold = static_cast<size_t>(static_cast<uint64_t>(info->sample_rate) * this->sound_hold_ms_ / 1000u) *
+                      frame_bytes;
+  const size_t ring = hold + SOUND_RING;
+  this->sound_mem_ = psram_piece(ring + PCM_CHUNK);
+  if (this->sound_mem_ == nullptr)
+    return false;
+  this->sound_ring_ = PsramRing::make(this->sound_mem_, ring);
+  if (this->sound_ring_ == nullptr)
+    return false;
+  this->pcm_chunk_ = this->sound_mem_ + ring;
+  this->pcm_held_ = true;
+  return this->sound_task_start_();
+}
+
+bool AviMediaPlayer::sound_task_start_() {
   this->sound_end_.store(false);
   this->sound_eof_.store(false);
   this->sound_done_.store(false);
@@ -490,6 +878,28 @@ bool AviMediaPlayer::sound_start_(const AVIStreamInfo *info) {
     return false;
   }
   return true;
+}
+
+void AviMediaPlayer::pcm_loop_() {
+  while (!this->sound_end_.load()) {
+    if (this->run_.load() == RUN_PAUSED) {
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      continue;
+    }
+    const size_t got = this->sound_ring_->read(this->pcm_chunk_, PCM_CHUNK, pdMS_TO_TICKS(20));
+    if (got == 0) {
+      if (this->sound_eof_.load() && this->sound_ring_->available() == 0)
+        return;
+      continue;
+    }
+    const uint8_t *data = this->pcm_chunk_;
+    size_t left = got;
+    while (left > 0 && !this->sound_end_.load()) {
+      const size_t written = this->sound_out_->play(data, left, pdMS_TO_TICKS(20));
+      data += written;
+      left -= written;
+    }
+  }
 }
 
 void AviMediaPlayer::sound_chunk_(const uint8_t *data, size_t len) {
@@ -525,6 +935,12 @@ void AviMediaPlayer::sound_entry_(void *arg) {
 }
 
 void AviMediaPlayer::sound_loop_() {
+  if (this->sound_hold_ms_ > 0)
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(this->sound_hold_ms_));
+  if (this->pcm_held_) {
+    this->pcm_loop_();
+    return;
+  }
   while (!this->sound_end_.load()) {
     if (this->run_.load() == RUN_PAUSED) {
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);

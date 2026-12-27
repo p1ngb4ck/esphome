@@ -15,7 +15,7 @@ from esphome.const import (
     CONF_ON_TURN_OFF,
     CONF_ON_TURN_ON,
     CONF_SAMPLE_RATE,
-    CONF_STATUS,
+    CONF_TEXT,
     CONF_VOLUME,
 )
 from esphome.core import CORE
@@ -32,17 +32,58 @@ from esphome.types import ConfigType
 CODEOWNERS = ["@jesserockz"]
 
 
+CONF_PICTURES = "pictures"
+CONF_CONTROLS = "controls"
+CONF_QUEUE = "queue"
+CONF_EXTENDED_API_SERVICES = "extended_api_services"
+CONF_MEDIA_PLAYER_ID = "media_player_id"
+CONF_TITLE = "title"
+
+_OPTION_COMPONENTS = {
+    CONF_EXTENDED_API_SERVICES: "media_player_extended_api",
+    CONF_PICTURES: "media_player_pictures",
+    CONF_QUEUE: "media_player_queue",
+    CONF_CONTROLS: "media_player_controls",
+}
+
+
+def _option(key):
+    from importlib import import_module
+
+    return import_module(f"esphome.components.{_OPTION_COMPONENTS[key]}")
+
+
+def _option_schema(key):
+    def validator(value):
+        return _option(key).OPTION_SCHEMA(value)
+
+    return validator
+
+
 def AUTO_LOAD(config=None) -> list[str]:
+    loads: list[str] = []
     for entry in config if isinstance(config, list) else []:
         if not isinstance(entry, dict):
             continue
-        extended = entry.get(CONF_EXTENDED_API_SERVICES)
-        queue = entry.get(CONF_QUEUE)
-        if (isinstance(extended, dict) and extended.get(CONF_COVER_CANVASES)) or (
-            isinstance(queue, dict) and queue.get(CONF_RELAY)
-        ):
-            return ["relay_link"]
-    return []
+        for key, component in _OPTION_COMPONENTS.items():
+            conf = entry.get(key)
+            if not conf:
+                continue
+            auto_load = getattr(_option(key), "AUTO_LOAD", [])
+            for load in (component, *(auto_load(conf) if callable(auto_load) else auto_load)):
+                if load not in loads:
+                    loads.append(load)
+    return loads
+
+
+def new_option(id_, class_):
+    try:
+        from esphome.components.package_manager.build import package_pass
+    except ImportError:
+        package_pass = None
+    if package_pass is not None and package_pass():
+        return cg.new_Pvariable(id_)
+    return cg.Pvariable(id_, cg.MockObj(str(class_), "::").create())
 
 
 DOMAIN = "media_player"
@@ -52,211 +93,20 @@ IS_PLATFORM_COMPONENT = True
 media_player_ns = cg.esphome_ns.namespace("media_player")
 
 MediaPlayer = media_player_ns.class_("MediaPlayer")
-ExtendedApiServices = media_player_ns.class_("ExtendedApiServices", cg.Component)
 MediaPictures = media_player_ns.class_("MediaPictures", cg.Component)
 PicturesShowAction = media_player_ns.class_("PicturesShowAction", automation.Action)
 PicturesOpenAction = media_player_ns.class_("PicturesOpenAction", automation.Action)
 PicturesIntervalAction = media_player_ns.class_("PicturesIntervalAction", automation.Action)
 PicturesThumbnailAction = media_player_ns.class_("PicturesThumbnailAction", automation.Action)
 PicturesCommandAction = media_player_ns.class_("PicturesCommandAction", automation.Action)
-
-CONF_PICTURES = "pictures"
-CONF_CONTROLS = "controls"
-CONF_QUEUE = "queue"
-CONF_MAX_ENTRIES = "max_entries"
-CONF_RELAY = "relay"
 MediaQueue = media_player_ns.class_("MediaQueue", cg.Component)
 QueueAddAction = media_player_ns.class_("QueueAddAction", automation.Action)
 QueuePlayAction = media_player_ns.class_("QueuePlayAction", automation.Action)
 QueueModeAction = media_player_ns.class_("QueueModeAction", automation.Action)
 QueueCommandAction = media_player_ns.class_("QueueCommandAction", automation.Action)
-QUEUE_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.declare_id(MediaQueue),
-        cv.Optional(CONF_MAX_ENTRIES, default=500): cv.int_range(min=1, max=5000),
-        cv.Optional(CONF_RELAY, default=False): cv.boolean,
-    }
-)
-
-
-async def _queue_to_code(player, conf):
-    cg.add_define("USE_MEDIA_PLAYER_QUEUE")
-    var = cg.Pvariable(conf[CONF_ID], cg.MockObj(str(MediaQueue), "::").create())
-    await cg.register_component(var, conf)
-    cg.add(var.set_player(player))
-    cg.add(var.set_max_entries(conf[CONF_MAX_ENTRIES]))
-    if conf[CONF_RELAY]:
-        from esphome.components import relay_link
-
-        cg.add_define("USE_MEDIA_PLAYER_QUEUE_RELAY")
-        cg.add_define("USE_RELAY_LINK_CHANNELS")
-        cg.add(var.set_relay(await relay_link.get_relay_link()))
-    return var
-CONF_HIDE_AFTER = "hide_after"
-CONF_BUTTONS = "buttons"
-CONF_TITLE = "title"
-CONF_BAR_STYLE_ID = "bar_style_id"
-CONF_BUTTON_STYLE_ID = "button_style_id"
-CONF_ACCENT_BUTTON_STYLE_ID = "accent_button_style_id"
-CONF_FOCUS_STYLE_ID = "focus_style_id"
-CONF_ON_EXIT = "on_exit"
 MediaControls = media_player_ns.class_("MediaControls", cg.Component)
 ControlsAction = media_player_ns.class_("ControlsAction", automation.Action)
 ControlsTitleAction = media_player_ns.class_("ControlsTitleAction", automation.Action)
-CONTROL_BUTTONS = {
-    "previous": 0,
-    "play_pause": 1,
-    "stop": 2,
-    "next": 3,
-    "volume_down": 4,
-    "volume_up": 5,
-    "exit": 6,
-}
-
-
-def _controls(value):
-    from esphome.components.lvgl.lvcode import LvglComponent
-    from esphome.components.lvgl.types import lv_style_t
-
-    return cv.Schema(
-        {
-            cv.GenerateID(): cv.declare_id(MediaControls),
-            cv.GenerateID(CONF_LVGL_ID): cv.use_id(LvglComponent),
-            cv.Optional(CONF_HIDE_AFTER, default="5s"): cv.positive_time_period_milliseconds,
-            cv.Optional(CONF_BUTTONS, default=["previous", "play_pause", "stop", "next"]): cv.ensure_list(
-                cv.one_of(*CONTROL_BUTTONS, lower=True)
-            ),
-            cv.Optional(CONF_TITLE, default=True): cv.boolean,
-            cv.Optional(CONF_BAR_STYLE_ID): cv.use_id(lv_style_t),
-            cv.Optional(CONF_BUTTON_STYLE_ID): cv.use_id(lv_style_t),
-            cv.Optional(CONF_ACCENT_BUTTON_STYLE_ID): cv.use_id(lv_style_t),
-            cv.Optional(CONF_FOCUS_STYLE_ID): cv.use_id(lv_style_t),
-            cv.Optional(CONF_ON_EXIT): automation.validate_automation(single=True),
-        }
-    )(value)
-
-
-async def _controls_to_code(player, conf, pictures, queue):
-    cg.add_define("USE_MEDIA_PLAYER_CONTROLS")
-    var = cg.Pvariable(conf[CONF_ID], cg.MockObj(str(MediaControls), "::").create())
-    await cg.register_component(var, conf)
-    cg.add(var.set_player(player))
-    cg.add(var.set_lvgl(await cg.get_variable(conf[CONF_LVGL_ID])))
-    if pictures is not None:
-        cg.add(var.set_pictures(pictures))
-    if queue is not None:
-        cg.add(var.set_queue(queue))
-    cg.add(var.set_hide_after(conf[CONF_HIDE_AFTER]))
-    for button in conf[CONF_BUTTONS]:
-        cg.add(var.add_button(CONTROL_BUTTONS[button]))
-    cg.add(var.set_show_title(conf[CONF_TITLE]))
-    for key, setter in (
-        (CONF_BAR_STYLE_ID, "set_bar_style"),
-        (CONF_BUTTON_STYLE_ID, "set_button_style"),
-        (CONF_ACCENT_BUTTON_STYLE_ID, "set_accent_style"),
-        (CONF_FOCUS_STYLE_ID, "set_focus_style"),
-    ):
-        if key in conf:
-            cg.add(getattr(var, setter)(await cg.get_variable(conf[key])))
-    if on_exit := conf.get(CONF_ON_EXIT):
-        await automation.build_automation(var.get_exit_trigger(), [], on_exit)
-CONF_IMAGE_ID = "image_id"
-CONF_DIRECTORIES = "directories"
-CONF_SLIDESHOW_INTERVAL = "slideshow_interval"
-CONF_DEFAULT_IMAGE_INDEX = "default_image_index"
-CONF_THUMBNAILS = "thumbnails"
-CONF_ON_PICTURE = "on_picture"
-
-
-def _storage_dir(value):
-    value = cv.string_strict(value)
-    if not value.startswith("/") or value.endswith("/"):
-        raise cv.Invalid("a directory's storage path, as /sd/pictures")
-    return value
-
-
-def _pictures(value):
-    from esphome.components.online_image.image import OnlineImage
-
-    return cv.Schema(
-        {
-            cv.GenerateID(): cv.declare_id(MediaPictures),
-            cv.Required(CONF_IMAGE_ID): cv.use_id(OnlineImage),
-            cv.Optional(CONF_DIRECTORIES, default=[]): cv.ensure_list(_storage_dir),
-            cv.Optional(CONF_SLIDESHOW_INTERVAL, default="5s"): cv.All(
-                cv.positive_time_period_milliseconds, cv.Range(min=cv.TimePeriod(milliseconds=500))
-            ),
-            cv.Optional(CONF_DEFAULT_IMAGE_INDEX, default=0): cv.Any(
-                cv.int_range(min=0), cv.one_of("off", lower=True)
-            ),
-            cv.Optional(CONF_THUMBNAILS, default=[]): cv.All(cv.ensure_list(cv.use_id(OnlineImage)), cv.Length(max=50)),
-            cv.Optional(CONF_ON_PICTURE): automation.validate_automation(single=True),
-        }
-    )(value)
-
-
-async def _pictures_to_code(conf):
-    cg.add_define("USE_MEDIA_PLAYER_PICTURES")
-    var = cg.Pvariable(conf[CONF_ID], cg.MockObj(str(MediaPictures), "::").create())
-    await cg.register_component(var, conf)
-    cg.add(var.set_image(await cg.get_variable(conf[CONF_IMAGE_ID])))
-    for directory in conf[CONF_DIRECTORIES]:
-        cg.add(var.add_directory(directory))
-    cg.add(var.set_slideshow_interval(conf[CONF_SLIDESHOW_INTERVAL]))
-    index = conf[CONF_DEFAULT_IMAGE_INDEX]
-    cg.add(var.set_default_index(-1 if index == "off" else index))
-    for thumb in conf[CONF_THUMBNAILS]:
-        cg.add(var.add_thumbnail(await cg.get_variable(thumb)))
-    if on_picture := conf.get(CONF_ON_PICTURE):
-        await automation.build_automation(var.get_picture_trigger(), [], on_picture)
-    return var
-
-CONF_EXTENDED_API_SERVICES = "extended_api_services"
-CONF_COVER_CANVASES = "cover_canvases"
-CONF_LVGL_ID = "lvgl_id"
-
-
-def _extended_api_services(value):
-    from esphome.components import text_sensor
-    from esphome.components.lvgl.lvcode import LvglComponent
-    from esphome.components.lvgl.widgets.canvas import lv_canvas_t
-
-    if value is True or value == {}:
-        value = {}
-    elif value is False:
-        return False
-    schema = cv.Schema(
-        {
-            cv.GenerateID(): cv.declare_id(ExtendedApiServices),
-            cv.Optional(CONF_STATUS, default={"name": "Media status"}): text_sensor.text_sensor_schema(),
-            cv.Optional(CONF_COVER_CANVASES): cv.All(cv.ensure_list(cv.use_id(lv_canvas_t)), cv.Length(min=1, max=3)),
-            cv.Optional(CONF_LVGL_ID): cv.use_id(LvglComponent),
-        }
-    )
-    value = schema(value)
-    cv.requires_component("api")(value)
-    cv.requires_component("text_sensor")(value)
-    if CONF_COVER_CANVASES in value and CONF_LVGL_ID not in value:
-        raise cv.Invalid(f"{CONF_COVER_CANVASES}: the canvases are LVGL's: set {CONF_LVGL_ID}")
-    return value
-
-
-async def _extended_api_services_to_code(player, conf):
-    from esphome.components import text_sensor
-
-    cg.add_define("USE_MEDIA_PLAYER_EXTENDED_API")
-    var = cg.Pvariable(conf[CONF_ID], cg.MockObj(str(ExtendedApiServices), "::").create())
-    await cg.register_component(var, conf)
-    cg.add(var.set_media_player(player))
-    cg.add(var.set_status(await text_sensor.new_text_sensor(conf[CONF_STATUS])))
-    if CONF_COVER_CANVASES in conf:
-        cg.add_define("USE_MEDIA_PLAYER_COVER")
-        from esphome.components import relay_link
-
-        cg.add(var.set_relay(await relay_link.get_relay_link()))
-        cg.add(var.set_lvgl(await cg.get_variable(conf[CONF_LVGL_ID])))
-        for canvas in conf[CONF_COVER_CANVASES]:
-            cg.add(var.add_cover_canvas(await cg.get_variable(canvas)))
 
 MediaPlayerSupportedFormat = media_player_ns.struct("MediaPlayerSupportedFormat")
 
@@ -496,15 +346,15 @@ _CALLBACK_AUTOMATIONS = (
 async def setup_media_player_core_(var, config):
     await automation.build_callback_automations(var, config, _CALLBACK_AUTOMATIONS)
     if conf := config.get(CONF_EXTENDED_API_SERVICES):
-        await _extended_api_services_to_code(var, conf)
+        await _option(CONF_EXTENDED_API_SERVICES).extended_api_services_to_code(var, conf)
     pictures = None
     if conf := config.get(CONF_PICTURES):
-        pictures = await _pictures_to_code(conf)
+        pictures = await _option(CONF_PICTURES).pictures_to_code(conf)
     queue = None
     if conf := config.get(CONF_QUEUE):
-        queue = await _queue_to_code(var, conf)
+        queue = await _option(CONF_QUEUE).queue_to_code(var, conf)
     if conf := config.get(CONF_CONTROLS):
-        await _controls_to_code(var, conf, pictures, queue)
+        await _option(CONF_CONTROLS).controls_to_code(var, conf, pictures, queue)
 
 
 async def register_media_player(var, config):
@@ -524,10 +374,7 @@ async def new_media_player(config, *args):
 _MEDIA_PLAYER_SCHEMA = cv.ENTITY_BASE_SCHEMA.extend(
     {
         **{cv.Optional(conf_key): automation.validate_automation({}) for conf_key, _ in _STATE_TRIGGERS},
-        cv.Optional(CONF_EXTENDED_API_SERVICES): _extended_api_services,
-        cv.Optional(CONF_PICTURES): _pictures,
-        cv.Optional(CONF_CONTROLS): _controls,
-        cv.Optional(CONF_QUEUE): QUEUE_SCHEMA,
+        **{cv.Optional(key): _option_schema(key) for key in _OPTION_COMPONENTS},
     }
 )
 
@@ -614,6 +461,32 @@ for _action_name in _COMMAND_ACTIONS:
         _ANNOUNCEMENT_FIELD,
         call="make_call",
     )
+
+
+TextEntity = cg.esphome_ns.namespace("text").class_("Text", cg.EntityBase)
+PlayTextAction = media_player_ns.class_(
+    "PlayTextAction", automation.Action, cg.Parented.template(MediaPlayer)
+)
+
+
+@automation.register_action(
+    "media_player.play_text",
+    PlayTextAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(MediaPlayer),
+            cv.Required(CONF_TEXT): cv.use_id(TextEntity),
+            cv.Optional(CONF_ANNOUNCEMENT, default=False): cv.templatable(cv.boolean),
+        }
+    ),
+    synchronous=True,
+)
+async def play_text_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_text(await cg.get_variable(config[CONF_TEXT])))
+    cg.add(var.set_announcement(await cg.templatable(config[CONF_ANNOUNCEMENT], args, cg.bool_)))
+    return var
 
 
 for _condition_name, _state in _STATE_CONDITIONS:

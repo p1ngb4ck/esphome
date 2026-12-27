@@ -19,6 +19,9 @@ class MediaPictures : public Component {
   static MediaPictures *create();
 
   void setup() override;
+  void on_shutdown() override { this->teardown(); }
+  void on_safe_shutdown() override { this->rebooting_ = true; }
+  bool teardown() override;
   float get_setup_priority() const override { return setup_priority::LATE; }
 
   void set_image(online_image::OnlineImage *image) { this->image_ = image; }
@@ -59,10 +62,12 @@ class MediaPictures : public Component {
 
  protected:
   static bool is_picture_(const char *name);
-  void list_();
-  void listed_();
+  void list_(bool refresh);
+  void listed_(bool ok);
+  void list_next_();
+  int relist_keep_(const std::vector<std::string, RAMAllocator<std::string>> &found, uint64_t *slots);
   void load_(int index);
-  void fill_thumbnails_();
+  void fill_thumbnails_(uint64_t slots = ~uint64_t{0});
   void schedule_();
 
   online_image::OnlineImage *image_{nullptr};
@@ -79,7 +84,15 @@ class MediaPictures : public Component {
   size_t window_{0};
   bool running_{false};
   bool listing_{false};
+  bool refresh_{false};
+  bool open_pending_{false};
+  bool relist_pending_{false};
+  bool closed_{false};
+  uint8_t epoch_{0};
+  uint8_t list_epoch_{0};
   bool failed_{false};
+  bool stopping_{false};
+  bool rebooting_{false};
   CallbackManager<void()> callbacks_;
   Trigger<> picture_trigger_;
 };
