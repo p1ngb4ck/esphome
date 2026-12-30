@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cstdio>
 #include <memory>
+#include <esp_heap_caps.h>
 #include "esphome/components/storage/fatfs_select.h"
 #include "esphome/components/storage/storage.h"
 #ifdef USE_STORAGE_WORKER
@@ -58,6 +59,34 @@ StorageError fresult_to_storage_error(FRESULT res, bool for_rmdir, bool writing)
       ESP_LOGE(TAG_BASE, "FatFs result %d", static_cast<int>(res));
       return writing ? StorageError::STORAGE_ERROR_WRITE_ERROR : StorageError::STORAGE_ERROR_READ_ERROR;
   }
+}
+
+// Newer ESP-IDF FatFs leaves FIL::buf to the caller; older ones own it.
+static FRESULT fatfs_open(FIL *fp, const TCHAR *path, BYTE mode) {
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+  fp->buf = static_cast<BYTE *>(heap_caps_malloc(FF_MAX_SS, MALLOC_CAP_SPIRAM));
+  if (fp->buf == nullptr)
+    return FR_NOT_ENOUGH_CORE;
+  const FRESULT res = f_open(fp, path, mode);
+  if (res != FR_OK && fp->buf != nullptr) {
+    heap_caps_free(fp->buf);
+    fp->buf = nullptr;
+  }
+  return res;
+#else
+  return f_open(fp, path, mode);
+#endif
+}
+
+static FRESULT fatfs_close(FIL *fp) {
+  const FRESULT res = f_close(fp);
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+  if (fp->buf != nullptr) {
+    heap_caps_free(fp->buf);
+    fp->buf = nullptr;
+  }
+#endif
+  return res;
 }
 
 bool SdStorageBase::build_full_path_(const char *rel_path, char *buf, size_t buf_size) const {
@@ -537,7 +566,7 @@ storage::StorageError SdStorageBase::flush_open_handles_() {
       continue;
     if (pool[i].use_fatfs) {
       ESP_LOGW(TAG_BASE, "File still open at unmount, closing: %s", pool[i].path);
-      if (f_close(&pool[i].fil) != FR_OK)
+      if (fatfs_close(&pool[i].fil) != FR_OK)
         err = pool[i].fatfs_write ? storage::StorageError::STORAGE_ERROR_WRITE_ERROR
                                   : storage::StorageError::STORAGE_ERROR_READ_ERROR;
       pool[i].use_fatfs = false;
@@ -584,7 +613,7 @@ storage::StorageError SdStorageBase::open(const char *path, storage::FileHandle 
       (this->get_capabilities() & storage::StorageCaps::STORAGE_CAP_DMA_STREAM) != 0) {
     char fatfs_path[(ESP_VFS_PATH_MAX + CONFIG_FATFS_MAX_LFN + 1)];
     if (this->build_fatfs_path_(path, fatfs_path, sizeof(fatfs_path)) &&
-        f_open(&h->fil, fatfs_path, FA_READ | FA_OPEN_EXISTING) == FR_OK) {
+        fatfs_open(&h->fil, fatfs_path, FA_READ | FA_OPEN_EXISTING) == FR_OK) {
       h->use_fatfs = true;
       h->fatfs_write = false;
       h->in_use = true;
@@ -601,7 +630,7 @@ storage::StorageError SdStorageBase::open(const char *path, storage::FileHandle 
     char fatfs_path[(ESP_VFS_PATH_MAX + CONFIG_FATFS_MAX_LFN + 1)];
     if (!this->build_fatfs_path_(path, fatfs_path, sizeof(fatfs_path)))
       return storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
-    const FRESULT res = f_open(&h->fil, fatfs_path, FA_WRITE | FA_CREATE_ALWAYS);
+    const FRESULT res = fatfs_open(&h->fil, fatfs_path, FA_WRITE | FA_CREATE_ALWAYS);
     if (res != FR_OK) {
       ESP_LOGE(TAG_BASE, "f_open %s: FatFs result %d", fatfs_path, static_cast<int>(res));
       return fresult_to_storage_error(res, false, true);
@@ -657,7 +686,7 @@ storage::StorageError SdStorageBase::close(storage::FileHandle *handle) {
   auto *h = static_cast<SdFileHandle *>(handle);
   storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
   if (h->use_fatfs) {
-    const FRESULT res = f_close(&h->fil);
+    const FRESULT res = fatfs_close(&h->fil);
     if (res != FR_OK && h->fatfs_write) {
       ESP_LOGE(TAG_BASE, "f_close: FatFs result %d", static_cast<int>(res));
       err = storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
