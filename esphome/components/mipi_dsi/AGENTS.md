@@ -13,6 +13,16 @@ The additions to upstream's MIPI DSI driver (esphome-mipi-display).
   `mipi_dsi_model` entry of the panel's own package before `setup()`; with none, `setup()` fails with a message. Nothing
   may take the screen size from this config while building (metadata 0 x 0): ask the display at run time.
 - New panels are model files in `models/`; a model carries its init sequence, timings, link options and defaults.
+  Panels taken from other projects carry their credit in `models/CREDITS.md`.
+- TC358762 bridge + ATTINY88 (0x45) panels: `RPI-7INCH-V1` has its own tested sequence; the Raspberry Pi compatible
+  5" panels (`ELECROW-DSI05379I`, `BUYDISPLAY-ER-TFTV050A3-1`) use `AttinyBridgeDisplay` (models/raspberrypi.py), which
+  builds the ATTINY power-up and bridge writes from the model's own timings and PORTA from `transform`. A model with
+  I2C writes is built as a model package only with an `i2c_id` (display.py `model_config`).
+- Raspberry Pi Touch Display 2 (`RPI-5INCH-V2`, `RPI-7INCH-V2`): ILI9881C panel, its MCU at 0x45 (reg 0x02 bit 0 LCD
+  reset, bit 1 touch reset, 1 = released; reg 0x03 backlight, bit 7 enable + 5-bit value); the model's first entry
+  releases both resets. The backlight is an `i2c_device` output (register 0x03, max_value 31, set_bits 0x80).
+- A table that sends SLPOUT itself (with the maker's wait after it) sets `no_slpout=True`; the driver then appends only
+  DISPON.
 - The wait between the reset and the first command is the panel's own: a `delay()` first in its init sequence, the value
   from the maker's driver (JD9165, JD9365, ST7703: 120 ms; EK79007: 20 ms; ST7701, ILI9881C: 10 ms after a pin, 20 ms
   after SWRESET). Without it a running panel (flash, OTA, coreinstall) ignores the table and stays white, a cold start

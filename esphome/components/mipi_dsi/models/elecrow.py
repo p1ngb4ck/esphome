@@ -1,6 +1,8 @@
 from esphome.components.mipi import delay
+from esphome.const import CONF_MIRROR_X, CONF_MIRROR_Y
 
 from . import DsiDriverChip
+from .raspberrypi import AttinyBridgeDisplay
 
 DsiDriverChip(
     "ELECROW-P4-7",
@@ -29,4 +31,27 @@ DsiDriverChip(
         (0x85, 0xE3),
         (0x86, 0x88),
     ],
+)
+
+AttinyBridgeDisplay(
+    "ELECROW-DSI05379I",
+    width=800,
+    height=480,
+    hsync_pulse_width=2,
+    hsync_back_porch=46,
+    hsync_front_porch=210,
+    vsync_pulse_width=20,
+    vsync_back_porch=4,
+    vsync_front_porch=22,
+    pclk_frequency="25.98MHz",
+    lane_bit_rate="600Mbps",
+    lanes=1,
+    color_depth="24",
+    pixel_mode="24bit",
+    color_order="RGB",
+    video_mode="non_burst_sync_pulses",
+    frame_ack=False,
+    continuous_clock=True,
+    command_mode="generic",
+    transforms={CONF_MIRROR_X, CONF_MIRROR_Y},
 )

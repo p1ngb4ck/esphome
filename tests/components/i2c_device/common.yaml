@@ -2,3 +2,22 @@ i2c_device:
   id: i2cdev
   i2c_id: i2c_bus
   address: 0x2C
+
+output:
+  - platform: i2c_device
+    id: i2cdev_output
+    i2c_device_id: i2cdev
+    register: 0x03
+    max_value: 31
+    set_bits: 0x80
+  - platform: i2c_device
+    id: i2cdev_output_power_on
+    i2c_device_id: i2cdev
+    register: 0x96
+    min_power: 0.08
+    zero_means_zero: true
+    power_on:
+      - register: 0x95
+        value: 0x11
+      - register: 0x96
+        value: 0x00
