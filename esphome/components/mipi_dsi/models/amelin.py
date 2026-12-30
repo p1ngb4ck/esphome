@@ -18,6 +18,7 @@ DsiDriverChip(
     no_transform=True,
     color_order="RGB",
     no_slpout=True,
+    no_madctl=True,
     initsequence=[
         delay(20),
         (0xB2, 0x10),

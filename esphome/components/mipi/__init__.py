@@ -718,7 +718,7 @@ class DriverChip:
 
         if self.rotation_as_transform(config):
             LOGGER.info("Using hardware transform to implement rotation")
-        if add_madctl:
+        if add_madctl and not self.skip_command("MADCTL"):
             self.add_madctl(sequence, config)
         if config[CONF_INVERT_COLORS]:
             sequence.append((INVON,))

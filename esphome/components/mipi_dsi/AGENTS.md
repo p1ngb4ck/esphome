@@ -23,6 +23,8 @@ The additions to upstream's MIPI DSI driver (esphome-mipi-display).
   releases both resets. The backlight is an `i2c_device` output (register 0x03, max_value 31, set_bits 0x80).
 - A table that sends SLPOUT itself (with the maker's wait after it) sets `no_slpout=True`; the driver then appends only
   DISPON.
+- `no_madctl=True` (mipi `skip_command("MADCTL")`): no MADCTL is appended, for a panel whose maker driver sends none at init
+  (EK79007, Amelin); orientation then comes only from the run-time rotation setting (`view_rotation`, LVGL).
 - The wait between the reset and the first command is the panel's own: a `delay()` first in its init sequence, the value
   from the maker's driver (JD9165, JD9365, ST7703: 120 ms; EK79007: 20 ms; ST7701, ILI9881C: 10 ms after a pin, 20 ms
   after SWRESET). Without it a running panel (flash, OTA, coreinstall) ignores the table and stays white, a cold start
