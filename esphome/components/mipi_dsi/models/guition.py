@@ -3,7 +3,7 @@ from esphome.components.mipi import SLPOUT, delay
 from . import DsiDriverChip
 
 # fmt: off
-DsiDriverChip(
+JC1060P470 = DsiDriverChip(
     "JC1060P470",
     width=1024,
     height=600,

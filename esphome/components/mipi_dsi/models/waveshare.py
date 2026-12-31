@@ -63,6 +63,10 @@ JD9365_10_1_DSI_TOUCH_A.extend(
     "WAVESHARE-10.1-DSI-TOUCH-A",
 )
 
+JD9365_10_1_DSI_TOUCH_A.extend(
+    "WAVESHARE-ESP32-P4-WIFI6-TOUCH-LCD-10.1",
+)
+
 # Source for parameters and initsequence:
 #   https://github.com/espressif/esp-iot-solution/tree/master/components/display/lcd/esp_lcd_st7703
 # Product page: https://www.waveshare.com/wiki/ESP32-P4-86-Panel-ETH-2RO
@@ -257,7 +261,7 @@ JD9365_4_DSI_TOUCH_C.extend(
 # Source for parameters and initsequence:
 #   https://github.com/waveshareteam/Waveshare-ESP32-components/tree/master/display/lcd/esp_lcd_jd9365
 # Product page: https://www.waveshare.com/wiki/8-DSI-TOUCH-A
-DsiDriverChip(
+JD9365_8_DSI_TOUCH_A = DsiDriverChip(
     "WAVESHARE-8-DSI-TOUCH-A",
     height=1280,
     width=800,
@@ -303,10 +307,14 @@ DsiDriverChip(
     ]
 )
 
+JD9365_8_DSI_TOUCH_A.extend(
+    "WAVESHARE-ESP32-P4-WIFI6-TOUCH-LCD-8",
+)
+
 # Source for parameters and initsequence:
 #   https://github.com/waveshareteam/Waveshare-ESP32-components/tree/master/display/lcd/esp_lcd_ili9881c
 # Product page: https://www.waveshare.com/wiki/7-DSI-TOUCH-A
-DsiDriverChip(
+ILI9881C_7_DSI_TOUCH_A = DsiDriverChip(
     "WAVESHARE-7-DSI-TOUCH-A",
     height=1280,
     width=720,
@@ -352,6 +360,10 @@ DsiDriverChip(
         (0xFF, 0x98, 0x81, 0x00),
         (0x3A, 0x77), (0x36, 0x00), (0x35, 0x00), (0x35, 0x00),
     ],
+)
+
+ILI9881C_7_DSI_TOUCH_A.extend(
+    "WAVESHARE-ESP32-P4-WIFI6-TOUCH-LCD-7",
 )
 
 DsiDriverChip(
