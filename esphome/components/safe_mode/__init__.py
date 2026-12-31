@@ -201,6 +201,13 @@ _request_normal_callback = cg.slot_counter("ESPHOME_SAFE_MODE_NORMAL_CALLBACK_CO
 PACKAGE_CORE_DEFINES = ("USE_SAFE_MODE_CALLBACK",)
 
 
+def request_normal_mode_callback() -> None:
+    """Reserve a slot for one add_on_normal_mode_callback() of another component."""
+    cg.add_define("USE_SAFE_MODE_CALLBACK")
+    _request_safe_callback()
+    _request_normal_callback()
+
+
 async def package_triggers_to_code(var, config: ConfigType) -> None:
     cg.add_define("USE_SAFE_MODE_CALLBACK")
     for _ in range(max(1, len(config.get(CONF_ON_SAFE_MODE, [])))):
