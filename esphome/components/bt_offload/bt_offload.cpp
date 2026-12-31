@@ -304,7 +304,7 @@ void BTOffload::setup() {
     return;
   }
   hosted->when_ready([this, hosted]() {
-    if (hosted->get_firmware() == esp32_hosted::CoprocessorFirmware::OFFLOAD) {
+    if (hosted->runs_bluetooth_stack()) {
       bt_host::set_active_host(this);
       bt_host::set_active_audio(this);
       this->start_tunnel_();
@@ -997,31 +997,41 @@ void BTOffload::bond_restore_() {
   if (this->bond_buffer_ == nullptr)
     return;
   this->bond_state_ = BOND_READ;
-  this->bond_read_ = 0;
+  this->bond_len_ = 0;
   const auto opened = storage::global_storage_worker->begin_read(target, rel, &this->bond_stream_, [this](storage::StorageError err) {
     if (err != storage::StorageError::STORAGE_ERROR_OK) {
       this->bond_finish_();
       return;
     }
-    const auto asked = storage::global_storage_worker->read_chunk(
-        this->bond_stream_, this->bond_buffer_ + BOND_KEYS_MAX * BOND_KEY_SIZE, BOND_IMAGE_MAX, &this->bond_read_,
-        [this](storage::StorageError read) {
-          storage::global_storage_worker->end_read(this->bond_stream_, [this, read](storage::StorageError) {
-            if (read != storage::StorageError::STORAGE_ERROR_OK || this->bond_read_ == 0) {
-              this->bond_finish_();
-              return;
-            }
-            this->bond_len_ = this->bond_read_;
-            this->bond_at_ = 0;
-            this->bond_state_ = BOND_SET;
-            this->bond_next_set_();
-          });
-        });
-    if (asked != storage::StorageError::STORAGE_ERROR_OK)
-      storage::global_storage_worker->end_read(this->bond_stream_, [this](storage::StorageError) { this->bond_finish_(); });
+    this->bond_read_next_();
   });
   if (opened != storage::StorageError::STORAGE_ERROR_OK)
     this->bond_finish_();
+}
+
+void BTOffload::bond_read_next_() {
+  const auto asked = storage::global_storage_worker->read_chunk(
+      this->bond_stream_, this->bond_buffer_ + BOND_KEYS_MAX * BOND_KEY_SIZE + this->bond_len_,
+      BOND_IMAGE_MAX - this->bond_len_, &this->bond_read_, [this](storage::StorageError read) {
+        this->bond_len_ += this->bond_read_;
+        // A network storage may give less than asked for
+        if (read == storage::StorageError::STORAGE_ERROR_OK && this->bond_read_ != 0 &&
+            this->bond_len_ < BOND_IMAGE_MAX) {
+          this->bond_read_next_();
+          return;
+        }
+        storage::global_storage_worker->end_read(this->bond_stream_, [this, read](storage::StorageError) {
+          if (read != storage::StorageError::STORAGE_ERROR_OK || this->bond_len_ == 0) {
+            this->bond_finish_();
+            return;
+          }
+          this->bond_at_ = 0;
+          this->bond_state_ = BOND_SET;
+          this->bond_next_set_();
+        });
+      });
+  if (asked != storage::StorageError::STORAGE_ERROR_OK)
+    storage::global_storage_worker->end_read(this->bond_stream_, [this](storage::StorageError) { this->bond_finish_(); });
 }
 
 void BTOffload::bond_next_set_() {

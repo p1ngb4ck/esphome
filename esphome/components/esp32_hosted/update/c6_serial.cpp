@@ -35,15 +35,32 @@ static constexpr uint8_t SLIP_ESC_ESC = 0xDD;
 static constexpr uint8_t OP_FLASH_BEGIN = 0x02;
 static constexpr uint8_t OP_FLASH_DATA = 0x03;
 static constexpr uint8_t OP_SYNC = 0x08;
+static constexpr uint8_t OP_WRITE_REG = 0x09;
+static constexpr uint8_t OP_READ_REG = 0x0A;
 static constexpr uint8_t OP_SPI_SET_PARAMS = 0x0B;
 static constexpr uint8_t OP_SPI_ATTACH = 0x0D;
 static constexpr uint8_t OP_CHANGE_BAUDRATE = 0x0F;
 static constexpr uint8_t OP_SPI_FLASH_MD5 = 0x13;
 
+static constexpr uint32_t SPI_BASE = 0x60003000;
+static constexpr uint32_t SPI_CMD = SPI_BASE;
+static constexpr uint32_t SPI_USR = SPI_BASE + 0x18;
+static constexpr uint32_t SPI_USR2 = SPI_BASE + 0x20;
+static constexpr uint32_t SPI_MISO_DLEN = SPI_BASE + 0x28;
+static constexpr uint32_t SPI_W0 = SPI_BASE + 0x58;
+static constexpr uint32_t SPI_CMD_USR = 1u << 18;
+static constexpr uint32_t SPI_USR_COMMAND_MISO = (1u << 31) | (1u << 28);
+static constexpr uint32_t SPI_USR2_RDID = (7u << 28) | 0x9F;
+static constexpr int SPI_DONE_READS = 10;
+static constexpr uint32_t ID_SIZE_MIN = 0x14;
+static constexpr uint32_t ID_SIZE_MAX = 0x1B;
+
 static constexpr uint8_t IMAGE_MAGIC = 0xE9;
 static constexpr uint32_t IMAGE_CHIP_OFFSET = 12;
 static constexpr uint8_t IMAGE_CHIP_C6 = 0x0D;
 static constexpr uint32_t PARTITION_TABLE_OFFSET = 0x8000;
+static constexpr uint32_t PARTITION_TABLE_MAX = 0xC00;
+static constexpr uint32_t PARTITION_ENTRY = 32;
 static constexpr uint8_t PARTITION_MAGIC_0 = 0xAA;
 static constexpr uint8_t PARTITION_MAGIC_1 = 0x50;
 static constexpr uint32_t ROM_BAUD = 115200;
@@ -310,6 +327,7 @@ bool C6Serial::receive_(uint8_t op, uint32_t timeout_ms, uint8_t *out, size_t ou
       }
       if (byte == SLIP_END) {
         if (len >= 8 && frame[0] == 1 && frame[1] == op) {
+          std::memcpy(&this->answer_value_, frame + 4, sizeof(this->answer_value_));
           const size_t data_len = std::min<size_t>(len - 8, out_max);
           if (out != nullptr && data_len > 0)
             std::memcpy(out, frame + 8, data_len);
@@ -401,9 +419,63 @@ bool C6Serial::write_block_(uint32_t seq) {
   return false;
 }
 
+bool C6Serial::write_reg_(uint32_t address, uint32_t value) {
+  uint8_t params[16];
+  put_u32(params, address);
+  put_u32(params + 4, value);
+  put_u32(params + 8, UINT32_MAX);
+  put_u32(params + 12, 0);
+  return this->command_(OP_WRITE_REG, params, sizeof(params), nullptr, 0, 0, nullptr, 0, COMMAND_TIMEOUT_MS);
+}
+
+bool C6Serial::read_reg_(uint32_t address, uint32_t *value) {
+  uint8_t params[4];
+  put_u32(params, address);
+  if (!this->command_(OP_READ_REG, params, sizeof(params), nullptr, 0, 0, nullptr, 0, COMMAND_TIMEOUT_MS))
+    return false;
+  *value = this->answer_value_;
+  return true;
+}
+
+uint32_t C6Serial::read_flash_size_() {
+  uint32_t usr = 0;
+  uint32_t usr2 = 0;
+  uint32_t id = 0;
+  uint32_t state = SPI_CMD_USR;
+  if (!this->read_reg_(SPI_USR, &usr) || !this->read_reg_(SPI_USR2, &usr2) || !this->write_reg_(SPI_MISO_DLEN, 23) ||
+      !this->write_reg_(SPI_USR, SPI_USR_COMMAND_MISO) || !this->write_reg_(SPI_USR2, SPI_USR2_RDID) ||
+      !this->write_reg_(SPI_W0, 0) || !this->write_reg_(SPI_CMD, SPI_CMD_USR))
+    return 0;
+  for (int i = 0; i < SPI_DONE_READS && (state & SPI_CMD_USR) != 0; i++) {
+    if (!this->read_reg_(SPI_CMD, &state))
+      return 0;
+  }
+  const bool read = (state & SPI_CMD_USR) == 0 && this->read_reg_(SPI_W0, &id);
+  if (!this->write_reg_(SPI_USR, usr) || !this->write_reg_(SPI_USR2, usr2) || !read)
+    return 0;
+  const uint32_t code = (id >> 16) & 0xFF;
+  return code >= ID_SIZE_MIN && code <= ID_SIZE_MAX ? 1u << code : 0;
+}
+
+static uint32_t flash_needed(const uint8_t *image, uint32_t size) {
+  uint32_t end = size;
+  for (uint32_t at = PARTITION_TABLE_OFFSET;
+       at < PARTITION_TABLE_OFFSET + PARTITION_TABLE_MAX && at + PARTITION_ENTRY <= size; at += PARTITION_ENTRY) {
+    if (image[at] != PARTITION_MAGIC_0 || image[at + 1] != PARTITION_MAGIC_1)
+      break;
+    uint32_t offset;
+    uint32_t length;
+    std::memcpy(&offset, image + at + 4, sizeof(offset));
+    std::memcpy(&length, image + at + 8, sizeof(length));
+    end = std::max(end, offset + length);
+  }
+  return end;
+}
+
 bool C6Serial::flash(const uint8_t *image, uint32_t size, SerialProgress progress, void *ctx) {
   this->image_ = image;
   this->size_ = size;
+  this->flash_size_ = 0;
   if (!this->sync_()) {
     ESP_LOGE(TAG, "The C6 bootloader does not answer");
     return false;
@@ -419,6 +491,13 @@ bool C6Serial::flash(const uint8_t *image, uint32_t size, SerialProgress progres
   put_u32(params + 20, FLASH_STATUS_MASK);
   if (!this->command_(OP_SPI_SET_PARAMS, params, 24, nullptr, 0, 0, nullptr, 0, COMMAND_TIMEOUT_MS))
     return false;
+  this->flash_size_ = this->read_flash_size_();
+  const uint32_t needed = flash_needed(image, size);
+  if (this->flash_size_ != 0 && needed > this->flash_size_) {
+    ESP_LOGE(TAG, "The image needs %" PRIu32 " bytes of flash, the coprocessor has %" PRIu32 ": nothing written",
+             needed, this->flash_size_);
+    return false;
+  }
   put_u32(params, this->baud_rate_);
   put_u32(params + 4, 0);
   if (!this->send_(OP_CHANGE_BAUDRATE, params, 8, nullptr, 0, 0) ||

@@ -1,0 +1,34 @@
+<<: !include common.yaml
+
+http_request:
+
+update:
+  - platform: esp32_hosted
+    id: coprocessor_update
+    name: "Coprocessor Firmware"
+    type: http
+    releases: true
+    update_interval: never
+    on_change:
+      - esp32_hosted.update_read:
+          id: coprocessor_update
+          on_read:
+            - logger.log:
+                format: "Coprocessor %s, offer %s"
+                args: [installed.c_str(), offer.c_str()]
+
+select:
+  - platform: esp32_hosted
+    name: "Coprocessor Firmware Kind"
+    update_id: coprocessor_update
+
+button:
+  - platform: template
+    name: "Coprocessor Stock Weekly"
+    on_press:
+      - esp32_hosted.update_set:
+          id: coprocessor_update
+          kind: 1
+          check: 3
+          channel: 0
+          automatic: false

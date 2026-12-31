@@ -1158,7 +1158,7 @@ void USBBluetooth::probe_done_(bool ok) {
     if (generation != this->generation_.load(std::memory_order_acquire) ||
         !this->link_up_.load(std::memory_order_acquire))
       return;
-    if (hosted->get_firmware() == esp32_hosted::CoprocessorFirmware::OFFLOAD) {
+    if (hosted->runs_bluetooth_stack()) {
       this->release_ble_wait_();
       this->start_c6_();
     } else {

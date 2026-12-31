@@ -5,9 +5,11 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #include "esphome/core/log.h"
 
+#include <driver/gpio.h>
 #include <esp_rom_crc.h>
 
 #include <freertos/FreeRTOS.h>
@@ -27,6 +29,7 @@ ESPHOME_LOG_TAG(TAG, "esp32_hosted");
 static constexpr uint32_t CONNECT_TASK_STACK = 4096;
 static constexpr UBaseType_t CONNECT_TASK_PRIORITY = 23;
 static constexpr uint32_t STOCK_SDIO_FRAME = 1536;
+static constexpr uint8_t CONNECT_ATTEMPTS = 2;
 // esp_hosted asserts on -1, below it skips the reset
 static constexpr int RESET_NOT_WIRED = -2;
 
@@ -183,25 +186,58 @@ int connect_to_coprocessor() {
   return rc;
 }
 
+void Esp32Hosted::read_firmware_() {
+  this->version_[0] = '\0';
+  this->firmware_ = CoprocessorFirmware::UNKNOWN;
+  esp_hosted_coprocessor_fwver_t ver{};
+  if (esp_hosted_get_coprocessor_fwversion(&ver) != ESP_OK)
+    return;
+  if (ver.build > 0) {
+    snprintf(this->version_, sizeof(this->version_), "%" PRIu32 ".%" PRIu32 ".%" PRIu32 "+xbt.%" PRId32, ver.major1,
+             ver.minor1, ver.patch1, ver.build);
+    this->firmware_ = CoprocessorFirmware::OFFLOAD;
+  } else {
+    snprintf(this->version_, sizeof(this->version_), "%" PRIu32 ".%" PRIu32 ".%" PRIu32, ver.major1, ver.minor1,
+             ver.patch1);
+    this->firmware_ = CoprocessorFirmware::STOCK;
+  }
+}
+
 void Esp32Hosted::connect_task_(void *arg) {
   auto *self = static_cast<Esp32Hosted *>(arg);
   const bool ok = connect_to_coprocessor() == 0;
-  if (ok) {
-    esp_hosted_coprocessor_fwver_t ver{};
-    if (esp_hosted_get_coprocessor_fwversion(&ver) == ESP_OK) {
-      if (ver.build > 0) {
-        snprintf(self->version_, sizeof(self->version_), "%" PRIu32 ".%" PRIu32 ".%" PRIu32 "+xbt.%" PRId32, ver.major1,
-                 ver.minor1, ver.patch1, ver.build);
-        self->firmware_ = CoprocessorFirmware::OFFLOAD;
-      } else {
-        snprintf(self->version_, sizeof(self->version_), "%" PRIu32 ".%" PRIu32 ".%" PRIu32, ver.major1, ver.minor1,
-                 ver.patch1);
-        self->firmware_ = CoprocessorFirmware::STOCK;
-      }
-    }
-  }
+  if (ok)
+    self->read_firmware_();
   self->defer([self, ok]() { self->connected_(ok); });
   vTaskDelete(nullptr);
+}
+
+void Esp32Hosted::disconnect() {
+  this->state_ = STATE_FAILED;
+  this->firmware_ = CoprocessorFirmware::UNKNOWN;
+  this->version_[0] = '\0';
+  esp_hosted_deinit();
+}
+
+bool Esp32Hosted::reconnect() {
+  for (uint8_t attempt = 0; attempt < CONNECT_ATTEMPTS; attempt++) {
+    this->disconnect();
+    // Held in reset, so it cannot restart by itself in between
+    eh_gpio_pin_t reset = {.port = nullptr, .pin = -1};
+    if (eh_host_transport_get_reset_config(&reset) == EH_HOST_TRANSPORT_RC_OK && reset.pin >= 0)
+      gpio_set_level(static_cast<gpio_num_t>(reset.pin), 0);
+    int rc = esp_hosted_init();
+    if (rc == 0)
+      rc = connect_to_coprocessor();
+    if (rc == 0) {
+      this->read_firmware_();
+      this->state_ = STATE_READY;
+      ESP_LOGI(TAG, "The coprocessor is ready");
+      return true;
+    }
+    ESP_LOGE(TAG, "The coprocessor did not come back: %d", rc);
+  }
+  return false;
 }
 
 void Esp32Hosted::connected_(bool ok) {
@@ -218,7 +254,14 @@ void Esp32Hosted::connected_(bool ok) {
            : this->firmware_ == CoprocessorFirmware::STOCK ? "stock"
                                                            : "unknown kind",
            coprocessor_frame_size());
-  this->ready_callbacks_.call();
+  this->notify_ready();
+}
+
+void Esp32Hosted::notify_ready() {
+  if (this->state_ != STATE_READY)
+    return;
+  CallbackManager<void()> waiting(std::move(this->ready_callbacks_));
+  waiting.call();
 }
 
 bool Esp32Hosted::hd_pins_ok_() const {

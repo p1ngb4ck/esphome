@@ -208,7 +208,7 @@ void ESP32BLE::setup() {
     auto *hosted = esp32_hosted::global_esp32_hosted;
     this->hosted_stock_ = false;
     hosted->when_ready([this, hosted]() {
-      if (hosted->get_firmware() == esp32_hosted::CoprocessorFirmware::OFFLOAD) {
+      if (hosted->runs_bluetooth_stack()) {
         ESP_LOGI(TAG, "The coprocessor runs Bluetooth offload firmware %s: Bluedroid not started here",
                  hosted->get_firmware_version());
         return;

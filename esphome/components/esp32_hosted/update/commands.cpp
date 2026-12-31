@@ -167,7 +167,7 @@ class HostedCommands final : public CommandProvider {
 #ifdef USE_ESP32_HOSTED_STORAGE_UPDATE
       case RUN_UPDATE_SOURCE: {
         const char *path = root[command->args[0]].as<const char *>();
-        if (this->target_ == nullptr || this->target_->get_method() != UpdateMethod::STORAGE) {
+        if (this->target_ == nullptr || !this->target_->takes_storage_path()) {
           error = "no storage update";
         } else if (this->target_->is_busy()) {
           error = "busy";
@@ -195,6 +195,8 @@ class HostedCommands final : public CommandProvider {
           error = "no new version";
         } else {
           this->target_->perform(false);
+          if (!this->target_->is_busy() && !this->target_->is_waiting())
+            error = this->target_->update_info.summary.c_str();
         }
         break;
       case RUN_UPDATE_STATE: {

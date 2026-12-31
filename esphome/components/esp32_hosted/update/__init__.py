@@ -11,12 +11,17 @@ from esphome import automation, external_files
 import esphome.codegen as cg
 from esphome.components import esp32, network, uart, update
 from esphome.components.const import CONF_SHA256
+from esphome.components.time import RealTimeClock
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BAUD_RATE,
+    CONF_CHANNEL,
     CONF_ID,
     CONF_PATH,
+    CONF_PIN,
+    CONF_PORT,
     CONF_SOURCE,
+    CONF_TIME_ID,
     CONF_TYPE,
     CONF_URL,
 )
@@ -34,6 +39,14 @@ CONF_SERIAL = "serial"
 CONF_ENABLED = "enabled"
 CONF_SAFE_MODE_ID = "safe_mode_id"
 CONF_ON_PROGRESS = "on_progress"
+CONF_RELEASES = "releases"
+CONF_PACKAGE_MANAGER_ID = "package_manager_id"
+CONF_KIND = "kind"
+CONF_CHECK = "check"
+CONF_AUTOMATIC = "automatic"
+CONF_ON_READ = "on_read"
+CONF_ON_ERROR = "on_error"
+CONF_ON_CHANGE = "on_change"
 
 KEY_COMMAND_TARGETS = "esp32_hosted_update_command_targets"
 
@@ -41,6 +54,8 @@ KEY_COMMAND_TARGETS = "esp32_hosted_update_command_targets"
 async def package_triggers_to_code(var, config):
     for on_progress in config.get(CONF_ON_PROGRESS, []):
         await automation.build_automation(var.get_progress_trigger(), [(float, "x")], on_progress)
+    if on_change := config.get(CONF_ON_CHANGE):
+        await automation.build_automation(var.get_change_trigger(), [], on_change)
 
 
 TYPE_EMBEDDED = "embedded"
@@ -55,7 +70,7 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
     base = ["sha256", "watchdog", "json"]
     if config and CONF_SERIAL in config:
         base = base + ["md5", "uart"]
-    if config and config.get(CONF_TYPE) == TYPE_STORAGE:
+    if config and (config.get(CONF_TYPE) == TYPE_STORAGE or config.get(CONF_RELEASES)):
         return base + ["storage"]
     return base
 
@@ -69,7 +84,125 @@ Esp32HostedUpdate = esp32_hosted_ns.class_(
 SafeModeComponent = cg.esphome_ns.namespace("safe_mode").class_(
     "SafeModeComponent", cg.Component
 )
+PackageManager = cg.esphome_ns.namespace("package_manager").class_("PackageManager", cg.Component)
 UpdateSourceAction = esp32_hosted_ns.class_("UpdateSourceAction", automation.Action, cg.Parented.template(Esp32HostedUpdate))
+UpdateReadAction = esp32_hosted_ns.class_("UpdateReadAction", automation.Action, cg.Parented.template(Esp32HostedUpdate))
+UpdateSetAction = esp32_hosted_ns.class_("UpdateSetAction", automation.Action, cg.Parented.template(Esp32HostedUpdate))
+SerialReadAction = esp32_hosted_ns.class_("SerialReadAction", automation.Action, cg.Parented.template(Esp32HostedUpdate))
+SerialSetAction = esp32_hosted_ns.class_("SerialSetAction", automation.Action, cg.Parented.template(Esp32HostedUpdate))
+SERIAL_VALUES = [
+    (cg.bool_, "enabled"),
+    (cg.std_string, "ports"),
+    (cg.int_, "port"),
+    (cg.std_string, "pins"),
+    (cg.int_, "pin"),
+]
+
+
+@automation.register_action(
+    "esp32_hosted.serial_read",
+    SerialReadAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(Esp32HostedUpdate),
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def serial_read_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    await automation.build_automation(var.get_read_trigger(), SERIAL_VALUES, config[CONF_ON_READ])
+    return var
+
+
+@automation.register_action(
+    "esp32_hosted.serial_set",
+    SerialSetAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(Esp32HostedUpdate),
+            cv.Required(CONF_ENABLED): cv.templatable(cv.boolean),
+            cv.Required(CONF_PORT): cv.templatable(cv.int_range(min=0)),
+            cv.Required(CONF_PIN): cv.templatable(cv.int_range(min=0)),
+            cv.Optional(CONF_ON_ERROR): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def serial_set_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    cg.add(var.set_enabled(await cg.templatable(config[CONF_ENABLED], args, cg.bool_)))
+    cg.add(var.set_port(await cg.templatable(config[CONF_PORT], args, cg.int_)))
+    cg.add(var.set_pin(await cg.templatable(config[CONF_PIN], args, cg.int_)))
+    if CONF_ON_ERROR in config:
+        await automation.build_automation(var.get_error_trigger(), [(cg.std_string, "x")], config[CONF_ON_ERROR])
+    return var
+
+
+UPDATE_VALUES = [
+    (cg.int_, "running"),
+    (cg.std_string, "installed"),
+    (cg.std_string, "offer"),
+    (cg.int_, "kind"),
+    (cg.bool_, "change"),
+    (cg.bool_, "offload_fits"),
+    (cg.int_, "check"),
+    (cg.int_, "channel"),
+    (cg.bool_, "automatic"),
+    (cg.bool_, "checking"),
+    (cg.int_, "step"),
+    (cg.int_, "percent"),
+    (cg.std_string, "last"),
+    (cg.std_string, "next"),
+    (cg.std_string, "note"),
+    (cg.bool_, "wired"),
+    (cg.std_string, "offer_channel"),
+]
+
+
+@automation.register_action(
+    "esp32_hosted.update_read",
+    UpdateReadAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(Esp32HostedUpdate),
+            cv.Required(CONF_ON_READ): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def update_read_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    await automation.build_automation(var.get_read_trigger(), UPDATE_VALUES, config[CONF_ON_READ])
+    return var
+
+
+@automation.register_action(
+    "esp32_hosted.update_set",
+    UpdateSetAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(Esp32HostedUpdate),
+            cv.Optional(CONF_KIND): cv.templatable(cv.int_range(min=0, max=2)),
+            cv.Optional(CONF_CHECK): cv.templatable(cv.int_range(min=0, max=3)),
+            cv.Optional(CONF_CHANNEL): cv.templatable(cv.int_range(min=0, max=2)),
+            cv.Optional(CONF_AUTOMATIC): cv.templatable(cv.boolean),
+        }
+    ),
+    synchronous=True,
+)
+async def update_set_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    for key, value_type in ((CONF_KIND, cg.int_), (CONF_CHECK, cg.int_), (CONF_CHANNEL, cg.int_), (CONF_AUTOMATIC, cg.bool_)):
+        if key in config:
+            cg.add(getattr(var, f"set_{key}")(await cg.templatable(config[key], args, value_type)))
+    return var
+
 
 @automation.register_action(
     "esp32_hosted.update_source",
@@ -117,6 +250,7 @@ BASE_SCHEMA = (
             cv.Optional(CONF_SERIAL): SERIAL_SCHEMA,
             cv.OnlyWith(CONF_SAFE_MODE_ID, "safe_mode"): cv.use_id(SafeModeComponent),
             cv.Optional(CONF_ON_PROGRESS): automation.validate_automation({}),
+            cv.Optional(CONF_ON_CHANGE): automation.validate_automation(single=True),
         }
     )
 )
@@ -132,11 +266,23 @@ EMBEDDED_SCHEMA = cv.All(
     cv.has_exactly_one_key(CONF_PATH, CONF_URL),
 )
 
-HTTP_SCHEMA = BASE_SCHEMA.extend(
-    {
-        cv.GenerateID(CONF_HTTP_REQUEST_ID): cv.use_id(HttpRequestComponent),
-        cv.Required(CONF_SOURCE): cv.url,
-    }
+def _validate_http_source(config: ConfigType) -> ConfigType:
+    if CONF_SOURCE not in config and not config[CONF_RELEASES]:
+        raise cv.Invalid(f"'{CONF_SOURCE}' is required without '{CONF_RELEASES}: true'", path=[CONF_SOURCE])
+    return config
+
+
+HTTP_SCHEMA = cv.All(
+    BASE_SCHEMA.extend(
+        {
+            cv.GenerateID(CONF_HTTP_REQUEST_ID): cv.use_id(HttpRequestComponent),
+            cv.Optional(CONF_SOURCE): cv.url,
+            cv.Optional(CONF_RELEASES, default=False): cv.boolean,
+            cv.OnlyWith(CONF_PACKAGE_MANAGER_ID, "package_manager"): cv.use_id(PackageManager),
+            cv.OnlyWith(CONF_TIME_ID, "time"): cv.use_id(RealTimeClock),
+        }
+    ),
+    _validate_http_source,
 )
 
 # Read the co-processor firmware from a mounted storage at runtime. CONF_SOURCE is a plain
@@ -271,10 +417,12 @@ async def to_code(config: dict[str, Any]) -> None:
         safe_mode = await cg.get_variable(config[CONF_SAFE_MODE_ID])
         cg.add(var.set_safe_mode(safe_mode))
         cg.add_define("USE_ESP32_HOSTED_UPDATE_SAFE_MODE")
-    for on_progress in config.get(CONF_ON_PROGRESS, []):
-        await automation.build_automation(
-            var.get_progress_trigger(), [(float, "x")], on_progress
-        )
+        from esphome.components.safe_mode import request_normal_mode_callback
+
+        request_normal_mode_callback()
+    if "ota" in CORE.loaded_integrations:
+        cg.add_define("USE_ESP32_HOSTED_UPDATE_LOCK")
+    await package_triggers_to_code(var, config)
 
     firmware_type = config[CONF_TYPE]
     if firmware_type == TYPE_EMBEDDED:
@@ -304,7 +452,19 @@ async def to_code(config: dict[str, Any]) -> None:
         request_storage_worker()
     else:
         await cg.add_variable(var.set_http_request_parent, config[CONF_HTTP_REQUEST_ID])
-        cg.add(var.set_source_url(config[CONF_SOURCE]))
+        if CONF_SOURCE in config:
+            cg.add(var.set_source_url(config[CONF_SOURCE]))
+        if config[CONF_RELEASES]:
+            from esphome.components.storage import request_storage_worker
+
+            cg.add(var.set_releases(True))
+            if CONF_TIME_ID in config:
+                cg.add(var.set_time(await cg.get_variable(config[CONF_TIME_ID])))
+            if CONF_PACKAGE_MANAGER_ID in config:
+                cg.add(var.set_package_manager(await cg.get_variable(config[CONF_PACKAGE_MANAGER_ID])))
+            cg.add_define("USE_ESP32_HOSTED_RELEASES")
+            cg.add_define("USE_ESP32_HOSTED_STORAGE_UPDATE")
+            request_storage_worker()
         cg.add(var.set_method(UpdateMethod.HTTP))
         cg.add_define("USE_ESP32_HOSTED_HTTP_UPDATE")
         if await network.register_active_interface_listener(var):
@@ -318,7 +478,7 @@ async def to_code(config: dict[str, Any]) -> None:
     targets.append(
         (
             (2 if CONF_SERIAL in config else 0)
-            + (1 if firmware_type == TYPE_STORAGE else 0),
+            + (1 if firmware_type == TYPE_STORAGE or config.get(CONF_RELEASES) else 0),
             var,
         )
     )

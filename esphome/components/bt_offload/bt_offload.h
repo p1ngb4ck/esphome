@@ -369,6 +369,7 @@ class BTOffload : public Component,
   void bond_wait_();
   void bond_save_();
   void bond_restore_();
+  void bond_read_next_();
   void bond_next_get_();
   void bond_write_();
   void bond_next_set_();

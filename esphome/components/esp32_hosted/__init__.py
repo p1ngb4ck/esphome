@@ -90,6 +90,7 @@ def get_coprocessor_variant() -> str | None:
 
 CONF_BUS_WIDTH = "bus_width"
 CONF_CMD_PIN = "cmd_pin"
+CONF_COPROCESSOR_FLASH = "coprocessor_flash"
 CONF_D0_PIN = "d0_pin"
 CONF_D1_PIN = "d1_pin"
 CONF_D2_PIN = "d2_pin"
@@ -152,6 +153,7 @@ BASE_SCHEMA = cv.Schema(
         cv.Optional(CONF_ACTIVE_HIGH): cv.boolean,
         cv.Required(CONF_RESET_PIN): pins.internal_gpio_output_pin_number,
         cv.Optional(CONF_USE_PSRAM, default=False): cv.boolean,
+        cv.Optional(CONF_COPROCESSOR_FLASH, default=4): cv.int_range(min=2, max=128),
     }
 )
 
@@ -489,6 +491,7 @@ def _configure_spi(config: ConfigType) -> None:
 
 
 def _transport_setters(var: cg.MockObj, config: ConfigType) -> None:
+    cg.add(var.set_coprocessor_flash(config[CONF_COPROCESSOR_FLASH]))
     cg.add(var.set_reset_pin(config[CONF_RESET_PIN]))
     cg.add(var.set_clk_pin(config[CONF_CLK_PIN]))
     runtime = config[CONF_TYPE] == "sdio" and config[CONF_SPI_RUNTIME]

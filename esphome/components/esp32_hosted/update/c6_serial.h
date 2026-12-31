@@ -45,8 +45,13 @@ class C6Serial {
   void leave_bootloader();
   bool flash(const uint8_t *image, uint32_t size, SerialProgress progress, void *ctx);
   void read_log(const std::atomic<bool> &stop);
+  /// Bytes, as read before the last flash(); 0: not known
+  uint32_t get_flash_size() const { return this->flash_size_; }
 
  protected:
+  bool write_reg_(uint32_t address, uint32_t value);
+  bool read_reg_(uint32_t address, uint32_t *value);
+  uint32_t read_flash_size_();
   bool write_(const uint8_t *data, size_t len, uint32_t timeout_ms);
   bool send_(uint8_t op, const uint8_t *head, size_t head_len, const uint8_t *data, size_t data_len,
              uint32_t checksum, size_t fill = 0);
@@ -66,6 +71,8 @@ class C6Serial {
   uint32_t port_{0};
   uint32_t baud_rate_{460800};
   uint32_t port_baud_{0};
+  uint32_t answer_value_{0};
+  uint32_t flash_size_{0};
   int boot_pin_{-1};
 };
 

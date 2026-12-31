@@ -14,9 +14,12 @@
 
 namespace esphome::esp32_hosted {
 
-enum class CoprocessorFirmware : uint8_t { UNKNOWN = 0, STOCK = 1, OFFLOAD = 2 };
+enum class CoprocessorFirmware : uint8_t { UNKNOWN = 0, STOCK = 1, OFFLOAD = 2, MINIMAL = 3 };
 
 enum class Transport : uint8_t { SDIO = 0, SPI = 1, SPI_HD = 2 };
+
+/// The offload firmware's partition table needs this much flash
+static constexpr uint8_t OFFLOAD_FLASH_MB = 4;
 
 class Esp32Hosted final : public Component {
  public:
@@ -55,15 +58,27 @@ class Esp32Hosted final : public Component {
   void set_c6_d2_pin(int pin) { this->c6_hd_pins_[2] = static_cast<int8_t>(pin); }
   void set_c6_d3_pin(int pin) { this->c6_hd_pins_[3] = static_cast<int8_t>(pin); }
   void set_spi_hd_lines(int lines) { this->spi_hd_lines_ = lines; }
+  void set_coprocessor_flash(int megabytes) { this->flash_mb_ = static_cast<uint8_t>(megabytes); }
+  bool takes_offload() const { return this->flash_mb_ >= OFFLOAD_FLASH_MB; }
 
   Transport get_transport() const { return this->transport_; }
   const char *get_transport_name() const;
   bool bus_block(uint8_t *out) const;
 
   bool is_ready() const { return this->state_ == STATE_READY; }
+  bool is_starting() const { return this->state_ == STATE_STARTING || this->state_ == STATE_CONNECTING; }
   CoprocessorFirmware get_firmware() const { return this->firmware_; }
   const char *get_firmware_version() const { return this->version_; }
+  void set_minimal_firmware() { this->firmware_ = CoprocessorFirmware::MINIMAL; }
+  bool runs_bluetooth_stack() const {
+    return this->firmware_ == CoprocessorFirmware::OFFLOAD || this->firmware_ == CoprocessorFirmware::MINIMAL;
+  }
   void when_ready(std::function<void()> &&callback);
+  void notify_ready();
+
+  /// Both block and run in an own task
+  void disconnect();
+  bool reconnect();
 
  protected:
   enum : uint8_t { STATE_STARTING = 0, STATE_CONNECTING = 1, STATE_READY = 2, STATE_FAILED = 3 };
@@ -73,11 +88,12 @@ class Esp32Hosted final : public Component {
   int apply_spi_hd_();
   bool hd_pins_ok_() const;
   void connected_(bool ok);
+  void read_firmware_();
   static void connect_task_(void *arg);
 
   CallbackManager<void()> ready_callbacks_;
-  uint8_t state_{STATE_STARTING};
-  CoprocessorFirmware firmware_{CoprocessorFirmware::UNKNOWN};
+  std::atomic<uint8_t> state_{STATE_STARTING};
+  std::atomic<CoprocessorFirmware> firmware_{CoprocessorFirmware::UNKNOWN};
   Transport transport_{Transport::SDIO};
   char version_[52]{};
   int reset_pin_{-1};
@@ -100,6 +116,7 @@ class Esp32Hosted final : public Component {
   std::array<int8_t, 6> c6_spi_pins_{-1, -1, -1, -1, -1, -1};
   std::array<int8_t, 4> c6_hd_pins_{-1, -1, -1, -1};
   int spi_hd_lines_{4};
+  std::atomic<uint8_t> flash_mb_{OFFLOAD_FLASH_MB};
 };
 
 static constexpr size_t BUS_BLOCK_SIZE = 32;
