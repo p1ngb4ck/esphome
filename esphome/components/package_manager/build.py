@@ -14,7 +14,7 @@ import sys
 import tempfile
 from typing import Any
 
-from esphome.const import CONF_ANY, CONF_COMPONENTS, CONF_DEFAULT, CONF_FILE, CONF_ICON, CONF_PLATFORM
+from esphome.const import CONF_AFTER, CONF_ANY, CONF_COMPONENTS, CONF_DEFAULT, CONF_FILE, CONF_ICON, CONF_PLATFORM
 from esphome.config_helpers import defined_in as _config_defined_in, range_document as _config_range_document
 from esphome.core import CORE, ID, EsphomeError, Lambda
 from esphome.cpp_generator import MockObjClass
@@ -26,7 +26,6 @@ PASS_ENV = "ESPHOME_PACKAGE_PASS"
 CORE_ENV = "ESPHOME_PACKAGE_CORE"
 TOOLCHAIN_ENV = "ESPHOME_PACKAGE_TOOLCHAIN"
 CONF_DEPENDS = "depends"
-CONF_AFTER = "after"
 CONF_FEATURES = "features"
 CONF_REQUIRES = "requires"
 CONF_TITLE = "title"

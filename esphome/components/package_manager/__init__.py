@@ -20,6 +20,7 @@ from esphome.const import (
     CONF_ON_IDLE,
     CONF_ON_UPDATE,
     CONF_PACKAGES,
+    CONF_ROW,
     CONF_SOURCE,
     CONF_TARGET,
     CONF_TEXT,
@@ -1805,7 +1806,6 @@ CONF_BUS = "bus"
 CONF_BUSES = "buses"
 CONF_ON_EXPANDER = "on_expander"
 CONF_ON_PIN = "on_pin"
-CONF_ROW = "row"
 
 PinHubsReadAction = package_manager_ns.class_(
     "PinHubsReadAction", automation.Action, cg.Parented.template(PackageManager)
