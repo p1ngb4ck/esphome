@@ -19,15 +19,24 @@ template<typename... Ts> class ExportToStorageAction : public Action<Ts...> {
   Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
   Trigger<std::string> *get_error_trigger() { return &this->error_trigger_; }
 
-  void play(Ts... x) override {
+  void play_complex(const Ts &...x) override {
+    this->num_running_++;
     const std::string path = this->path_.value(x...);
-    if (this->parent_ != nullptr && this->parent_->export_to_storage(path.c_str(), this->raw_))
-      this->done_trigger_.trigger(path);
-    else
-      this->error_trigger_.trigger(path);
+    auto finish = [this, path, x...](bool ok) {
+      if (ok) {
+        this->done_trigger_.trigger(path);
+      } else {
+        this->error_trigger_.trigger(path);
+      }
+      this->play_next_(x...);
+    };
+    if (this->parent_ == nullptr || !this->parent_->export_to_storage(path.c_str(), this->raw_, finish))
+      finish(false);
   }
 
  protected:
+  void play(const Ts &...x) override {}
+
   StoreYamlComponent *parent_;
   bool raw_{false};
   Trigger<std::string> done_trigger_;

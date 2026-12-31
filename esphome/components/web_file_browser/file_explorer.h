@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include "esphome/core/component.h"
 #include "esphome/core/string_ref.h"
@@ -92,13 +93,9 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
   void finish_if_complete_();
 
 #ifdef USE_STORAGE_WORKER
-  // Storage-backed assets are read through the worker's async stream API (begin_read/read_chunk/
-  // end_read): the worker runs it on its own task for task-safe media, loop-sliced otherwise, and
-  // stages its own PSRAM-DMA chunks -- this component never touches the storage directly and takes
-  // no direct stat. One asset is in flight at a time; they are read once at startup and there are
-  // only a handful. The read runs until read_chunk() reports EOF, into an EXTERNAL (PSRAM) buffer
-  // that grows as chunks arrive.
+  // One asset at a time: async_stat, then the whole file in one read_chunk
   void start_load_(size_t index);
+  void open_(storage::PathStorage *ps, const std::string &name, size_t size);
   void issue_read_();
   void on_open_(storage::StorageError err);
   void on_read_(storage::StorageError err);
@@ -125,10 +122,9 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
   size_t loading_{NO_LOAD};
   storage::StreamHandle stream_{};
   bool stream_open_{false};
-  // Whole-file destination in PSRAM; grows (doubling) as chunks arrive, since the size is never
-  // taken from a direct stat -- the read runs until read_chunk() reports EOF.
+  // Whole-file destination in PSRAM
   uint8_t *pending_buf_{nullptr};
-  size_t pending_len_{0};  // allocated capacity of pending_buf_
+  size_t pending_len_{0};
   size_t pending_off_{0};  // bytes read so far
   // read_chunk() fills this before invoking its callback, so it has to outlive the call.
   size_t last_read_{0};

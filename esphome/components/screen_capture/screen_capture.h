@@ -219,8 +219,10 @@ class ScreenCapture {
   void capture_sink_done_(uint8_t sink);
 
   void shot_write_();
+  void shot_open_();
   void shot_done_(bool ok);
   bool cast_file_open_();
+  bool cast_file_begin_();
   void cast_file_run_();
   void cast_file_op_(storage::StorageError err);
   void cast_file_result_(storage::StorageError err);

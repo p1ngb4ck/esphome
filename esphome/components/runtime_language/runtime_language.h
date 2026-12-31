@@ -75,12 +75,13 @@ class RuntimeLanguage : public Component, public CommandProvider {
   const char *get_directory() const { return this->names_ != nullptr ? this->names_->dir : this->dir_; }
   const char *get_name() const { return this->names_ != nullptr ? this->names_->name : ""; }
   bool listed() const { return this->listed_; }
-  size_t language_count() const { return this->list_count_; }
+  // The worker's task fills the list while it is busy
+  size_t language_count() const { return this->list_busy_ ? 0 : this->list_count_; }
   const char *language_name(size_t index) const {
-    return index < this->list_count_ && this->list_ != nullptr ? this->list_[index].name : "";
+    return index < this->language_count() && this->list_ != nullptr ? this->list_[index].name : "";
   }
   const char *language_description(size_t index) const {
-    return index < this->list_count_ && this->list_ != nullptr ? this->list_[index].description : "";
+    return index < this->language_count() && this->list_ != nullptr ? this->list_[index].description : "";
   }
   void unload();
   void write_template(const std::string &path);
@@ -112,6 +113,7 @@ class RuntimeLanguage : public Component, public CommandProvider {
  protected:
   enum Busy : uint8_t { BUSY_NONE, BUSY_LOAD, BUSY_TEMPLATE };
   enum Origin : uint8_t { ORIGIN_FILE, ORIGIN_KEPT, ORIGIN_NEW };
+  enum Lookup : uint8_t { LOOKUP_NONE, LOOKUP_NAME, LOOKUP_LOST };
   static constexpr size_t LIST_MAX = 32;
   static constexpr size_t LIST_BYTES = 4096;
   static constexpr size_t HTTP_SOURCES_MAX = 4;
@@ -122,6 +124,7 @@ class RuntimeLanguage : public Component, public CommandProvider {
   };
   void list_add_(const char *name, const char *description);
   void list_local_();
+  void list_kept_();
   void list_done_();
   void remote_load_done_();
 #ifdef USE_RUNTIME_LANGUAGE_LINK
@@ -151,9 +154,11 @@ class RuntimeLanguage : public Component, public CommandProvider {
   bool listed_{false};
   bool list_busy_{false};
   bool list_pending_{false};
-  bool request_(const char *what);
-  bool load_now_(const char *path);
-  bool load_name_now_(const char *name);
+  bool request_(const char *what, bool lost = false);
+  bool load_now_(const char *path, Lookup lookup = LOOKUP_NONE);
+  bool load_name_now_(const char *name, bool lost = false);
+  void open_failed_(const char *why);
+  bool load_elsewhere_(const char *name);
   bool load_kept_();
   void loaded_();
   bool check_();
@@ -234,6 +239,7 @@ class RuntimeLanguage : public Component, public CommandProvider {
   uint8_t loads_{0};
   Busy busy_{BUSY_NONE};
   Origin origin_{ORIGIN_FILE};
+  Lookup lookup_{LOOKUP_NONE};
   char *buf_{nullptr};
   size_t buf_len_{0};
   size_t buf_cap_{0};
@@ -242,6 +248,7 @@ class RuntimeLanguage : public Component, public CommandProvider {
   uint32_t call_{0};
   void *kv_block_{nullptr};
   bool kv_busy_{false};
+  uint8_t file_jobs_{0};
   char keep_slot_{0};
   bool kept_reading_{false};
   bool not_kept_{false};

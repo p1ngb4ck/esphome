@@ -111,7 +111,13 @@ class FtpServer : public Component {
   void list_(Session &s, const char *arg, uint8_t style);
   void retr_(Session &s, const char *arg);
   void stor_(Session &s, const char *arg);
+  storage::StorageError read_piece_(const storage::StreamHandle &handle, uint8_t *buf, size_t len, size_t *got);
+  storage::StorageError write_piece_(const storage::StreamHandle &handle, const uint8_t *data, size_t len);
   storage::StorageError stat_(const char *full, storage::FileStat *st);
+  storage::StorageError list_dir_(const char *full, Entries *entries, size_t max);
+  storage::StorageError remove_(const char *full, bool recursive);
+  storage::StorageError remove_dir_(const char *full);
+  storage::StorageError make_dir_(const char *full);
   uint8_t *take_buffer_();
   void give_buffer_();
   static bool send_all_(int fd, Tls *tls, const void *data, size_t len);

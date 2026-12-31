@@ -105,6 +105,9 @@ struct Job {
   char path[256]{};
   char ref[512]{};
   uint32_t duration{0};
+#ifdef USE_MESSENGER_STORAGE
+  storage::FileStat stat{};
+#endif
 };
 
 class Messenger : public Component
@@ -309,11 +312,13 @@ class Messenger : public Component
   void outbound_(Channel channel, int64_t chat_id, FileKind kind, const std::string &text, const std::string &path);
 #ifdef USE_MESSENGER_STORAGE
   enum class IoOp : uint8_t { OPEN, WRITE, CLOSE };
-  void read_upload_step_();
+  void begin_upload_read_(storage::PathStorage *ps, const std::string &name, storage::StorageError found);
+  void read_upload_();
   void finish_upload_read_(bool ok, const char *error);
   bool storage_io_(IoOp op, const uint8_t *data, size_t len, const char *path, std::string *error);
   bool stream_to_storage_(const std::string &url, const std::string &auth, const char *path, std::string *error);
   void run_io_();
+  void open_io_(const std::string &path, bool make_folder);
   void io_done_(storage::StorageError err);
 #endif
 #ifdef USE_MESSENGER_MICROPHONE

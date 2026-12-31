@@ -29,7 +29,6 @@ class BtPersistence : public Component {
   void setup() override;
   void loop() override;
   void dump_config() override;
-  void on_shutdown() override;
   bool teardown() override;
   float get_setup_priority() const override { return setup_priority::DATA - 1.0f; }
 
@@ -53,13 +52,14 @@ class BtPersistence : public Component {
   };
 
   bool resolve_();
-  bool storage_busy_() const;
   void start_open_();
+  void open_failed_(storage::StorageError result);
+  void open_queued_(storage::StorageError err);
   void read_next_();
   void finish_read_();
   void recover_();
   void create_();
-  bool make_parents_();
+  void make_parents_(size_t from);
   void set_ready_();
   void fail_(const char *why);
   void start_write_();
@@ -84,6 +84,7 @@ class BtPersistence : public Component {
   const char *fail_reason_{""};
 
   storage::StreamHandle handle_{};
+  storage::FileStat stat_{};
   uint8_t *in_buf_{nullptr};
   size_t in_cap_{0};
   size_t in_len_{0};

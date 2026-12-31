@@ -24,7 +24,6 @@
 namespace esphome::runtime_language {
 
 static const char *const TAG = "runtime_language";
-static constexpr size_t READ_CHUNK = 32 * 1024;
 static constexpr size_t TEMPLATE_CHUNK = 16 * 1024;
 static const char *const LANGUAGE_SUFFIX = ".yaml";
 static const char *const COMMAND_LOAD = "language_load";
@@ -183,7 +182,7 @@ void RuntimeLanguage::setup() {
 bool RuntimeLanguage::teardown() {
   if (!package_stopping)
     return true;
-  if (this->kv_busy_)
+  if (this->kv_busy_ || this->file_jobs_ != 0)
     return false;
   if (this->rtl_switch_ != nullptr)
     this->rtl_switch_(false);
@@ -317,8 +316,8 @@ bool RuntimeLanguage::wait_kept_(const char *what) {
   return true;
 }
 
-bool RuntimeLanguage::request_(const char *what) {
-  return strchr(what, '/') != nullptr ? this->load_now_(what) : this->load_name_now_(what);
+bool RuntimeLanguage::request_(const char *what, bool lost) {
+  return strchr(what, '/') != nullptr ? this->load_now_(what) : this->load_name_now_(what, lost);
 }
 
 bool RuntimeLanguage::kept_read_() {
@@ -436,7 +435,7 @@ void RuntimeLanguage::kept_lost_() {
   this->kept_clear_();
   char wanted[PATH_MAX_LEN];
   strncpy(wanted, this->names_->loading, PATH_MAX_LEN);
-  if (!this->request_(wanted) && this->names_->error[0] == '\0')
+  if (!this->request_(wanted, true) && this->names_->error[0] == '\0')
     this->fail_("not found");
 }
 
@@ -763,7 +762,7 @@ void RuntimeLanguage::show_() {
   this->saved_finished_();
 }
 
-bool RuntimeLanguage::load_now_(const char *path) {
+bool RuntimeLanguage::load_now_(const char *path, Lookup lookup) {
 #ifdef USE_STORAGE_WORKER
   if (this->names_ == nullptr || this->keys_ == nullptr)
     return false;
@@ -779,6 +778,7 @@ bool RuntimeLanguage::load_now_(const char *path) {
   this->names_->error[0] = '\0';
   this->not_kept_ = false;
   this->crc_ = 0;
+  this->lookup_ = lookup;
   this->origin_ = this->call_ != 0 ? ORIGIN_NEW : ORIGIN_FILE;
   this->busy_ = BUSY_LOAD;
   const char *rel = nullptr;
@@ -811,12 +811,12 @@ void RuntimeLanguage::open_() {
                                  ? storage::global_storage_registry->resolve_path(this->names_->loading, &rel)
                                  : nullptr;
   if (ps == nullptr || storage::global_storage_worker->is_failed()) {
-    this->fail_("no storage for this path");
+    this->open_failed_("no storage for this path");
     return;
   }
   const StorageError err = storage::global_storage_worker->begin_read(ps, rel, &this->handle_, [this](StorageError e) {
     if (e != StorageError::STORAGE_ERROR_OK) {
-      this->fail_(storage::error_to_string(e));
+      this->open_failed_(storage::error_to_string(e));
       return;
     }
     this->defer([this]() { this->read_next_(); });
@@ -837,7 +837,7 @@ void RuntimeLanguage::read_next_() {
     return;
   }
   const StorageError err = storage::global_storage_worker->read_chunk(
-      this->handle_, reinterpret_cast<uint8_t *>(this->buf_ + this->buf_len_), std::min(room, READ_CHUNK), &this->got_,
+      this->handle_, reinterpret_cast<uint8_t *>(this->buf_ + this->buf_len_), room, &this->got_,
       [this](StorageError e) {
         if (e != StorageError::STORAGE_ERROR_OK || this->got_ == 0) {
           this->defer([this, e]() { this->read_done_(e); });
@@ -861,6 +861,11 @@ void RuntimeLanguage::read_done_(StorageError err) {
   const StorageError closed = storage::global_storage_worker->end_read(this->handle_, [this, err](StorageError) {
     if (err == StorageError::STORAGE_ERROR_TRANSFER_TOO_LARGE) {
       this->fail_("file larger than max_file_size");
+      return;
+    }
+    // A network storage names a missing file at the first read only
+    if (err != StorageError::STORAGE_ERROR_OK && this->buf_len_ == 0) {
+      this->open_failed_(storage::error_to_string(err));
       return;
     }
     if (err != StorageError::STORAGE_ERROR_OK) {
@@ -1313,24 +1318,34 @@ void RuntimeLanguage::list_local_() {
   storage::PathStorage *ps = storage::global_storage_registry != nullptr && this->names_->dir[0] != '\0'
                                  ? storage::global_storage_registry->resolve_path(this->names_->dir, &rel)
                                  : nullptr;
-  if (ps != nullptr &&
-      (storage::global_storage_worker == nullptr || !storage::global_storage_worker->has_active_task_io(ps))) {
-    ps->list_dir((rel == nullptr || rel[0] == '\0') ? "/" : rel,
-                 [](const storage::FileStat *entry, void *ctx) -> bool {
-                   auto *self = static_cast<RuntimeLanguage *>(ctx);
-                   const size_t len = strlen(entry->name);
-                   const size_t suffix = strlen(LANGUAGE_SUFFIX);
-                   if (entry->is_dir || len <= suffix || len - suffix >= sizeof(Entry::name) ||
-                       strcasecmp(entry->name + len - suffix, LANGUAGE_SUFFIX) != 0)
-                     return true;
-                   char name[sizeof(Entry::name)];
-                   memcpy(name, entry->name, len - suffix);
-                   name[len - suffix] = '\0';
-                   self->list_add_(name, "");
-                   return true;
-                 },
-                 this);
+  if (ps != nullptr && storage::global_storage_worker != nullptr &&
+      storage::global_storage_worker->async_list_dir(
+          ps, (rel == nullptr || rel[0] == '\0') ? "/" : rel,
+          [](const storage::FileStat *entry, void *ctx) -> bool {
+            auto *self = static_cast<RuntimeLanguage *>(ctx);
+            const size_t len = strlen(entry->name);
+            const size_t suffix = strlen(LANGUAGE_SUFFIX);
+            if (entry->is_dir || len <= suffix || len - suffix >= sizeof(Entry::name) ||
+                strcasecmp(entry->name + len - suffix, LANGUAGE_SUFFIX) != 0)
+              return true;
+            char name[sizeof(Entry::name)];
+            memcpy(name, entry->name, len - suffix);
+            name[len - suffix] = '\0';
+            self->list_add_(name, "");
+            return true;
+          },
+          this,
+          [this](StorageError) {
+            this->file_jobs_--;
+            this->list_kept_();
+          }) == StorageError::STORAGE_ERROR_OK) {
+    this->file_jobs_++;
+    return;
   }
+  this->list_kept_();
+}
+
+void RuntimeLanguage::list_kept_() {
   if (this->names_->kept[0] != '\0') {
     char name[sizeof(Entry::name)];
     name_of(this->names_->kept, name, sizeof(name));
@@ -1345,25 +1360,53 @@ void RuntimeLanguage::list_done_() {
   this->change_callbacks_.call();
 }
 
-bool RuntimeLanguage::load_name_now_(const char *name) {
+bool RuntimeLanguage::load_name_now_(const char *name, bool lost) {
   if (this->names_ == nullptr || this->keys_ == nullptr || name == nullptr || name[0] == '\0' ||
       strlen(name) >= sizeof(Entry::name))
     return false;
   if (this->wait_kept_(name))
     return true;
-  if (this->names_->dir[0] != '\0') {
-    char path[PATH_MAX_LEN];
-    if (snprintf(path, sizeof(path), "%s/%s%s", this->names_->dir, name, LANGUAGE_SUFFIX) <
-        static_cast<int>(sizeof(path))) {
-      const char *rel = nullptr;
-      storage::PathStorage *ps = storage::global_storage_registry != nullptr
-                                     ? storage::global_storage_registry->resolve_path(path, &rel)
-                                     : nullptr;
-      storage::FileStat st{};
-      if (ps != nullptr && ps->stat(rel, &st) == StorageError::STORAGE_ERROR_OK && !st.is_dir)
-        return this->load_now_(path);
-    }
+  if (this->is_busy()) {
+    strncpy(this->names_->error, "busy", sizeof(this->names_->error));
+    this->change_callbacks_.call();
+    return false;
   }
+  if (this->names_->dir[0] != '\0' &&
+      snprintf(this->names_->target, sizeof(this->names_->target), "%s/%s%s", this->names_->dir, name,
+               LANGUAGE_SUFFIX) < static_cast<int>(sizeof(this->names_->target))) {
+    const char *rel = nullptr;
+    storage::PathStorage *ps = storage::global_storage_registry != nullptr
+                                   ? storage::global_storage_registry->resolve_path(this->names_->target, &rel)
+                                   : nullptr;
+    if (ps != nullptr && storage::global_storage_worker != nullptr)
+      return this->load_now_(this->names_->target, lost ? LOOKUP_LOST : LOOKUP_NAME);
+  }
+  return this->load_elsewhere_(name);
+}
+
+void RuntimeLanguage::open_failed_(const char *why) {
+  if (this->lookup_ == LOOKUP_NONE) {
+    this->fail_(why);
+    return;
+  }
+  const bool lost = this->lookup_ == LOOKUP_LOST;
+  this->lookup_ = LOOKUP_NONE;
+  heap_caps_free(this->buf_);
+  this->buf_ = nullptr;
+  this->busy_ = BUSY_NONE;
+  char name[sizeof(Entry::name)];
+  name_of(this->names_->loading, name, sizeof(name));
+  if (this->load_elsewhere_(name) || this->is_busy())
+    return;
+  if (lost && this->names_->error[0] == '\0') {
+    this->fail_("not found");
+    return;
+  }
+  this->answer_(false, this->names_->error[0] != '\0' ? this->names_->error : "failed");
+  this->saved_finished_();
+}
+
+bool RuntimeLanguage::load_elsewhere_(const char *name) {
   char kept[sizeof(Entry::name)];
   name_of(this->names_->kept, kept, sizeof(kept));
   if (strcmp(kept, name) == 0)

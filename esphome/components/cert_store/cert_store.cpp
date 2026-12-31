@@ -458,25 +458,11 @@ void CertStore::finish_(StorageError err) {
 bool CertStore::grow_(size_t need) {
   if (need <= this->buf_cap_)
     return true;
-  size_t cap = this->buf_cap_ == 0 ? READ_CHUNK + 1 : this->buf_cap_;
-  while (cap < need)
-    cap *= 2;
-  if (cap > MAX_BYTES + 1)
-    cap = MAX_BYTES + 1;
-  if (cap < need) {
-    ESP_LOGE(TAG, "Certificate over %u bytes", static_cast<unsigned>(MAX_BYTES));
+  this->release_buffer_();
+  this->buf_ = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(need);
+  if (this->buf_ == nullptr)
     return false;
-  }
-  RAMAllocator<uint8_t> alloc(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
-  uint8_t *bigger = alloc.allocate(cap);
-  if (bigger == nullptr)
-    return false;
-  if (this->buf_ != nullptr) {
-    std::memcpy(bigger, this->buf_, this->buf_off_);
-    alloc.deallocate(this->buf_, this->buf_cap_);
-  }
-  this->buf_ = bigger;
-  this->buf_cap_ = cap;
+  this->buf_cap_ = need;
   return true;
 }
 
@@ -507,9 +493,28 @@ bool CertStore::read_path_(const char *path) {
   this->buf_off_ = 0;
   this->last_read_ = 0;
   this->stream_open_ = false;
-  return storage::global_storage_worker->begin_read(ps, rel, &this->stream_, [this](StorageError e) {
-           this->on_open_(e);
+  this->stat_ = {};
+  const std::string name = rel;
+  return storage::global_storage_worker->async_stat(ps, name.c_str(), &this->stat_, [this, ps, name](StorageError e) {
+           this->on_stat_(ps, name, e);
          }) == StorageError::STORAGE_ERROR_OK;
+}
+
+void CertStore::on_stat_(storage::PathStorage *ps, const std::string &name, StorageError err) {
+  if (err != StorageError::STORAGE_ERROR_OK || this->stat_.is_dir) {
+    this->read_failed_(err != StorageError::STORAGE_ERROR_OK ? err : StorageError::STORAGE_ERROR_NOT_FOUND);
+    return;
+  }
+  if (this->stat_.size > MAX_BYTES)
+    ESP_LOGE(TAG, "Certificate over %u bytes", static_cast<unsigned>(MAX_BYTES));
+  if (this->stat_.size > MAX_BYTES || !this->grow_(static_cast<size_t>(this->stat_.size) + 1)) {
+    this->finish_(StorageError::STORAGE_ERROR_NO_SPACE);
+    return;
+  }
+  const StorageError e = storage::global_storage_worker->begin_read(
+      ps, name.c_str(), &this->stream_, [this](StorageError oe) { this->on_open_(oe); });
+  if (e != StorageError::STORAGE_ERROR_OK)
+    this->read_failed_(e);
 }
 
 void CertStore::on_open_(StorageError err) {
@@ -522,14 +527,10 @@ void CertStore::on_open_(StorageError err) {
 }
 
 void CertStore::issue_read_() {
-  if (!this->grow_(this->buf_off_ + READ_CHUNK + 1)) {
-    this->finish_(StorageError::STORAGE_ERROR_NO_SPACE);
-    return;
-  }
   this->last_read_ = 0;
   const StorageError e = storage::global_storage_worker->read_chunk(
-      this->stream_, this->buf_ + this->buf_off_, READ_CHUNK, &this->last_read_,
-      [this](StorageError re) { this->on_read_(re); });
+      this->stream_, this->buf_ + this->buf_off_, static_cast<size_t>(this->stat_.size) - this->buf_off_,
+      &this->last_read_, [this](StorageError re) { this->on_read_(re); });
   if (e != StorageError::STORAGE_ERROR_OK)
     this->finish_(e);
 }
@@ -542,7 +543,8 @@ void CertStore::on_read_(StorageError err) {
     return;
   }
   this->buf_off_ += this->last_read_;
-  if (this->last_read_ != 0) {
+  // A network storage may give less than asked for
+  if (this->last_read_ != 0 && this->buf_off_ < this->stat_.size) {
     this->issue_read_();
     return;
   }

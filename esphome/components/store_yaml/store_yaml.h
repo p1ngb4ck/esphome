@@ -7,6 +7,8 @@
 #include "esphome/core/hal.h"
 
 #ifdef USE_STORE_YAML_EXPORT
+#include <functional>
+
 namespace esphome::storage {
 class PathStorage;
 }  // namespace esphome::storage
@@ -44,15 +46,20 @@ class StoreYamlComponent : public Component {
   /// raw=true writes the zstd-compressed EHY1 envelope as a single file at
   /// `path`; raw=false decompresses on-device and recreates the original file
   /// tree (entry yaml + includes/packages) below the directory `path`.
-  /// Runs synchronously in the caller's context — this is a deliberate,
-  /// user-triggered one-shot (configs are small; think tens of milliseconds).
-  bool export_to_storage(const char *path, bool raw);
+  using ExportCallback = std::function<void(bool)>;
+  // False: refused, no callback; else on_done comes once, all files closed
+  bool export_to_storage(const char *path, bool raw, ExportCallback &&on_done = nullptr);
   bool export_blob_to_storage(const uint8_t *data, size_t size, size_t uncompressed_size, const char *path,
-                              bool raw);
+                              bool raw, ExportCallback &&on_done = nullptr);
 
  protected:
-  bool write_file_(storage::PathStorage *ps, const char *rel_path, const uint8_t *data, size_t len);
-  bool ensure_parent_dirs_(storage::PathStorage *ps, const char *rel_file_path);
+  struct Export;
+  void export_file_();
+  void export_dirs_();
+  void export_write_();
+  void export_close_();
+  void export_end_(bool ok);
+  Export *export_{nullptr};
 
  public:
 #endif  // USE_STORE_YAML_EXPORT

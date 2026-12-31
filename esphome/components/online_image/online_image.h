@@ -12,8 +12,8 @@
 #include "esphome/components/http_request/http_request.h"
 #endif
 
-#ifdef USE_STORAGE
-#include "esphome/components/storage/storage.h"
+#ifdef USE_STORAGE_WORKER
+#include "esphome/components/storage/storage_worker.h"
 #endif
 
 namespace esphome::online_image {
@@ -70,6 +70,20 @@ class OnlineImage final : public PollingComponent,
       this->update();
   }
   void loop() override;
+  /// True from update() until the image is shown or failed
+  bool is_loading() const {
+#ifdef USE_STORAGE_WORKER
+    if (this->storage_ != nullptr || (this->storage_queued_ && (!this->storage_waiting_ || this->storage_again_)))
+      return true;
+#endif
+    return this->is_decoding();
+  }
+#ifdef USE_STORAGE_WORKER
+  bool teardown() override {
+    this->end_connection_();
+    return !this->storage_queued_ || !package_stopping;
+  }
+#endif
 
   /** Set the URL to download the image from. */
   void set_url(const std::string &url) {
@@ -125,16 +139,31 @@ class OnlineImage final : public PollingComponent,
 #ifdef USE_ONLINE_IMAGE_HTTP
   std::shared_ptr<http_request::HttpContainer> downloader_{nullptr};
 #endif
-#ifdef USE_STORAGE
-  /// Local storage source (bare path or file:// alias) — FILESYSTEM storages stream via handle,
-  /// NETWORK (NFS) via stateless read_chunk with a self-tracked offset (same pattern as audio).
-  bool start_storage_read_();
+#ifdef USE_STORAGE_WORKER
+  // One image reads at a time, the others wait in this list
+  static OnlineImage *storage_head_;
+  static bool storage_starting_;
+  static void storage_next_();
+  void storage_start_();
+  void storage_begin_(const std::string &name);
   void storage_loop_();
+  bool storage_full_(storage::StorageError err);
+  bool storage_returned_();
+  void storage_close_();
+  void storage_leave_();
+  OnlineImage *storage_after_{nullptr};
   storage::PathStorage *storage_{nullptr};
-  storage::FileHandle *storage_handle_{nullptr};  // FILESYSTEM only
-  std::string storage_path_;                      // NETWORK only (owned copy)
+  storage::StreamHandle storage_stream_{};
   uint64_t storage_offset_{0};
   uint64_t storage_size_{0};
+  size_t storage_got_{0};
+  bool storage_queued_{false};
+  bool storage_waiting_{false};
+  bool storage_stream_open_{false};
+  bool storage_again_{false};
+  bool storage_release_{false};
+  // Begins in the next pass: another start under way, or no free worker slot
+  bool storage_later_{false};
 #endif
   DownloadBuffer download_buffer_;
   DownloadSource source_{download_buffer_};

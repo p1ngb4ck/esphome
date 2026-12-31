@@ -19,11 +19,6 @@ static const char *const TAG = "web_file_browser";
 // hand shows up without a reboot.
 static constexpr uint32_t RETRY_INTERVAL_MS = 2000;
 
-// Bytes requested per worker read_chunk() call. The stream API imposes no ceiling; this is only
-// how much of one asset moves per round trip through the worker.
-static constexpr size_t READ_CHUNK = 4096;
-
-
 void FileExplorerAssets::setup() {
   if (this->web_server_ != nullptr && this->tab_.id != nullptr)
     this->web_server_->add_tab(&this->tab_);
@@ -144,10 +139,10 @@ void FileExplorerAssets::start_load_(size_t index) {
   if (ps == nullptr)
     return;  // not mounted yet -- loop() comes back
 
-  // No stat and no direct read: the file is pulled in entirely through the worker's async stream
-  // API (begin_read/read_chunk/end_read). The worker runs it on its task for task-safe media and
-  // loop-sliced otherwise, serialized against everything else on the storage, and continues until
-  // read_chunk() reports EOF -- into an EXTERNAL (PSRAM) buffer that grows as chunks arrive.
+  auto *stat = RAMAllocator<storage::FileStat>().allocate(1);
+  if (stat == nullptr)
+    return;
+  *stat = storage::FileStat{};
   this->loading_ = index;
   this->pending_buf_ = nullptr;
   this->pending_len_ = 0;
@@ -155,8 +150,38 @@ void FileExplorerAssets::start_load_(size_t index) {
   this->last_read_ = 0;
   this->stream_open_ = false;
 
+  const std::string name = rel;
+  storage::StorageError err = storage::global_storage_worker->async_stat(
+      ps, name.c_str(), stat, [this, ps, name, stat](storage::StorageError e) {
+        const size_t size = static_cast<size_t>(stat->size);
+        if (e == storage::StorageError::STORAGE_ERROR_OK && stat->is_dir)
+          e = storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
+        RAMAllocator<storage::FileStat>().deallocate(stat, 1);
+        if (e != storage::StorageError::STORAGE_ERROR_OK) {
+          this->abandon_load_("not readable", e);
+          return;
+        }
+        this->open_(ps, name, size);
+      });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    RAMAllocator<storage::FileStat>().deallocate(stat, 1);
+    this->abandon_load_("stat rejected", err);
+  }
+}
+
+void FileExplorerAssets::open_(storage::PathStorage *ps, const std::string &name, size_t size) {
+  this->pending_buf_ = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(size != 0 ? size : 1);
+  if (this->pending_buf_ == nullptr) {
+    if (!this->warned_pending_) {
+      ESP_LOGE(TAG, "no PSRAM for '%s' (%u bytes)", this->assets_[this->loading_].url, (unsigned) size);
+      this->warned_pending_ = true;
+    }
+    this->abandon_load_("no psram", storage::StorageError::STORAGE_ERROR_READ_ERROR);
+    return;
+  }
+  this->pending_len_ = size;
   storage::StorageError err = storage::global_storage_worker->begin_read(
-      ps, rel, &this->stream_, [this](storage::StorageError e) { this->on_open_(e); });
+      ps, name.c_str(), &this->stream_, [this](storage::StorageError e) { this->on_open_(e); });
   if (err != storage::StorageError::STORAGE_ERROR_OK)
     this->abandon_load_("open rejected", err);
 }
@@ -167,36 +192,21 @@ void FileExplorerAssets::on_open_(storage::StorageError err) {
     return;
   }
   this->stream_open_ = true;
-  this->issue_read_();  // issues the first chunk
+  this->issue_read_();
 }
 
 void FileExplorerAssets::issue_read_() {
-  // Grow the PSRAM buffer (doubling) so it can hold one more chunk, then ask the worker for it.
-  if (this->pending_len_ < this->pending_off_ + READ_CHUNK) {
-    size_t cap = this->pending_len_ == 0 ? READ_CHUNK : this->pending_len_;
-    while (cap < this->pending_off_ + READ_CHUNK)
-      cap *= 2;
-    RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
-    uint8_t *bigger = allocator.allocate(cap);
-    if (bigger == nullptr) {
-      if (!this->warned_pending_) {
-        ESP_LOGE(TAG, "no PSRAM for '%s' (%u bytes)", this->assets_[this->loading_].url, (unsigned) cap);
-        this->warned_pending_ = true;
-      }
-      this->abandon_load_("no psram", storage::StorageError::STORAGE_ERROR_READ_ERROR);
-      return;
-    }
-    if (this->pending_buf_ != nullptr) {
-      std::memcpy(bigger, this->pending_buf_, this->pending_off_);
-      allocator.deallocate(this->pending_buf_, this->pending_len_);
-    }
-    this->pending_buf_ = bigger;
-    this->pending_len_ = cap;
+  if (this->pending_off_ == this->pending_len_) {
+    storage::StorageError e = storage::global_storage_worker->end_read(
+        this->stream_, [this](storage::StorageError ce) { this->on_closed_(ce); });
+    if (e != storage::StorageError::STORAGE_ERROR_OK)
+      this->abandon_load_("close rejected", e);
+    return;
   }
   this->last_read_ = 0;
   storage::StorageError e = storage::global_storage_worker->read_chunk(
-      this->stream_, this->pending_buf_ + this->pending_off_, READ_CHUNK, &this->last_read_,
-      [this](storage::StorageError re) { this->on_read_(re); });
+      this->stream_, this->pending_buf_ + this->pending_off_, this->pending_len_ - this->pending_off_,
+      &this->last_read_, [this](storage::StorageError re) { this->on_read_(re); });
   if (e != storage::StorageError::STORAGE_ERROR_OK)
     this->abandon_load_("read rejected", e);
 }
@@ -209,15 +219,9 @@ void FileExplorerAssets::on_read_(storage::StorageError err) {
     return;
   }
   this->pending_off_ += this->last_read_;
-  if (this->last_read_ == 0) {
-    // read_chunk() reported EOF -- the whole file is in the buffer now. Close and publish it.
-    storage::StorageError e = storage::global_storage_worker->end_read(
-        this->stream_, [this](storage::StorageError ce) { this->on_closed_(ce); });
-    if (e != storage::StorageError::STORAGE_ERROR_OK)
-      this->abandon_load_("close rejected", e);
-    return;
-  }
-  this->issue_read_();  // next chunk
+  if (this->last_read_ == 0)
+    this->pending_len_ = this->pending_off_;
+  this->issue_read_();
 }
 
 void FileExplorerAssets::on_closed_(storage::StorageError err) {

@@ -97,7 +97,6 @@ static const char *const BOUNDARY = "p4panelMessengerBoundary7d3a";
 static constexpr size_t READ_CHUNK = 1024;
 static constexpr size_t SMALL_RESPONSE = 4096;
 static constexpr size_t BODY_OVERHEAD = 2048;
-static constexpr size_t UPLOAD_READ_CHUNK = 65536;
 static constexpr uint32_t REQUEST_TIMEOUT_MS = 30000;
 static constexpr uint32_t UPLOAD_TIMEOUT_MS = 120000;
 static constexpr uint32_t IO_WAIT_MS = 30000;
@@ -1415,18 +1414,8 @@ bool Messenger::send_file(Channel channel, int64_t chat_id, const std::string &p
     return false;
   const char *rel = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry->resolve_path(path.c_str(), &rel);
-  if (ps == nullptr || rel == nullptr || storage::global_storage_worker->has_active_task_io(ps)) {
+  if (ps == nullptr || rel == nullptr) {
     ESP_LOGW(TAG, "'%s' is not available now", path.c_str());
-    return false;
-  }
-  storage::FileStat st{};
-  if (ps->stat(rel, &st) != storage::StorageError::STORAGE_ERROR_OK || st.is_dir || st.size == 0) {
-    ESP_LOGW(TAG, "'%s' is not a file", path.c_str());
-    return false;
-  }
-  if (st.size > this->max_upload_) {
-    ESP_LOGW(TAG, "'%s' is larger than the upload limit (%u B)", path.c_str(),
-             static_cast<unsigned>(this->max_upload_));
     return false;
   }
   Job *job = new_job_(JobKind::FILE);
@@ -1440,39 +1429,64 @@ bool Messenger::send_file(Channel channel, int64_t chat_id, const std::string &p
   copy_str(job->path, sizeof(job->path), path.c_str());
   const char *slash = strrchr(job->path, '/');
   copy_str(job->name, sizeof(job->name), slash != nullptr ? slash + 1 : job->path);
-  if (!this->begin_body_(job, static_cast<size_t>(st.size))) {
-    free_job_(job);
-    return false;
-  }
-  this->upload_offset_ = job->body.size();
-  this->upload_size_ = static_cast<size_t>(st.size);
-  this->upload_got_ = 0;
-  job->body.resize(this->upload_offset_ + this->upload_size_);
   this->upload_job_ = job;
-  const storage::StorageError err =
-      storage::global_storage_worker->begin_read(ps, rel, &this->upload_stream_, [this](storage::StorageError e) {
-        if (e != storage::StorageError::STORAGE_ERROR_OK) {
-          this->finish_upload_read_(false, storage::error_to_string(e));
-          return;
-        }
-        this->read_upload_step_();
-      });
-  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+  const std::string name = rel;
+  if (storage::global_storage_worker->async_stat(ps, name.c_str(), &job->stat,
+                                                 [this, ps, name](storage::StorageError e) {
+                                                   this->begin_upload_read_(ps, name, e);
+                                                 }) != storage::StorageError::STORAGE_ERROR_OK) {
     this->upload_job_ = nullptr;
     free_job_(job);
     return false;
   }
-  this->upload_stream_open_ = true;
   return true;
 }
 
-void Messenger::read_upload_step_() {
+void Messenger::begin_upload_read_(storage::PathStorage *ps, const std::string &name, storage::StorageError found) {
+  Job *job = this->upload_job_;
+  const uint64_t size = job->stat.size;
+  if (this->stopping_.load()) {
+    this->finish_upload_read_(false, "stopped");
+    return;
+  }
+  if (found != storage::StorageError::STORAGE_ERROR_OK || job->stat.is_dir || size == 0) {
+    this->finish_upload_read_(false, "not a file");
+    return;
+  }
+  if (size > this->max_upload_) {
+    this->finish_upload_read_(false, "larger than the upload limit");
+    return;
+  }
+  if (!this->begin_body_(job, static_cast<size_t>(size))) {
+    this->finish_upload_read_(false, "no PSRAM");
+    return;
+  }
+  this->upload_offset_ = job->body.size();
+  this->upload_size_ = static_cast<size_t>(size);
+  this->upload_got_ = 0;
+  job->body.resize(this->upload_offset_ + this->upload_size_);
+  const storage::StorageError err = storage::global_storage_worker->begin_read(
+      ps, name.c_str(), &this->upload_stream_, [this](storage::StorageError e) {
+        if (e != storage::StorageError::STORAGE_ERROR_OK) {
+          this->finish_upload_read_(false, storage::error_to_string(e));
+          return;
+        }
+        this->read_upload_();
+      });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    this->finish_upload_read_(false, storage::error_to_string(err));
+    return;
+  }
+  this->upload_stream_open_ = true;
+}
+
+void Messenger::read_upload_() {
   if (this->stopping_.load()) {
     this->finish_upload_read_(false, "stopped");
     return;
   }
   Job *job = this->upload_job_;
-  const size_t want = std::min(UPLOAD_READ_CHUNK, this->upload_size_ - this->upload_got_);
+  const size_t want = this->upload_size_ - this->upload_got_;
   if (want == 0) {
     this->finish_upload_read_(true, nullptr);
     return;
@@ -1489,8 +1503,9 @@ void Messenger::read_upload_step_() {
           this->finish_upload_read_(false, "file shorter than its size");
           return;
         }
+        // A network storage may give less than asked for
         this->upload_got_ += this->upload_read_;
-        this->read_upload_step_();
+        this->read_upload_();
       });
   if (err != storage::StorageError::STORAGE_ERROR_OK)
     this->finish_upload_read_(false, storage::error_to_string(err));
@@ -1531,6 +1546,24 @@ bool Messenger::download_file(Channel channel, const std::string &file_ref, cons
 }
 
 bool Messenger::storage_io_(IoOp op, const uint8_t *data, size_t len, const char *path, std::string *error) {
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+  if (op == IoOp::WRITE) {
+    constexpr auto pending = static_cast<storage::StorageError>(UINT8_MAX);
+    storage::StorageError err = pending;
+    ulTaskNotifyTake(pdTRUE, 0);
+    if (storage::global_storage_worker->write_chunk_direct(this->download_stream_, data, len, &err,
+                                                           xTaskGetCurrentTaskHandle()) ==
+        storage::StorageError::STORAGE_ERROR_OK) {
+      // A late answer to an earlier call may wake this task too
+      do {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      } while (err == pending);
+      if (err != storage::StorageError::STORAGE_ERROR_OK)
+        *error = storage::error_to_string(err);
+      return err == storage::StorageError::STORAGE_ERROR_OK;
+    }
+  }
+#endif
   this->io_op_ = op;
   this->io_data_ = data;
   this->io_len_ = len;
@@ -1539,7 +1572,7 @@ bool Messenger::storage_io_(IoOp op, const uint8_t *data, size_t len, const char
   this->io_abandoned_.store(false, std::memory_order_release);
   ulTaskNotifyTake(pdTRUE, 0);
   post_to_loop(this, 0, [this]() { this->run_io_(); });
-  if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IO_WAIT_MS)) == 0) {
+  if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IO_WAIT_MS) * (1 + len / DOWNLOAD_CHUNK)) == 0) {
     this->io_abandoned_.store(true, std::memory_order_release);
     *error = "storage did not answer";
     return false;
@@ -1562,30 +1595,46 @@ void Messenger::io_done_(storage::StorageError err) {
 
 void Messenger::run_io_() {
   this->io_pending_ = true;
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
   if (this->io_op_ == IoOp::OPEN) {
-    const char *rel = nullptr;
-    storage::PathStorage *ps = storage::global_storage_registry == nullptr
-                                   ? nullptr
-                                   : storage::global_storage_registry->resolve_path(this->io_path_, &rel);
-    if (ps == nullptr || rel == nullptr || storage::global_storage_worker == nullptr) {
-      this->io_done_(storage::StorageError::STORAGE_ERROR_NOT_FOUND);
-      return;
-    }
-    const char *slash = strrchr(rel, '/');
-    if (slash != nullptr && slash != rel && !storage::global_storage_worker->has_active_task_io(ps)) {
-      const std::string parent(rel, slash - rel);
-      ps->mkdir(parent.c_str());
-    }
-    err = storage::global_storage_worker->begin_write(ps, rel, &this->download_stream_,
-                                                      [this](storage::StorageError e) { this->io_done_(e); });
-  } else if (this->io_op_ == IoOp::WRITE) {
+    this->open_io_(this->io_path_, true);
+    return;
+  }
+  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
+  if (this->io_op_ == IoOp::WRITE) {
     err = storage::global_storage_worker->write_chunk(this->download_stream_, this->io_data_, this->io_len_,
                                                       [this](storage::StorageError e) { this->io_done_(e); });
   } else {
     err = storage::global_storage_worker->end_write(this->download_stream_,
                                                     [this](storage::StorageError e) { this->io_done_(e); });
   }
+  if (err != storage::StorageError::STORAGE_ERROR_OK)
+    this->io_done_(err);
+}
+
+void Messenger::open_io_(const std::string &path, bool make_folder) {
+  const char *rel = nullptr;
+  storage::PathStorage *ps = storage::global_storage_registry == nullptr
+                                 ? nullptr
+                                 : storage::global_storage_registry->resolve_path(path.c_str(), &rel);
+  if (ps == nullptr || rel == nullptr || storage::global_storage_worker == nullptr) {
+    this->io_done_(storage::StorageError::STORAGE_ERROR_NOT_FOUND);
+    return;
+  }
+  const char *slash = strrchr(rel, '/');
+  if (make_folder && slash != nullptr && slash != rel) {
+    const std::string parent(rel, slash - rel);
+    // A folder that is there already answers with an error, the open decides
+    if (storage::global_storage_worker->async_mkdir(ps, parent.c_str(), [this, path](storage::StorageError e) {
+          if (this->io_abandoned_.load(std::memory_order_acquire)) {
+            this->io_done_(e);
+          } else {
+            this->open_io_(path, false);
+          }
+        }) == storage::StorageError::STORAGE_ERROR_OK)
+      return;
+  }
+  const storage::StorageError err = storage::global_storage_worker->begin_write(
+      ps, rel, &this->download_stream_, [this](storage::StorageError e) { this->io_done_(e); });
   if (err != storage::StorageError::STORAGE_ERROR_OK)
     this->io_done_(err);
 }
@@ -1739,8 +1788,8 @@ void Messenger::save_sent_(Job *job) {
   std::string error;
   bool ok = this->storage_io_(IoOp::OPEN, nullptr, 0, path, &error);
   const bool opened = ok;
-  for (size_t at = 0; ok && at < len; at += DOWNLOAD_CHUNK)
-    ok = this->storage_io_(IoOp::WRITE, data + at, std::min(DOWNLOAD_CHUNK, len - at), nullptr, &error);
+  if (ok)
+    ok = this->storage_io_(IoOp::WRITE, data, len, nullptr, &error);
   if (opened && !this->io_abandoned_.load(std::memory_order_acquire)) {
     std::string close_error;
     this->storage_io_(IoOp::CLOSE, nullptr, 0, nullptr, &close_error);
@@ -1941,8 +1990,8 @@ bool Messenger::run_account_download_(Job *job, std::string *error) {
   while (ok) {
     size_t got = 0;
     ok = this->account_.download_part(file, offset, part, TelegramAccount::DOWNLOAD_PART, &got, error);
-    for (size_t at = 0; ok && at < got; at += DOWNLOAD_CHUNK)
-      ok = this->storage_io_(IoOp::WRITE, part + at, std::min(DOWNLOAD_CHUNK, got - at), nullptr, error);
+    if (ok && got != 0)
+      ok = this->storage_io_(IoOp::WRITE, part, got, nullptr, error);
     if (!ok || got < TelegramAccount::DOWNLOAD_PART)
       break;
     offset += static_cast<int64_t>(got);
@@ -1973,8 +2022,8 @@ bool Messenger::run_spool_(Job *job, std::string *error) {
   const size_t len = job->body.size();
   bool ok = this->storage_io_(IoOp::OPEN, nullptr, 0, job->path, error);
   const bool opened = ok;
-  for (size_t at = 0; ok && at < len; at += DOWNLOAD_CHUNK)
-    ok = this->storage_io_(IoOp::WRITE, data + at, std::min(DOWNLOAD_CHUNK, len - at), nullptr, error);
+  if (ok && len != 0)
+    ok = this->storage_io_(IoOp::WRITE, data, len, nullptr, error);
   if (opened && !this->io_abandoned_.load(std::memory_order_acquire)) {
     std::string close_error;
     if (!this->storage_io_(IoOp::CLOSE, nullptr, 0, nullptr, &close_error) && ok) {

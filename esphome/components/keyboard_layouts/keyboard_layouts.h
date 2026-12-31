@@ -176,6 +176,8 @@ class KeyboardLayouts : public Component {
     const hid::KeyboardLayout *own;
   };
   void keyboard_list_local_(bool build);
+  static bool keyboard_list_entry_(const storage::FileStat *entry, void *ctx);
+  void keyboard_list_merge_(bool build);
   void keyboard_listed_();
   void keyboard_resolve_();
   void attach_input_(size_t position);
@@ -188,6 +190,7 @@ class KeyboardLayouts : public Component {
   void keyboard_fetch_();
   bool keyboard_loaded_(size_t len);
   void keyboard_keep_(size_t len);
+  void keyboard_keep_open_();
   void keyboard_write_();
   void keyboard_done_(bool ok);
   void keyboard_save_();
@@ -232,6 +235,9 @@ class KeyboardLayouts : public Component {
   bool kbd_listed_{false};
   bool kbd_list_remote_{false};
   bool kbd_list_busy_{false};
+  bool kbd_list_again_{false};
+  char *kbd_names_{nullptr};
+  size_t kbd_names_len_{0};
   KbdSlot kbd_slots_[KBD_SLOTS]{};
   KbdAssignTable *kbd_assign_{nullptr};
   ESPPreferenceObject kbd_pref_;
@@ -240,6 +246,7 @@ class KeyboardLayouts : public Component {
   void keyboard_table_read_();
   void keyboard_table_loaded_();
   void keyboard_table_write_();
+  void keyboard_table_open_();
   void keyboard_table_failed_(const char *what, storage::StorageError err);
   KbdAssignTable *kbd_assign_copy_{nullptr};
   storage::StreamHandle kbd_table_handle_{};

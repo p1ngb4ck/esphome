@@ -58,6 +58,19 @@ bool OnlineImage::validate_url_(const std::string &url) {
 }
 
 void OnlineImage::update() {
+#ifdef USE_STORAGE_WORKER
+  if (this->storage_ != nullptr) {
+    ESP_LOGW(TAG, "Image already being updated.");
+    return;
+  }
+  if (this->storage_queued_) {
+    if (this->storage_waiting_) {
+      this->storage_again_ = true;
+      return;
+    }
+    this->storage_leave_();
+  }
+#endif
   if (this->is_decoding()) {
     ESP_LOGW(TAG, "Image already being updated.");
     return;
@@ -80,41 +93,19 @@ void OnlineImage::update() {
 
 #ifdef USE_STORAGE
   if (!this->url_.starts_with("http://") && !this->url_.starts_with("https://")) {
-    if (!this->start_storage_read_()) {
-      this->end_connection_();
-      this->download_error_callback_.call();
-      return;
-    }
-    runtime_image::ImageFormat format = this->get_format();
-    if (format == runtime_image::AUTO) {
-      const size_t dot = this->url_.rfind('.');
-      const char *ext = dot == std::string::npos ? "" : this->url_.c_str() + dot;
-      if (strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0) {
-        format = runtime_image::JPEG;
-      } else if (strcasecmp(ext, ".png") == 0) {
-        format = runtime_image::PNG;
-      } else if (strcasecmp(ext, ".bmp") == 0) {
-        format = runtime_image::BMP;
-      } else if (strcasecmp(ext, ".qoi") == 0) {
-        format = runtime_image::QOI;
-      }
-    }
-    if (!this->begin_decode(this->storage_size_, format)) {
-      ESP_LOGE(TAG, "Failed to initialize decoder for format %d", format);
-      this->end_connection_();
-      this->download_error_callback_.call();
-      return;
-    }
-    // JPEG requires the complete image in the buffer before decoding — same rule as http
-    if (format == runtime_image::JPEG && this->storage_size_ > this->download_buffer_.size() &&
-        this->download_buffer_.resize(this->storage_size_) == 0) {
-      this->end_connection_();
-      this->download_error_callback_.call();
-      return;
-    }
-    ESP_LOGI(TAG, "Reading image from storage (Size: %llu)", (unsigned long long) this->storage_size_);
-    this->start_time_ = millis();
+#ifdef USE_STORAGE_WORKER
+    OnlineImage **last = &storage_head_;
+    while (*last != nullptr)
+      last = &(*last)->storage_after_;
+    *last = this;
+    this->storage_queued_ = true;
+    this->storage_later_ = storage_starting_;
     this->enable_loop();
+    storage_next_();
+#else
+    ESP_LOGE(TAG, "'%s' does not resolve to a mounted storage", this->url_.c_str());
+    this->fail_download_();
+#endif
     return;
   }
 #endif
@@ -222,18 +213,17 @@ void OnlineImage::update() {
 }
 
 void OnlineImage::loop() {
+#ifdef USE_STORAGE_WORKER
+  if (this->storage_queued_) {
+    this->storage_loop_();
+    return;
+  }
+#endif
   if (!this->is_decoding()) {
     // Not decoding at the moment => nothing to do.
     this->disable_loop();
     return;
   }
-
-#ifdef USE_STORAGE
-  if (this->storage_ != nullptr) {
-    this->storage_loop_();
-    return;
-  }
-#endif
 
 #ifdef USE_ONLINE_IMAGE_HTTP
   if (!this->downloader_) {
@@ -496,16 +486,14 @@ void OnlineImage::end_connection_() {
   if (this->is_decoding()) {
     this->abort_decode();
   }
-#ifdef USE_STORAGE
-  if (this->storage_ != nullptr) {
-    if (this->storage_handle_ != nullptr) {
-      static_cast<storage::FilesystemStorage *>(this->storage_)->close(this->storage_handle_);
-      this->storage_handle_ = nullptr;
-    }
+#ifdef USE_STORAGE_WORKER
+  if (this->storage_queued_) {
     this->storage_ = nullptr;
-    this->storage_path_.clear();
     this->storage_offset_ = 0;
     this->storage_size_ = 0;
+    this->storage_again_ = false;
+    if (!this->storage_waiting_)
+      this->storage_close_();
   }
 #endif
 #ifdef USE_ONLINE_IMAGE_HTTP
@@ -527,90 +515,189 @@ void OnlineImage::release() {
 
   // End any active connection
   this->end_connection_();
-  this->download_buffer_.release();
+#ifdef USE_STORAGE_WORKER
+  // A read under way still writes into the buffer
+  this->storage_release_ = this->storage_queued_;
+  if (!this->storage_queued_)
+#endif
+    this->download_buffer_.release();
 
   // Call parent's release to free the image buffer
   RuntimeImage::release();
 }
 
-#ifdef USE_STORAGE
-bool OnlineImage::start_storage_read_() {
+#ifdef USE_STORAGE_WORKER
+OnlineImage *OnlineImage::storage_head_{nullptr};
+bool OnlineImage::storage_starting_{false};
+
+void OnlineImage::storage_next_() {
+  if (storage_starting_)
+    return;
+  storage_starting_ = true;
+  while (storage_head_ != nullptr && storage_head_->storage_ == nullptr && !storage_head_->storage_waiting_ &&
+         !storage_head_->storage_later_)
+    storage_head_->storage_start_();
+  storage_starting_ = false;
+}
+
+void OnlineImage::storage_start_() {
   const char *path = this->url_.c_str();
-  if (this->url_.starts_with("file://"))  // optional alias prefix
+  if (this->url_.starts_with("file://"))
     path += strlen("file://");
   const char *rel = nullptr;
-  if (storage::global_storage_registry == nullptr ||
+  if (storage::global_storage_registry == nullptr || storage::global_storage_worker == nullptr ||
       (this->storage_ = storage::global_storage_registry->resolve_path(path, &rel)) == nullptr || rel == nullptr) {
     ESP_LOGE(TAG, "'%s' does not resolve to a mounted storage", path);
-    this->storage_ = nullptr;
-    return false;
+    this->fail_download_();
+    return;
   }
-  storage::FileStat st;
-  storage::StorageError serr = this->storage_->stat(rel, &st);
-  if (serr != storage::StorageError::STORAGE_ERROR_OK || st.is_dir) {
-    ESP_LOGE(TAG, "'%s' not found on storage (%s)", path, storage::error_to_string(serr));
-    this->storage_ = nullptr;
-    return false;
+  auto *stat = RAMAllocator<storage::FileStat>().allocate(1);
+  if (stat == nullptr) {
+    ESP_LOGE(TAG, "No memory to read '%s'", path);
+    this->fail_download_();
+    return;
   }
-  this->storage_size_ = st.size;
-  this->storage_offset_ = 0;
-  if (this->storage_->get_storage_type() == storage::StorageType::STORAGE_TYPE_FILESYSTEM) {
-    auto *fs = static_cast<storage::FilesystemStorage *>(this->storage_);
-    serr = fs->open(rel, this->storage_handle_, storage::OpenMode::OPEN_MODE_READ);
-    if (serr != storage::StorageError::STORAGE_ERROR_OK) {
-      ESP_LOGE(TAG, "Opening '%s' failed (%s)", path, storage::error_to_string(serr));
-      this->storage_ = nullptr;
-      this->storage_handle_ = nullptr;
-      return false;
-    }
-  } else if (this->storage_->get_storage_type() == storage::StorageType::STORAGE_TYPE_NETWORK) {
-    this->storage_path_ = rel;  // owned copy — rel points into resolver scratch
-  } else {
-    ESP_LOGE(TAG, "Storage type of '%s' does not support streaming reads", path);
-    this->storage_ = nullptr;
-    return false;
+  *stat = storage::FileStat{};
+  const std::string name = rel;
+  const storage::StorageError err = storage::global_storage_worker->async_stat(
+      this->storage_, name.c_str(), stat, [this, name, stat](storage::StorageError e) {
+        const bool found = e == storage::StorageError::STORAGE_ERROR_OK && !stat->is_dir;
+        const uint64_t size = stat->size;
+        RAMAllocator<storage::FileStat>().deallocate(stat, 1);
+        if (!this->storage_returned_())
+          return;
+        if (!found) {
+          ESP_LOGE(TAG, "'%s' not found on storage (%s)", name.c_str(), storage::error_to_string(e));
+          this->fail_download_();
+          return;
+        }
+        this->storage_size_ = size;
+        this->storage_begin_(name);
+      });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    RAMAllocator<storage::FileStat>().deallocate(stat, 1);
+    if (this->storage_full_(err))
+      return;
+    ESP_LOGE(TAG, "'%s' not read (%s)", name.c_str(), storage::error_to_string(err));
+    this->fail_download_();
+    return;
   }
+  this->storage_waiting_ = true;
+}
+
+bool OnlineImage::storage_full_(storage::StorageError err) {
+  if (err != storage::StorageError::STORAGE_ERROR_NOT_READY || storage::global_storage_worker->is_failed())
+    return false;
+  this->storage_ = nullptr;
+  this->storage_later_ = true;
   return true;
 }
 
-void OnlineImage::storage_loop_() {
-  // Completion: everything read AND the decoder consumed the buffer.
-  if (this->is_decode_finished() ||
-      (this->storage_offset_ >= this->storage_size_ && this->download_buffer_.unread() == 0)) {
-    this->end_decode();
-    ESP_LOGD(TAG, "Image fully read from storage, %llu bytes in %" PRIu32 " ms",
-             (unsigned long long) this->storage_offset_, millis() - this->start_time_);
-    this->download_finished_callback_.call(false);
-    this->end_connection_();
+void OnlineImage::storage_begin_(const std::string &name) {
+  const storage::StorageError err = storage::global_storage_worker->begin_read(
+      this->storage_, name.c_str(), &this->storage_stream_, [this, name](storage::StorageError e) {
+        this->storage_stream_open_ = e == storage::StorageError::STORAGE_ERROR_OK;
+        if (!this->storage_returned_())
+          return;
+        if (!this->storage_stream_open_) {
+          ESP_LOGE(TAG, "Opening '%s' failed (%s)", name.c_str(), storage::error_to_string(e));
+          this->fail_download_();
+          return;
+        }
+        this->storage_loop_();
+      });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    if (this->storage_full_(err))
+      return;
+    ESP_LOGE(TAG, "Opening '%s' failed (%s)", name.c_str(), storage::error_to_string(err));
+    this->fail_download_();
     return;
   }
-
-  size_t available = this->download_buffer_.free_capacity();
-  if (available > 0 && this->storage_offset_ < this->storage_size_) {
-    available = std::min(available, this->download_buffer_initial_size_);
-    size_t received = 0;
-    storage::StorageError serr;
-    if (this->storage_handle_ != nullptr) {
-      serr = static_cast<storage::FilesystemStorage *>(this->storage_)
-                 ->read(this->storage_handle_, this->download_buffer_.append(), available, &received);
-    } else {
-      serr = static_cast<storage::NetworkStorage *>(this->storage_)
-                 ->read_chunk(this->storage_path_.c_str(), this->download_buffer_.append(), this->storage_offset_,
-                              available, &received);
-    }
-    if (serr != storage::StorageError::STORAGE_ERROR_OK) {
-      ESP_LOGE(TAG, "Storage read failed (%s)", storage::error_to_string(serr));
-      this->end_connection_();
-      this->download_error_callback_.call();
-      return;
-    }
-    this->storage_offset_ += received;
-    if (received > 0) {
-      this->download_buffer_.write(received);
+  this->storage_waiting_ = true;
+  runtime_image::ImageFormat format = this->get_format();
+  if (format == runtime_image::AUTO) {
+    const size_t dot = name.rfind('.');
+    const char *ext = dot == std::string::npos ? "" : name.c_str() + dot;
+    if (strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0) {
+      format = runtime_image::JPEG;
+    } else if (strcasecmp(ext, ".png") == 0) {
+      format = runtime_image::PNG;
+    } else if (strcasecmp(ext, ".bmp") == 0) {
+      format = runtime_image::BMP;
+    } else if (strcasecmp(ext, ".qoi") == 0) {
+      format = runtime_image::QOI;
     }
   }
+  if (!this->begin_decode(this->storage_size_, format)) {
+    ESP_LOGE(TAG, "Failed to initialize decoder for format %d", format);
+    this->fail_download_();
+    return;
+  }
+  // JPEG requires the complete image in the buffer before decoding
+  if (format == runtime_image::JPEG && this->storage_size_ > this->download_buffer_.size() &&
+      this->download_buffer_.resize(this->storage_size_) == 0) {
+    this->fail_download_();
+    return;
+  }
+  ESP_LOGI(TAG, "Reading image from storage (Size: %llu)", (unsigned long long) this->storage_size_);
+  this->start_time_ = millis();
+}
+
+// False when the read was cancelled while the worker had it
+bool OnlineImage::storage_returned_() {
+  this->storage_waiting_ = false;
+  if (this->storage_ != nullptr)
+    return true;
+  this->storage_close_();
+  return false;
+}
+
+void OnlineImage::storage_close_() {
+  if (this->storage_stream_open_) {
+    this->storage_stream_open_ = false;
+    if (storage::global_storage_worker->end_read(this->storage_stream_, [this](storage::StorageError) {
+          this->storage_waiting_ = false;
+          this->storage_leave_();
+        }) == storage::StorageError::STORAGE_ERROR_OK) {
+      this->storage_waiting_ = true;
+      return;
+    }
+  }
+  this->storage_leave_();
+}
+
+void OnlineImage::storage_leave_() {
+  OnlineImage **link = &storage_head_;
+  while (*link != nullptr && *link != this)
+    link = &(*link)->storage_after_;
+  if (*link == this)
+    *link = this->storage_after_;
+  this->storage_after_ = nullptr;
+  this->storage_queued_ = false;
+  this->storage_later_ = false;
+  const bool again = this->storage_again_;
+  const bool release = this->storage_release_;
+  this->storage_again_ = false;
+  this->storage_release_ = false;
+  if (again) {
+    this->update();
+  } else if (release) {
+    this->download_buffer_.release();
+  }
+  storage_next_();
+}
+
+void OnlineImage::storage_loop_() {
+  if (this->storage_later_) {
+    this->storage_later_ = false;
+    storage_next_();
+    return;
+  }
+  if (this->storage_ == nullptr || this->storage_waiting_)
+    return;
 
   // Feed whatever is buffered to the decoder (mirrors the http path)
+  bool progressed = false;
   if (this->download_buffer_.unread() > 0) {
     auto consumed = this->feed_data(this->download_buffer_.data(), this->download_buffer_.unread());
     if (consumed < 0) {
@@ -621,9 +708,56 @@ void OnlineImage::storage_loop_() {
     }
     if (consumed > 0) {
       this->download_buffer_.read(consumed);
+      progressed = true;
     }
   }
+
+  // Completion: everything read AND the decoder consumed the buffer.
+  if (this->is_decode_finished() ||
+      (this->storage_offset_ >= this->storage_size_ && this->download_buffer_.unread() == 0)) {
+    this->end_decode();
+    ESP_LOGD(TAG, "Image fully read from storage, %llu bytes in %" PRIu32 " ms",
+             (unsigned long long) this->storage_offset_, millis() - this->start_time_);
+    // Closed first: an update() started from the callback must not be cancelled
+    this->end_connection_();
+    this->download_finished_callback_.call(false);
+    return;
+  }
+
+  // Without room the decoder goes on in the next pass
+  const size_t room = static_cast<size_t>(
+      std::min<uint64_t>(this->download_buffer_.free_capacity(), this->storage_size_ - this->storage_offset_));
+  if (room == 0) {
+    if (!progressed) {
+      ESP_LOGE(TAG, "The decoder cannot use the last %zu bytes at %llu of %llu", this->download_buffer_.unread(),
+               (unsigned long long) this->storage_offset_, (unsigned long long) this->storage_size_);
+      this->fail_download_();
+    }
+    return;
+  }
+  this->storage_got_ = 0;
+  const storage::StorageError err = storage::global_storage_worker->read_chunk(
+      this->storage_stream_, this->download_buffer_.append(), room, &this->storage_got_,
+      [this](storage::StorageError e) {
+        if (!this->storage_returned_())
+          return;
+        if (e != storage::StorageError::STORAGE_ERROR_OK || this->storage_got_ == 0) {
+          ESP_LOGE(TAG, "Storage read failed at %llu (%s)", (unsigned long long) this->storage_offset_,
+                   e != storage::StorageError::STORAGE_ERROR_OK ? storage::error_to_string(e) : "truncated");
+          this->fail_download_();
+          return;
+        }
+        this->storage_offset_ += this->storage_got_;
+        this->download_buffer_.write(this->storage_got_);
+        this->storage_loop_();
+      });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    ESP_LOGE(TAG, "Storage read failed (%s)", storage::error_to_string(err));
+    this->fail_download_();
+    return;
+  }
+  this->storage_waiting_ = true;
 }
-#endif  // USE_STORAGE
+#endif  // USE_STORAGE_WORKER
 
 }  // namespace esphome::online_image

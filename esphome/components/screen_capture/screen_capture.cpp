@@ -613,8 +613,16 @@ void ScreenCapture::shot_write_() {
     this->shot_done_(false);
     return;
   }
-  if (dir_rel != nullptr && dir_rel[0] != '\0' && !worker->has_active_task_io(dir))
-    dir->mkdir(dir_rel);  // already there: an error, and nothing to do
+  // A folder that is there already answers with an error, the open decides
+  if (dir_rel != nullptr && dir_rel[0] != '\0' &&
+      worker->async_mkdir(dir, dir_rel, [this](storage::StorageError) { this->shot_open_(); }) ==
+          storage::StorageError::STORAGE_ERROR_OK)
+    return;
+  this->shot_open_();
+}
+
+void ScreenCapture::shot_open_() {
+  storage::StorageWorker *worker = storage::global_storage_worker;
   const char *rel = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->shot_path_.c_str(), &rel);
   if (ps == nullptr) {
@@ -1252,18 +1260,27 @@ bool ScreenCapture::cast_file_open_() {
   storage::PathStorage *dir = storage::global_storage_registry->resolve_path(this->cast_dir_.c_str(), &dir_rel);
   if (dir == nullptr)
     return false;
-  if (dir_rel != nullptr && dir_rel[0] != '\0' && !worker->has_active_task_io(dir))
-    dir->mkdir(dir_rel);  // already there: an error, and nothing to do
   this->cast_path_ = this->capture_name_(this->cast_dir_, this->cast_prefix_, ".avi");
+  this->cast_file_ = CF_OPENING;
+  this->cast_file_final_ = false;
+  this->cast_file_pending_ = false;
+  // A folder that is there already answers with an error, the open decides
+  if (dir_rel != nullptr && dir_rel[0] != '\0' &&
+      worker->async_mkdir(dir, dir_rel, [this](storage::StorageError) {
+        if (!this->cast_file_begin_())
+          this->cast_file_ = CF_FAILED;
+      }) == storage::StorageError::STORAGE_ERROR_OK)
+    return true;
+  return this->cast_file_begin_();
+}
+
+bool ScreenCapture::cast_file_begin_() {
   const char *rel = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->cast_path_.c_str(), &rel);
   if (ps == nullptr)
     return false;
-  this->cast_file_ = CF_OPENING;
-  this->cast_file_final_ = false;
-  this->cast_file_pending_ = false;
-  const storage::StorageError err =
-      worker->begin_write(ps, rel, &this->cast_handle_, [this](storage::StorageError e) {
+  const storage::StorageError err = storage::global_storage_worker->begin_write(
+      ps, rel, &this->cast_handle_, [this](storage::StorageError e) {
         this->host_->capture_defer([this, e]() {
           if (e != storage::StorageError::STORAGE_ERROR_OK) {
             ESP_LOGW(TAG, "%s not opened: %s", this->cast_path_.c_str(), storage::error_to_string(e));

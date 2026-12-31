@@ -17,7 +17,6 @@ namespace esphome::bt_host {
 using storage::StorageError;
 
 static const char *const TAG = "bt_host.persistence";
-static constexpr size_t READ_CHUNK = 16384;
 static constexpr size_t MAX_IMAGE = 4 * 1024 * 1024;
 
 BtPersistence *global_bt_persistence = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
@@ -63,8 +62,6 @@ bool BtPersistence::resolve_() {
   return true;
 }
 
-bool BtPersistence::storage_busy_() const { return storage::global_storage_worker->has_active_task_io(this->storage_); }
-
 void BtPersistence::loop() {
   const uint32_t now = millis();
   const State state = this->state_.load(std::memory_order_relaxed);
@@ -107,19 +104,43 @@ void BtPersistence::loop() {
 
 void BtPersistence::start_open_() {
   this->in_len_ = 0;
-  StorageError err = storage::global_storage_worker->begin_read(
-      this->storage_, this->rel_.c_str(), &this->handle_, [this](StorageError result) {
-        if (result == StorageError::STORAGE_ERROR_OK) {
-          this->read_next_();
-        } else if (result == StorageError::STORAGE_ERROR_NOT_FOUND && !this->recovered_) {
-          this->recover_();
-        } else if (result == StorageError::STORAGE_ERROR_NOT_READY) {
-          this->state_.store(State::WAITING, std::memory_order_release);
-        } else {
-          ESP_LOGE(TAG, "Opening %s: %s", this->path_.c_str(), storage::error_to_string(result));
+  this->stat_ = {};
+  this->open_queued_(storage::global_storage_worker->async_stat(
+      this->storage_, this->rel_.c_str(), &this->stat_, [this](StorageError result) {
+        if (result != StorageError::STORAGE_ERROR_OK) {
+          this->open_failed_(result);
+        } else if (this->stat_.is_dir) {
           this->fail_("the file cannot be read");
+        } else if (this->stat_.size == 0) {
+          this->finish_read_();
+        } else if (this->stat_.size > MAX_IMAGE ||
+                   !this->grow_(this->in_buf_, this->in_cap_, static_cast<size_t>(this->stat_.size))) {
+          this->fail_("the file is too large or PSRAM is short");
+        } else {
+          this->open_queued_(storage::global_storage_worker->begin_read(
+              this->storage_, this->rel_.c_str(), &this->handle_, [this](StorageError opened) {
+                if (opened == StorageError::STORAGE_ERROR_OK) {
+                  this->read_next_();
+                } else {
+                  this->open_failed_(opened);
+                }
+              }));
         }
-      });
+      }));
+}
+
+void BtPersistence::open_failed_(StorageError result) {
+  if (result == StorageError::STORAGE_ERROR_NOT_FOUND && !this->recovered_) {
+    this->recover_();
+  } else if (result == StorageError::STORAGE_ERROR_NOT_READY) {
+    this->state_.store(State::WAITING, std::memory_order_release);
+  } else {
+    ESP_LOGE(TAG, "Opening %s: %s", this->path_.c_str(), storage::error_to_string(result));
+    this->fail_("the file cannot be read");
+  }
+}
+
+void BtPersistence::open_queued_(StorageError err) {
   if (err == StorageError::STORAGE_ERROR_NOT_READY) {
     // Every stream in use (others read at boot too): tried again from loop().
     this->state_.store(State::WAITING, std::memory_order_release);
@@ -130,13 +151,10 @@ void BtPersistence::start_open_() {
 }
 
 void BtPersistence::read_next_() {
-  if (!this->grow_(this->in_buf_, this->in_cap_, this->in_len_ + READ_CHUNK)) {
-    storage::global_storage_worker->end_read(this->handle_, [](StorageError) {});
-    this->fail_("the file is too large or PSRAM is short");
-    return;
-  }
+  const size_t size = static_cast<size_t>(this->stat_.size);
   StorageError err = storage::global_storage_worker->read_chunk(
-      this->handle_, this->in_buf_ + this->in_len_, READ_CHUNK, &this->got_, [this](StorageError result) {
+      this->handle_, this->in_buf_ + this->in_len_, size - this->in_len_, &this->got_,
+      [this, size](StorageError result) {
         if (result != StorageError::STORAGE_ERROR_OK) {
           storage::global_storage_worker->end_read(this->handle_, [](StorageError) {});
           if (result == StorageError::STORAGE_ERROR_NOT_FOUND && this->in_len_ == 0 && !this->recovered_) {
@@ -149,12 +167,13 @@ void BtPersistence::read_next_() {
           }
           return;
         }
-        if (this->got_ == 0) {
-          storage::global_storage_worker->end_read(this->handle_, [this](StorageError) { this->finish_read_(); });
+        this->in_len_ += this->got_;
+        // A network storage may give less than asked for
+        if (this->got_ != 0 && this->in_len_ < size) {
+          this->read_next_();
           return;
         }
-        this->in_len_ += this->got_;
-        this->read_next_();
+        storage::global_storage_worker->end_read(this->handle_, [this](StorageError) { this->finish_read_(); });
       });
   if (err != StorageError::STORAGE_ERROR_OK) {
     storage::global_storage_worker->end_read(this->handle_, [](StorageError) {});
@@ -186,7 +205,7 @@ void BtPersistence::recover_() {
           ESP_LOGV(TAG, "Recovered %s from an interrupted save", this->path_.c_str());
           this->start_open_();
         } else if (result == StorageError::STORAGE_ERROR_NOT_FOUND) {
-          this->create_();
+          this->make_parents_(1);
         } else {
           ESP_LOGE(TAG, "Recovering %s: %s", this->path_.c_str(), storage::error_to_string(result));
           this->fail_("the interrupted save cannot be recovered");
@@ -197,27 +216,29 @@ void BtPersistence::recover_() {
     this->fail_("the storage worker refused the recovery");
 }
 
-bool BtPersistence::make_parents_() {
-  for (size_t pos = this->rel_.find('/', 1); pos != std::string::npos; pos = this->rel_.find('/', pos + 1)) {
-    const std::string dir = this->rel_.substr(0, pos);
-    StorageError err = this->storage_->mkdir(dir.c_str());
-    if (err != StorageError::STORAGE_ERROR_OK && err != StorageError::STORAGE_ERROR_ALREADY_EXISTS) {
-      ESP_LOGE(TAG, "Creating %s: %s", dir.c_str(), storage::error_to_string(err));
-      return false;
-    }
+void BtPersistence::make_parents_(size_t from) {
+  const size_t pos = this->rel_.find('/', from);
+  if (pos == std::string::npos) {
+    this->create_();
+    return;
   }
-  return true;
+  StorageError err = storage::global_storage_worker->async_mkdir(
+      this->storage_, this->rel_.substr(0, pos).c_str(), [this, pos](StorageError result) {
+        if (result == StorageError::STORAGE_ERROR_OK || result == StorageError::STORAGE_ERROR_ALREADY_EXISTS) {
+          this->make_parents_(pos + 1);
+          return;
+        }
+        ESP_LOGE(TAG, "Creating the folder of %s: %s", this->path_.c_str(), storage::error_to_string(result));
+        this->fail_("the folder for the file cannot be created");
+      });
+  if (err == StorageError::STORAGE_ERROR_NOT_READY) {
+    this->state_.store(State::WAITING, std::memory_order_release);
+  } else if (err != StorageError::STORAGE_ERROR_OK) {
+    this->fail_("the storage worker refused the folder");
+  }
 }
 
 void BtPersistence::create_() {
-  if (this->storage_busy_()) {
-    this->set_timeout("create", 50, [this]() { this->create_(); });
-    return;
-  }
-  if (!this->make_parents_()) {
-    this->fail_("the folder for the file cannot be created");
-    return;
-  }
   StorageError err = storage::global_storage_worker->begin_write(
       this->storage_, this->rel_.c_str(), &this->handle_, [this](StorageError result) {
         if (result != StorageError::STORAGE_ERROR_OK) {
@@ -335,22 +356,6 @@ void BtPersistence::write_failed_(StorageError err, bool close) {
     storage::global_storage_worker->end_write(this->handle_, [](StorageError) {});
   this->writing_ = false;
   this->changed_ms_ = millis();
-}
-
-void BtPersistence::on_shutdown() {
-  if (this->state_.load(std::memory_order_acquire) != State::READY || this->writing_ ||
-      esphome_nvs_store_generation() == this->saved_gen_ || !this->resolve_() || this->storage_busy_())
-    return;
-  size_t need = 0;
-  while (!esphome_nvs_store_serialize(this->out_buf_, this->out_cap_, &need, &this->write_gen_)) {
-    if (need == 0 || !this->grow_(this->out_buf_, this->out_cap_, need))
-      return;
-  }
-  if (storage::write_file(this->storage_, this->tmp_.c_str(), this->out_buf_, need) != StorageError::STORAGE_ERROR_OK)
-    return;
-  this->storage_->remove(this->rel_.c_str());
-  if (this->storage_->rename(this->tmp_.c_str(), this->rel_.c_str()) == StorageError::STORAGE_ERROR_OK)
-    this->saved_gen_ = this->write_gen_;
 }
 
 bool BtPersistence::teardown() {

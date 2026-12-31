@@ -402,22 +402,107 @@ storage::StorageError FtpServer::await_(
   return this->cb_err_;
 }
 
+storage::StorageError FtpServer::read_piece_(const storage::StreamHandle &handle, uint8_t *buf, size_t len,
+                                             size_t *got) {
+#ifdef USE_STORAGE_WORKER_TASK
+  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
+  if (storage::global_storage_worker->read_chunk_direct(handle, buf, len, got, &err, this->task_.get_handle()) ==
+      storage::StorageError::STORAGE_ERROR_OK) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    return err;
+  }
+#endif
+  return this->await_([&handle, buf, len, got](storage::CompletionCallback &&done) {
+    return storage::global_storage_worker->read_chunk(handle, buf, len, got, std::move(done));
+  });
+}
+
+storage::StorageError FtpServer::write_piece_(const storage::StreamHandle &handle, const uint8_t *data, size_t len) {
+#ifdef USE_STORAGE_WORKER_TASK
+  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
+  if (storage::global_storage_worker->write_chunk_direct(handle, data, len, &err, this->task_.get_handle()) ==
+      storage::StorageError::STORAGE_ERROR_OK) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    return err;
+  }
+#endif
+  return this->await_([&handle, data, len](storage::CompletionCallback &&done) {
+    return storage::global_storage_worker->write_chunk(handle, data, len, std::move(done));
+  });
+}
+
 storage::StorageError FtpServer::stat_(const char *full, storage::FileStat *st) {
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-  this->on_loop_([this, full, st, &err]() {
+  return this->await_([this, full, st](storage::CompletionCallback &&done) {
     const char *rel = nullptr;
     storage::PathStorage *ps = this->resolve_(full, &rel);
     if (ps == nullptr)
-      return;
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
     if (strcmp(rel, "/") == 0) {
       std::memset(st, 0, sizeof(*st));
       st->is_dir = true;
-      err = storage::StorageError::STORAGE_ERROR_OK;
-      return;
+      done(storage::StorageError::STORAGE_ERROR_OK);
+      return storage::StorageError::STORAGE_ERROR_OK;
     }
-    err = ps->stat(rel, st);
+    return storage::global_storage_worker->async_stat(ps, rel, st, std::move(done));
   });
-  return err;
+}
+
+storage::StorageError FtpServer::list_dir_(const char *full, Entries *entries, size_t max) {
+  struct Walk {
+    Entries *entries;
+    size_t max;
+  } walk{entries, max};
+  return this->await_([this, full, &walk](storage::CompletionCallback &&done) {
+    const char *rel = nullptr;
+    storage::PathStorage *ps = this->resolve_(full, &rel);
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_list_dir(
+        ps, rel,
+        [](const storage::FileStat *entry, void *ctx) -> bool {
+          auto *w = static_cast<Walk *>(ctx);
+          w->entries->push_back(*entry);
+          return w->entries->size() < w->max;
+        },
+        &walk, std::move(done));
+  });
+}
+
+storage::StorageError FtpServer::remove_dir_(const char *full) {
+  storage::FileStat st{};
+  storage::StorageError err = this->stat_(full, &st);
+  if (err != storage::StorageError::STORAGE_ERROR_OK)
+    return err;
+  if (!st.is_dir)
+    return storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
+  Entries first{RAMAllocator<storage::FileStat>(RAMAllocator<storage::FileStat>::ALLOC_EXTERNAL)};
+  err = this->list_dir_(full, &first, 1);
+  if (err != storage::StorageError::STORAGE_ERROR_OK)
+    return err;
+  if (!first.empty())
+    return storage::StorageError::STORAGE_ERROR_NOT_EMPTY;
+  // Recursive on the empty folder: only then the worker calls rmdir()
+  return this->remove_(full, true);
+}
+
+storage::StorageError FtpServer::remove_(const char *full, bool recursive) {
+  return this->await_([this, full, recursive](storage::CompletionCallback &&done) {
+    const char *rel = nullptr;
+    storage::PathStorage *ps = this->resolve_(full, &rel);
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_remove(ps, rel, std::move(done), nullptr, recursive);
+  });
+}
+
+storage::StorageError FtpServer::make_dir_(const char *full) {
+  return this->await_([this, full](storage::CompletionCallback &&done) {
+    const char *rel = nullptr;
+    storage::PathStorage *ps = this->resolve_(full, &rel);
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_mkdir(ps, rel, std::move(done));
+  });
 }
 
 uint8_t *FtpServer::take_buffer_() {
@@ -521,21 +606,7 @@ void FtpServer::list_(Session &s, const char *arg, uint8_t style) {
     return;
   }
   auto *entries = new (mem) Entries(RAMAllocator<storage::FileStat>(RAMAllocator<storage::FileStat>::ALLOC_EXTERNAL));
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-  this->on_loop_([this, &full, entries, &err]() {
-    const char *rel = nullptr;
-    storage::PathStorage *ps = this->resolve_(full, &rel);
-    if (ps == nullptr)
-      return;
-    err = ps->list_dir(
-        rel,
-        [](const storage::FileStat *entry, void *ctx) -> bool {
-          auto *list = static_cast<Entries *>(ctx);
-          list->push_back(*entry);
-          return list->size() < LIST_MAX;
-        },
-        entries);
-  });
+  const storage::StorageError err = this->list_dir_(full, entries, LIST_MAX);
   if (err != storage::StorageError::STORAGE_ERROR_OK) {
     entries->~Entries();
     RAMAllocator<Entries>(RAMAllocator<Entries>::ALLOC_EXTERNAL).deallocate(entries, 1);
@@ -614,9 +685,7 @@ void FtpServer::retr_(Session &s, const char *arg) {
   bool ok = fd >= 0;
   while (ok) {
     size_t got = 0;
-    err = this->await_([&handle, buf, &got](storage::CompletionCallback &&done) {
-      return storage::global_storage_worker->read_chunk(handle, buf, CHUNK, &got, std::move(done));
-    });
+    err = this->read_piece_(handle, buf, CHUNK, &got);
     if (err != storage::StorageError::STORAGE_ERROR_OK) {
       ok = false;
       break;
@@ -674,9 +743,7 @@ void FtpServer::stor_(Session &s, const char *arg) {
       break;
     }
     const size_t len = static_cast<size_t>(n);
-    err = this->await_([&handle, buf, len](storage::CompletionCallback &&done) {
-      return storage::global_storage_worker->write_chunk(handle, buf, len, std::move(done));
-    });
+    err = this->write_piece_(handle, buf, len);
     ok = err == storage::StorageError::STORAGE_ERROR_OK;
   }
   err = this->await_([&handle](storage::CompletionCallback &&done) {
@@ -878,16 +945,9 @@ void FtpServer::command_(Session &s, char *line) {
       return;
     }
     const char op = line[0] == 'D' ? 'd' : strstr(line, "RMD") != nullptr ? 'r' : 'm';
-    storage::StorageError err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-    this->on_loop_([this, &full, op, &err]() {
-      const char *rel = nullptr;
-      storage::PathStorage *ps = this->resolve_(full, &rel);
-      if (ps == nullptr)
-        return;
-      err = op == 'd' ? ps->remove(rel) : op == 'r' ? ps->rmdir(rel) : ps->mkdir(rel);
-      if (err == storage::StorageError::STORAGE_ERROR_OK)
-        storage::global_storage_registry->note_parent_changed(full);
-    });
+    const storage::StorageError err = op == 'd'   ? this->remove_(full, false)
+                                      : op == 'r' ? this->remove_dir_(full)
+                                                  : this->make_dir_(full);
     this->reply_(s, err == storage::StorageError::STORAGE_ERROR_OK ? (op == 'm' ? "257 Created" : "250 OK")
                                                                    : "550 Failed");
   } else if (strcmp(line, "RNFR") == 0) {
@@ -901,19 +961,18 @@ void FtpServer::command_(Session &s, char *line) {
       this->reply_(s, "503 RNFR first");
       return;
     }
-    storage::StorageError err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-    this->on_loop_([this, &s, &full, &err]() {
+    const storage::StorageError err = this->await_([this, &s, &full](storage::CompletionCallback &&done) {
       const char *from_rel = nullptr;
       const char *to_rel = nullptr;
       storage::PathStorage *from = this->resolve_(s.rnfr, &from_rel);
       storage::PathStorage *to = this->resolve_(full, &to_rel);
-      if (from != nullptr && from == to)
-        err = from->rename(from_rel, to_rel);
-      if (err == storage::StorageError::STORAGE_ERROR_OK) {
-        storage::global_storage_registry->note_parent_changed(s.rnfr);
-        storage::global_storage_registry->note_parent_changed(full);
-      }
+      if (from == nullptr || from != to)
+        return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+      return storage::global_storage_worker->async_rename(from, from_rel, to_rel, std::move(done));
     });
+    // The worker notes the target's folder
+    if (err == storage::StorageError::STORAGE_ERROR_OK)
+      this->note_changed_(s.rnfr);
     s.rnfr[0] = '\0';
     this->reply_(s, err == storage::StorageError::STORAGE_ERROR_OK ? "250 OK" : "550 Failed");
   } else {
@@ -1132,9 +1191,7 @@ void FtpServer::tftp_send_file_(int fd, const void *to, uint32_t to_len, const c
   bool more = true;
   while (more) {
     size_t got = 0;
-    if (this->await_([&handle, buf, &got](storage::CompletionCallback &&done) {
-          return storage::global_storage_worker->read_chunk(handle, buf + 4, TFTP_BLOCK, &got, std::move(done));
-        }) != storage::StorageError::STORAGE_ERROR_OK)
+    if (this->read_piece_(handle, buf + 4, TFTP_BLOCK, &got) != storage::StorageError::STORAGE_ERROR_OK)
       break;
     more = got == TFTP_BLOCK;
     block++;
@@ -1196,9 +1253,7 @@ void FtpServer::tftp_receive_file_(int fd, const void *to, uint32_t to_len, cons
       this->tftp_error_(fd, to, to_len, 3, "Too large");
       break;
     }
-    if (len != 0 && this->await_([&handle, buf, len](storage::CompletionCallback &&cb) {
-          return storage::global_storage_worker->write_chunk(handle, buf + 4, len, std::move(cb));
-        }) != storage::StorageError::STORAGE_ERROR_OK) {
+    if (len != 0 && this->write_piece_(handle, buf + 4, len) != storage::StorageError::STORAGE_ERROR_OK) {
       this->tftp_error_(fd, to, to_len, 3, "Write failed");
       break;
     }

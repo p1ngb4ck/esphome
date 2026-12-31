@@ -126,7 +126,8 @@ bool KeyboardLayouts::teardown() {
   if (relay != nullptr && (this->relay_jobs_.load(std::memory_order_acquire) != 0 || relay->runs_job_of(this)))
     return false;
 #endif
-  return !this->kbd_table_busy_ && this->kbd_step_ != KBD_READING && this->kbd_step_ != KBD_WRITING;
+  return !this->kbd_table_busy_ && this->kbd_names_ == nullptr && this->kbd_step_ != KBD_READING &&
+         this->kbd_step_ != KBD_WRITING;
 }
 
 void KeyboardLayouts::dump_config() {
@@ -455,7 +456,7 @@ void KeyboardLayouts::keyboard_set_directory(const std::string &path) {
     if (slot.state == KBD_FAILED)
       slot.state = KBD_EMPTY;
   }
-  if (this->kbd_listed_) {
+  if (this->kbd_listed_ || this->kbd_names_ != nullptr) {
     for (size_t i = 0; i < this->kbd_count_; i++)
       this->kbd_entries_[i].kept = false;
     this->keyboard_list_local_(!this->kbd_list_remote_);
@@ -483,56 +484,85 @@ void KeyboardLayouts::keyboard_list_fetch() {
 }
 
 void KeyboardLayouts::keyboard_list_local_(bool build) {
-  const char *rel = nullptr;
-  storage::PathStorage *ps = storage::global_storage_registry != nullptr && !this->kbd_dir_.empty()
-                                 ? storage::global_storage_registry->resolve_path(this->kbd_dir_.c_str(), &rel)
-                                 : nullptr;
-  if (ps == nullptr ||
-      (storage::global_storage_worker != nullptr && storage::global_storage_worker->has_active_task_io(ps))) {
-    if (build)
-      this->kbd_count_ = 0;
-    this->keyboard_listed_();
+  if (this->kbd_names_ != nullptr) {
+    this->kbd_list_again_ = true;
     return;
   }
-  struct Context {
-    KeyboardLayouts *p;
-    bool build;
-    size_t used;
-  } context{this, build, build ? 0 : this->kbd_list_len_};
+  this->kbd_list_busy_ = true;
+  const char *rel = nullptr;
+  storage::StorageWorker *worker = storage::global_storage_worker;
+  storage::PathStorage *ps = storage::global_storage_registry != nullptr && worker != nullptr && !this->kbd_dir_.empty()
+                                 ? storage::global_storage_registry->resolve_path(this->kbd_dir_.c_str(), &rel)
+                                 : nullptr;
+  if (ps != nullptr)
+    this->kbd_names_ = reinterpret_cast<char *>(psram_piece(KBD_LIST_BYTES));
+  this->kbd_names_len_ = 0;
+  if (this->kbd_names_ != nullptr &&
+      worker->async_list_dir(ps, (rel == nullptr || rel[0] == '\0') ? "/" : rel, KeyboardLayouts::keyboard_list_entry_,
+                             this, [this, build](storage::StorageError) { this->keyboard_list_merge_(build); }) ==
+          storage::StorageError::STORAGE_ERROR_OK)
+    return;
+  heap_caps_free(this->kbd_names_);
+  this->kbd_names_ = nullptr;
   if (build)
     this->kbd_count_ = 0;
-  ps->list_dir((rel == nullptr || rel[0] == '\0') ? "/" : rel,
-               [](const storage::FileStat *entry, void *ctx) -> bool {
-                 auto *c = static_cast<Context *>(ctx);
-                 KeyboardLayouts *p = c->p;
-                 const size_t len = std::strlen(entry->name);
-                 const size_t suffix = std::strlen(KBD_SUFFIX);
-                 if (entry->is_dir || len <= suffix || strcasecmp(entry->name + len - suffix, KBD_SUFFIX) != 0)
-                   return true;
-                 const size_t name_len = len - suffix;
-                 if (!c->build) {
-                   bool found = false;
-                   for (size_t i = 0; i < p->kbd_count_; i++) {
-                     const char *name = p->kbd_list_ + p->kbd_entries_[i].name;
-                     if (std::strlen(name) == name_len && std::strncmp(name, entry->name, name_len) == 0) {
-                       p->kbd_entries_[i].kept = true;
-                       found = true;
-                     }
-                   }
-                   if (found)
-                     return true;
-                 }
-                 if (p->kbd_count_ == KBD_MAX || c->used + name_len + 2 > KBD_LIST_BYTES)
-                   return false;
-                 std::memcpy(p->kbd_list_ + c->used, entry->name, name_len);
-                 p->kbd_list_[c->used + name_len] = '\0';
-                 p->kbd_list_[c->used + name_len + 1] = '\0';
-                 p->kbd_entries_[p->kbd_count_++] = {static_cast<uint16_t>(c->used),
-                                                     static_cast<uint16_t>(c->used + name_len + 1), true, false};
-                 c->used += name_len + 2;
-                 return true;
-               },
-               &context);
+  this->keyboard_listed_();
+}
+
+bool KeyboardLayouts::keyboard_list_entry_(const storage::FileStat *entry, void *ctx) {
+  auto *self = static_cast<KeyboardLayouts *>(ctx);
+  const size_t len = std::strlen(entry->name);
+  const size_t suffix = std::strlen(KBD_SUFFIX);
+  if (entry->is_dir || len <= suffix || strcasecmp(entry->name + len - suffix, KBD_SUFFIX) != 0)
+    return true;
+  const size_t name_len = len - suffix;
+  if (self->kbd_names_len_ + name_len + 1 > KBD_LIST_BYTES)
+    return false;
+  std::memcpy(self->kbd_names_ + self->kbd_names_len_, entry->name, name_len);
+  self->kbd_names_[self->kbd_names_len_ + name_len] = '\0';
+  self->kbd_names_len_ += name_len + 1;
+  return true;
+}
+
+void KeyboardLayouts::keyboard_list_merge_(bool build) {
+  char *names = this->kbd_names_;
+  this->kbd_names_ = nullptr;
+  const bool again = this->kbd_list_again_;
+  this->kbd_list_again_ = false;
+  if (!this->kbd_ready_ || again) {
+    heap_caps_free(names);
+    if (this->kbd_ready_)
+      this->keyboard_list_local_(build);
+    return;
+  }
+  size_t used = build ? 0 : this->kbd_list_len_;
+  if (build)
+    this->kbd_count_ = 0;
+  for (size_t at = 0; at < this->kbd_names_len_;) {
+    const char *name = names + at;
+    const size_t name_len = std::strlen(name);
+    at += name_len + 1;
+    if (!build) {
+      bool found = false;
+      for (size_t i = 0; i < this->kbd_count_; i++) {
+        if (std::strcmp(this->kbd_list_ + this->kbd_entries_[i].name, name) == 0) {
+          this->kbd_entries_[i].kept = true;
+          found = true;
+        }
+      }
+      if (found)
+        continue;
+    }
+    if (this->kbd_count_ == KBD_MAX || used + name_len + 2 > KBD_LIST_BYTES)
+      break;
+    std::memcpy(this->kbd_list_ + used, name, name_len);
+    this->kbd_list_[used + name_len] = '\0';
+    this->kbd_list_[used + name_len + 1] = '\0';
+    this->kbd_entries_[this->kbd_count_++] = {static_cast<uint16_t>(used), static_cast<uint16_t>(used + name_len + 1),
+                                              true, false};
+    used += name_len + 2;
+  }
+  heap_caps_free(names);
   this->keyboard_listed_();
 }
 
@@ -1093,12 +1123,20 @@ void KeyboardLayouts::keyboard_keep_(size_t len) {
   storage::PathStorage *dir = storage::global_storage_registry != nullptr && worker != nullptr
                                   ? storage::global_storage_registry->resolve_path(this->kbd_dir_.c_str(), &dir_rel)
                                   : nullptr;
-  if (dir == nullptr || worker->has_active_task_io(dir)) {
+  if (dir == nullptr) {
     this->keyboard_done_(true);
     return;
   }
-  if (dir_rel != nullptr && dir_rel[0] != '\0')
-    dir->mkdir(dir_rel);
+  this->kbd_step_ = KBD_WRITING;
+  this->kbd_len_ = len;
+  this->kbd_kept_ = true;
+  if (dir_rel == nullptr || dir_rel[0] == '\0' ||
+      worker->async_mkdir(dir, dir_rel, [this](storage::StorageError) { this->keyboard_keep_open_(); }) !=
+          storage::StorageError::STORAGE_ERROR_OK)
+    this->keyboard_keep_open_();
+}
+
+void KeyboardLayouts::keyboard_keep_open_() {
   const std::string path = this->kbd_dir_ + "/" + this->kbd_loading_name_.c_str() + KBD_SUFFIX;
   const char *rel = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry->resolve_path(path.c_str(), &rel);
@@ -1106,17 +1144,15 @@ void KeyboardLayouts::keyboard_keep_(size_t len) {
     this->keyboard_done_(true);
     return;
   }
-  this->kbd_step_ = KBD_WRITING;
-  this->kbd_len_ = len;
-  this->kbd_kept_ = true;
-  const storage::StorageError err = worker->begin_write(ps, rel, &this->kbd_handle_, [this](storage::StorageError e) {
-    if (e != storage::StorageError::STORAGE_ERROR_OK) {
-      ESP_LOGW(TAG, "Layout %s not kept: %s", this->kbd_loading_name_.c_str(), storage::error_to_string(e));
-      this->defer([this]() { this->keyboard_done_(true); });
-      return;
-    }
-    this->defer([this]() { this->keyboard_write_(); });
-  });
+  const storage::StorageError err = storage::global_storage_worker->begin_write(
+      ps, rel, &this->kbd_handle_, [this](storage::StorageError e) {
+        if (e != storage::StorageError::STORAGE_ERROR_OK) {
+          ESP_LOGW(TAG, "Layout %s not kept: %s", this->kbd_loading_name_.c_str(), storage::error_to_string(e));
+          this->defer([this]() { this->keyboard_done_(true); });
+          return;
+        }
+        this->defer([this]() { this->keyboard_write_(); });
+      });
   if (err != storage::StorageError::STORAGE_ERROR_OK)
     this->keyboard_done_(true);
 }
@@ -1281,15 +1317,20 @@ void KeyboardLayouts::keyboard_table_write_() {
   storage::StorageWorker *worker = storage::global_storage_worker;
   if (worker == nullptr || this->kbd_table_storage_ == nullptr || this->kbd_step_ != KBD_IDLE)
     return;
-  const char *dir_rel = nullptr;
-  storage::PathStorage *dir = storage::global_storage_registry->resolve_path(this->kbd_dir_default_.c_str(), &dir_rel);
-  if (dir != nullptr && !worker->has_active_task_io(dir) && dir_rel != nullptr && dir_rel[0] != '\0')
-    dir->mkdir(dir_rel);
   std::memcpy(this->kbd_assign_copy_, this->kbd_assign_, sizeof(KbdAssignTable));
   this->kbd_table_dirty_ = false;
   this->kbd_table_tmp_ = this->kbd_table_rel_ + ".tmp";
   this->kbd_table_busy_ = true;
-  const StorageError err = worker->begin_write(
+  const char *dir_rel = nullptr;
+  storage::PathStorage *dir = storage::global_storage_registry->resolve_path(this->kbd_dir_default_.c_str(), &dir_rel);
+  if (dir == nullptr || dir_rel == nullptr || dir_rel[0] == '\0' ||
+      worker->async_mkdir(dir, dir_rel, [this](StorageError) { this->keyboard_table_open_(); }) !=
+          StorageError::STORAGE_ERROR_OK)
+    this->keyboard_table_open_();
+}
+
+void KeyboardLayouts::keyboard_table_open_() {
+  const StorageError err = storage::global_storage_worker->begin_write(
       this->kbd_table_storage_, this->kbd_table_tmp_.c_str(), &this->kbd_table_handle_, [this](StorageError opened) {
         if (opened != StorageError::STORAGE_ERROR_OK) {
           this->kbd_table_dirty_ = true;

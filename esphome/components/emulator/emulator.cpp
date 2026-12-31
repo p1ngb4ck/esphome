@@ -331,6 +331,8 @@ bool Emulator::start_(const std::string &path, bool assign) {
   this->file_pending_ = true;
   this->job_ = Job::NONE;
   this->job_wanted_ = Job::NONE;
+  this->job_open_due_ = false;
+  memset(this->slot_times_, 0, sizeof(this->slot_times_));
   this->sram_crc_ = 0;
   this->sram_stored_ = false;
   this->resume_pending_ = false;
@@ -379,10 +381,14 @@ void Emulator::loop() {
     this->players_service_();
   if (this->job_wanted_ != Job::NONE && this->job_ == Job::NONE)
     this->job_begin_();
+  if (this->job_open_due_) {
+    this->job_open_due_ = false;
+    this->job_stream_open_();
+  }
   switch (this->state_) {
     case State::LOADING:
       if (this->task_stop_.load(std::memory_order_acquire) && !this->file_pending_ && !this->stream_open_ &&
-          this->job_ == Job::NONE) {
+          this->stat_ == nullptr && this->job_ == Job::NONE) {
         this->job_wanted_ = Job::NONE;
         this->end_();
         break;
@@ -403,8 +409,7 @@ void Emulator::loop() {
       if (this->task_parked_.load(std::memory_order_acquire)) {
         this->state_ = State::PAUSED;
         this->set_key_tap_(false);
-        if (this->sram_changed_())
-          this->job_wanted_ = Job::SAV_STORE;
+        this->job_wanted_ = this->sram_changed_() ? Job::SAV_STORE : Job::SLOT_TIMES;
         ESP_LOGI(TAG, "Paused");
         this->state_callbacks_.call();
         this->paused_trigger_.trigger();
@@ -428,7 +433,8 @@ void Emulator::loop() {
       break;
   }
   const bool waiting = this->state_ == State::LOADING || this->state_ == State::STOPPING ||
-                       this->job_wanted_ != Job::NONE || (this->state_ == State::IDLE && this->canvas_ != nullptr);
+                       this->job_wanted_ != Job::NONE || this->job_open_due_ || this->stat_ != nullptr ||
+                       (this->state_ == State::IDLE && this->canvas_ != nullptr);
   if (this->state_ == State::IDLE && this->canvas_ != nullptr && this->canvas_->idle())
     this->canvas_ = nullptr;
   if (!waiting)
@@ -596,9 +602,9 @@ void Emulator::read_next_() {
     this->read_done_(storage::StorageError::STORAGE_ERROR_OK);
     return;
   }
-  const size_t want = std::min<size_t>(READ_CHUNK, this->file_size_ - this->read_bytes_);
   const storage::StorageError err = storage::global_storage_worker->read_chunk(
-      this->stream_, this->file_data_ + this->read_bytes_, want, &this->chunk_bytes_, [this](storage::StorageError e) {
+      this->stream_, this->file_data_ + this->read_bytes_, this->file_size_ - this->read_bytes_, &this->chunk_bytes_,
+      [this](storage::StorageError e) {
         if (e != storage::StorageError::STORAGE_ERROR_OK || this->chunk_bytes_ == 0) {
           this->read_done_(e != storage::StorageError::STORAGE_ERROR_OK ? e
                                                                         : storage::StorageError::STORAGE_ERROR_READ_ERROR);
@@ -609,6 +615,7 @@ void Emulator::read_next_() {
           this->read_done_(storage::StorageError::STORAGE_ERROR_OK);
           return;
         }
+        // A network storage may give less than asked for
         this->read_next_();
       });
   if (err != storage::StorageError::STORAGE_ERROR_OK)
@@ -865,6 +872,7 @@ void Emulator::end_() {
   this->job_release_();
   this->job_ = Job::NONE;
   this->job_wanted_ = Job::NONE;
+  this->job_open_due_ = false;
   this->resume_pending_ = false;
   this->release_output_();
   heap_caps_free(this->silence_);
@@ -1098,23 +1106,8 @@ bool Emulator::load_state(uint8_t slot) {
   return true;
 }
 
-uint32_t Emulator::slot_time(uint8_t slot) {
-  if (this->state_ == State::IDLE || slot < 1 || slot > SLOTS || storage::global_storage_registry == nullptr)
-    return 0;
-  char suffix[8];
-  snprintf(suffix, sizeof(suffix), ".st%u", static_cast<unsigned>(slot));
-  char path[storage::STORAGE_VFS_PATH_MAX + 1];
-  if (!this->side_path_(path, sizeof(path), suffix))
-    return 0;
-  const char *rel = nullptr;
-  storage::PathStorage *ps = storage::global_storage_registry->resolve_path(path, &rel);
-  if (ps == nullptr || storage::global_storage_worker == nullptr ||
-      storage::global_storage_worker->has_active_task_io(ps))
-    return 0;
-  storage::FileStat st{};
-  if (ps->stat(rel, &st) != storage::StorageError::STORAGE_ERROR_OK || st.is_dir)
-    return 0;
-  return st.mtime != 0 ? st.mtime : 1;
+uint32_t Emulator::slot_time(uint8_t slot) const {
+  return this->state_ == State::IDLE || slot < 1 || slot > SLOTS ? 0 : this->slot_times_[slot - 1];
 }
 
 bool Emulator::side_path_(char *out, size_t len, const char *suffix) const {
@@ -1141,84 +1134,137 @@ bool Emulator::sram_changed_() {
 }
 
 void Emulator::job_begin_() {
-  storage::StorageWorker *worker = storage::global_storage_worker;
   const Job job = this->job_wanted_;
-  char suffix[8];
-  if (job == Job::SAV_LOAD || job == Job::SAV_STORE) {
-    strcpy(suffix, ".sav");
-  } else {
-    snprintf(suffix, sizeof(suffix), ".st%u", static_cast<unsigned>(this->job_slot_));
-  }
-  const char *rel = nullptr;
-  storage::PathStorage *ps = nullptr;
-  if (worker != nullptr && storage::global_storage_registry != nullptr && this->core_ != nullptr &&
-      this->side_path_(this->job_path_, sizeof(this->job_path_), suffix))
-    ps = storage::global_storage_registry->resolve_path(this->job_path_, &rel);
-  if (ps == nullptr) {
-    this->job_wanted_ = Job::NONE;
-    this->job_ = job;
-    this->job_finished_(false);
-    return;
-  }
-  if (worker->has_active_task_io(ps))
-    return;
   this->job_wanted_ = Job::NONE;
   this->job_ = job;
   this->job_done_ = 0;
   this->job_len_ = 0;
   this->job_err_ = storage::StorageError::STORAGE_ERROR_OK;
-  size_t sram_size = 0;
-  uint8_t *sram = this->core_->sram(&sram_size);
-  if (job == Job::SAV_LOAD || job == Job::STATE_LOAD) {
-    storage::FileStat st{};
-    if (ps->stat(rel, &st) != storage::StorageError::STORAGE_ERROR_OK || st.is_dir || st.size == 0) {
-      this->job_finished_(job == Job::SAV_LOAD);
+  if (job == Job::SAV_LOAD || job == Job::STATE_LOAD || job == Job::SLOT_TIMES) {
+    const storage::StorageError err = this->job_stat_(job == Job::SLOT_TIMES ? 1 : this->job_slot_);
+    if (err == storage::StorageError::STORAGE_ERROR_NOT_READY) {
+      this->job_ = Job::NONE;
+      this->job_wanted_ = job;
+    } else if (err != storage::StorageError::STORAGE_ERROR_OK) {
+      this->job_finished_(false);
+    }
+    return;
+  }
+  const char *rel = nullptr;
+  if (this->job_target_(this->job_slot_, &rel) == nullptr) {
+    this->job_finished_(false);
+    return;
+  }
+  if (job == Job::SAV_STORE) {
+    size_t sram_size = 0;
+    uint8_t *sram = this->core_->sram(&sram_size);
+    if (sram == nullptr) {
+      this->job_finished_(false);
       return;
     }
-    if (job == Job::SAV_LOAD) {
-      if (sram == nullptr || st.size > sram_size) {
-        this->job_finished_(false);
-        return;
-      }
-      this->job_data_ = sram;
-    } else {
-#ifdef USE_STORAGE_TRANSFER_BUFFER
-      if (storage::global_transfer_buffer != nullptr && st.size <= storage::global_transfer_buffer->capacity())
-        this->state_buf_ = storage::global_transfer_buffer->try_acquire(static_cast<size_t>(st.size));
-#endif
-      if (this->state_buf_ == nullptr) {
-        this->job_finished_(false);
-        return;
-      }
-      this->job_data_ = this->state_buf_;
-    }
-    this->job_len_ = static_cast<size_t>(st.size);
-    this->job_write_ = false;
+    this->job_data_ = sram;
+    this->job_len_ = sram_size;
+    this->job_crc_ = esp_rom_crc32_le(0, sram, static_cast<uint32_t>(sram_size));
   } else {
-    if (job == Job::SAV_STORE) {
-      if (sram == nullptr) {
-        this->job_finished_(false);
-        return;
-      }
-      this->job_data_ = sram;
-      this->job_len_ = sram_size;
-      this->job_crc_ = esp_rom_crc32_le(0, sram, static_cast<uint32_t>(sram_size));
-    } else {
 #ifdef USE_STORAGE_TRANSFER_BUFFER
-      if (storage::global_transfer_buffer != nullptr) {
-        const size_t cap = std::min<size_t>(STATE_MAX, storage::global_transfer_buffer->capacity());
-        this->state_buf_ = cap != 0 ? storage::global_transfer_buffer->try_acquire(cap) : nullptr;
-        if (this->state_buf_ != nullptr)
-          this->job_len_ = this->core_->save_state(this->state_buf_, cap);
-      }
-#endif
-      if (this->state_buf_ == nullptr || this->job_len_ == 0) {
-        this->job_finished_(false);
-        return;
-      }
-      this->job_data_ = this->state_buf_;
+    if (storage::global_transfer_buffer != nullptr) {
+      const size_t cap = std::min<size_t>(STATE_MAX, storage::global_transfer_buffer->capacity());
+      this->state_buf_ = cap != 0 ? storage::global_transfer_buffer->try_acquire(cap) : nullptr;
+      if (this->state_buf_ != nullptr)
+        this->job_len_ = this->core_->save_state(this->state_buf_, cap);
     }
-    this->job_write_ = true;
+#endif
+    if (this->state_buf_ == nullptr || this->job_len_ == 0) {
+      this->job_finished_(false);
+      return;
+    }
+    this->job_data_ = this->state_buf_;
+  }
+  this->job_write_ = true;
+  this->job_stream_open_();
+}
+
+storage::PathStorage *Emulator::job_target_(uint8_t slot, const char **rel) {
+  char suffix[8];
+  if (this->job_ == Job::SAV_LOAD || this->job_ == Job::SAV_STORE) {
+    strcpy(suffix, ".sav");
+  } else {
+    snprintf(suffix, sizeof(suffix), ".st%u", static_cast<unsigned>(slot));
+  }
+  if (storage::global_storage_worker == nullptr || storage::global_storage_registry == nullptr ||
+      this->core_ == nullptr || !this->side_path_(this->job_path_, sizeof(this->job_path_), suffix))
+    return nullptr;
+  return storage::global_storage_registry->resolve_path(this->job_path_, rel);
+}
+
+storage::StorageError Emulator::job_stat_(uint8_t slot) {
+  const char *rel = nullptr;
+  storage::PathStorage *ps = this->job_target_(slot, &rel);
+  if (ps == nullptr)
+    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  RAMAllocator<storage::FileStat> alloc(RAMAllocator<storage::FileStat>::ALLOC_EXTERNAL);
+  this->stat_ = alloc.allocate(1);
+  if (this->stat_ == nullptr)
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
+  *this->stat_ = storage::FileStat{};
+  const storage::StorageError err = storage::global_storage_worker->async_stat(
+      ps, rel, this->stat_, [this](storage::StorageError e) { this->job_stat_done_(e); });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    alloc.deallocate(this->stat_, 1);
+    this->stat_ = nullptr;
+  }
+  return err;
+}
+
+void Emulator::job_stat_done_(storage::StorageError e) {
+  const bool found = e == storage::StorageError::STORAGE_ERROR_OK && !this->stat_->is_dir;
+  const uint64_t size = this->stat_->size;
+  const uint32_t mtime = this->stat_->mtime;
+  RAMAllocator<storage::FileStat>(RAMAllocator<storage::FileStat>::ALLOC_EXTERNAL).deallocate(this->stat_, 1);
+  this->stat_ = nullptr;
+  if (this->job_ == Job::SLOT_TIMES) {
+    this->slot_times_[this->job_done_++] = !found ? 0 : mtime != 0 ? mtime : 1;
+    if (this->job_done_ >= SLOTS || this->state_ != State::PAUSED ||
+        this->job_stat_(static_cast<uint8_t>(this->job_done_ + 1)) != storage::StorageError::STORAGE_ERROR_OK)
+      this->job_finished_(true);
+    return;
+  }
+  if (!found || size == 0) {
+    const bool no_file = found || e == storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    this->job_finished_(this->job_ == Job::SAV_LOAD && no_file);
+    return;
+  }
+  if (this->job_ == Job::SAV_LOAD) {
+    size_t sram_size = 0;
+    uint8_t *sram = this->core_->sram(&sram_size);
+    if (sram == nullptr || size > sram_size) {
+      this->job_finished_(false);
+      return;
+    }
+    this->job_data_ = sram;
+  } else {
+#ifdef USE_STORAGE_TRANSFER_BUFFER
+    if (storage::global_transfer_buffer != nullptr && size <= storage::global_transfer_buffer->capacity())
+      this->state_buf_ = storage::global_transfer_buffer->try_acquire(static_cast<size_t>(size));
+#endif
+    if (this->state_buf_ == nullptr) {
+      this->job_finished_(false);
+      return;
+    }
+    this->job_data_ = this->state_buf_;
+  }
+  this->job_len_ = static_cast<size_t>(size);
+  this->job_write_ = false;
+  this->job_stream_open_();
+}
+
+void Emulator::job_stream_open_() {
+  storage::StorageWorker *worker = storage::global_storage_worker;
+  const char *rel = nullptr;
+  storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->job_path_, &rel);
+  if (ps == nullptr) {
+    this->job_finished_(false);
+    return;
   }
   auto opened = [this](storage::StorageError e) {
     if (e != storage::StorageError::STORAGE_ERROR_OK) {
@@ -1226,13 +1272,17 @@ void Emulator::job_begin_() {
       return;
     }
     if (this->job_write_) {
-      this->job_write_next_();
+      this->job_write_all_();
     } else {
       this->job_read_next_();
     }
   };
   const storage::StorageError err = this->job_write_ ? worker->begin_write(ps, rel, &this->job_stream_, opened)
                                                      : worker->begin_read(ps, rel, &this->job_stream_, opened);
+  if (err == storage::StorageError::STORAGE_ERROR_NOT_READY) {
+    this->job_open_due_ = true;
+    return;
+  }
   if (err != storage::StorageError::STORAGE_ERROR_OK) {
     this->job_finished_(false);
     return;
@@ -1241,9 +1291,9 @@ void Emulator::job_begin_() {
 }
 
 void Emulator::job_read_next_() {
-  const size_t want = std::min<size_t>(READ_CHUNK, this->job_len_ - this->job_done_);
   const storage::StorageError err = storage::global_storage_worker->read_chunk(
-      this->job_stream_, this->job_data_ + this->job_done_, want, &this->job_chunk_, [this](storage::StorageError e) {
+      this->job_stream_, this->job_data_ + this->job_done_, this->job_len_ - this->job_done_, &this->job_chunk_,
+      [this](storage::StorageError e) {
         if (e != storage::StorageError::STORAGE_ERROR_OK || this->job_chunk_ == 0) {
           this->job_close_(e != storage::StorageError::STORAGE_ERROR_OK ? e
                                                                        : storage::StorageError::STORAGE_ERROR_READ_ERROR);
@@ -1260,20 +1310,12 @@ void Emulator::job_read_next_() {
     this->job_close_(err);
 }
 
-void Emulator::job_write_next_() {
-  this->job_chunk_ = std::min<size_t>(READ_CHUNK, this->job_len_ - this->job_done_);
+void Emulator::job_write_all_() {
   const storage::StorageError err = storage::global_storage_worker->write_chunk(
-      this->job_stream_, this->job_data_ + this->job_done_, this->job_chunk_, [this](storage::StorageError e) {
-        if (e != storage::StorageError::STORAGE_ERROR_OK) {
-          this->job_close_(e);
-          return;
-        }
-        this->job_done_ += this->job_chunk_;
-        if (this->job_done_ >= this->job_len_) {
-          this->job_close_(storage::StorageError::STORAGE_ERROR_OK);
-          return;
-        }
-        this->job_write_next_();
+      this->job_stream_, this->job_data_, this->job_len_, [this](storage::StorageError e) {
+        if (e == storage::StorageError::STORAGE_ERROR_OK)
+          this->job_done_ = this->job_len_;
+        this->job_close_(e);
       });
   if (err != storage::StorageError::STORAGE_ERROR_OK)
     this->job_close_(err);
@@ -1307,8 +1349,14 @@ void Emulator::job_finished_(bool ok) {
       this->sram_crc_ = sram != nullptr ? esp_rom_crc32_le(0, sram, static_cast<uint32_t>(size)) : 0;
       if (!ok)
         ESP_LOGW(TAG, "%s not read", this->job_path_);
-      if (this->state_ == State::LOADING && !this->task_stop_.load(std::memory_order_acquire))
-        this->ready_();
+      if (this->state_ != State::LOADING || this->task_stop_.load(std::memory_order_acquire))
+        break;
+      // Started without its save, the game would write over it later
+      if (!ok) {
+        this->fail_("the saved game cannot be read");
+        return;
+      }
+      this->ready_();
       break;
     }
     case Job::SAV_STORE:
@@ -1337,6 +1385,8 @@ void Emulator::job_finished_(bool ok) {
       break;
   }
   this->job_release_();
+  if ((job == Job::SAV_STORE || job == Job::STATE_SAVE) && this->state_ == State::PAUSED && !this->resume_pending_)
+    this->job_wanted_ = Job::SLOT_TIMES;
   this->state_callbacks_.call();
   if (this->resume_pending_ && this->state_ == State::PAUSED && !this->busy())
     this->resume();

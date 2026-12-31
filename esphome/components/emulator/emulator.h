@@ -98,7 +98,7 @@ class Emulator : public Component
   enum class State : uint8_t { IDLE, LOADING, LINKING, WAIT_PANEL, RUNNING, PAUSING, PAUSED, STOPPING };
   enum class LinkMode : uint8_t { OFF, HOST, JOIN };
   enum class LinkState : uint8_t { OFF, WAITING, CONNECTED, LOST };
-  enum class Job : uint8_t { NONE, SAV_LOAD, SAV_STORE, STATE_SAVE, STATE_LOAD };
+  enum class Job : uint8_t { NONE, SAV_LOAD, SAV_STORE, STATE_SAVE, STATE_LOAD, SLOT_TIMES };
   static constexpr uint8_t SLOTS = 4;
 
   Emulator() = default;
@@ -195,7 +195,7 @@ class Emulator : public Component
   void resume();
   bool save_state(uint8_t slot);
   bool load_state(uint8_t slot);
-  uint32_t slot_time(uint8_t slot);
+  uint32_t slot_time(uint8_t slot) const;
   bool busy() const { return this->job_ != Job::NONE || this->job_wanted_ != Job::NONE; }
   State state() const { return this->state_; }
   bool active() const { return this->state_ != State::IDLE; }
@@ -216,7 +216,6 @@ class Emulator : public Component
   static constexpr size_t MAX_KEYS = 48;
   static constexpr size_t MAX_MENU_KEYS = 4;
   static constexpr size_t MAX_PIECES = 96;
-  static constexpr size_t READ_CHUNK = 64 * 1024;
   static constexpr uint32_t TASK_STACK = 8192;
   static constexpr UBaseType_t TASK_PRIORITY = 11;
   static constexpr int64_t PACE_CATCH_UP_FRAMES = 3;
@@ -339,8 +338,12 @@ class Emulator : public Component
   bool side_path_(char *out, size_t len, const char *suffix) const;
   bool sram_changed_();
   void job_begin_();
+  storage::PathStorage *job_target_(uint8_t slot, const char **rel);
+  storage::StorageError job_stat_(uint8_t slot);
+  void job_stat_done_(storage::StorageError e);
+  void job_stream_open_();
   void job_read_next_();
-  void job_write_next_();
+  void job_write_all_();
   void job_close_(storage::StorageError err);
   void job_finished_(bool ok);
   void job_release_();
@@ -507,7 +510,10 @@ class Emulator : public Component
   static constexpr size_t STATE_MAX = 768 * 1024;
   Job job_{Job::NONE};
   Job job_wanted_{Job::NONE};
+  // Every stream of the storage worker was in use
+  bool job_open_due_{false};
   uint8_t job_slot_{1};
+  uint32_t slot_times_[SLOTS]{};
   bool job_write_{false};
   bool job_open_{false};
   storage::StreamHandle job_stream_{};

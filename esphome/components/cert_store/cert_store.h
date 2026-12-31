@@ -97,7 +97,6 @@ class CertStore : public Component {
   void list_names(NamesCallback &&done);
 
  protected:
-  static constexpr size_t READ_CHUNK = 2048;
   static constexpr size_t MAX_BYTES = 10240;
   static constexpr size_t NVS_CHUNK = 3800;
   static constexpr uint8_t PEM_CHUNKS = (MAX_BYTES + NVS_CHUNK - 1) / NVS_CHUNK;
@@ -144,6 +143,7 @@ class CertStore : public Component {
   void deliver_pem_();
   void finish_(storage::StorageError err);
   bool read_path_(const char *path);
+  void on_stat_(storage::PathStorage *ps, const std::string &name, storage::StorageError err);
   void issue_read_();
   void on_open_(storage::StorageError err);
   void on_read_(storage::StorageError err);
@@ -214,6 +214,7 @@ class CertStore : public Component {
       RAMAllocator<IdleWaiter>(RAMAllocator<IdleWaiter>::ALLOC_EXTERNAL)};
   NvsJob *job_{nullptr};
   char path_[storage::STORAGE_VFS_PATH_MAX + 1]{};
+  storage::FileStat stat_{};
   storage::StreamHandle stream_{};
   bool stream_open_{false};
   uint8_t *buf_{nullptr};
