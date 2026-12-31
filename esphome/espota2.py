@@ -81,6 +81,7 @@ RESPONSE_ERROR_BOOTLOADER_UPDATE = 0x92
 RESPONSE_ERROR_VERSION_DOWNGRADE = 0x93
 RESPONSE_ERROR_ENCRYPTION_REQUIRED = 0x94
 RESPONSE_ERROR_UPDATE_BUSY = 0x95
+RESPONSE_ERROR_UPDATE_FILE = 0x97
 RESPONSE_ERROR_UNKNOWN = 0xFF
 
 OTA_VERSION_1_0 = 1
@@ -312,6 +313,10 @@ _ERROR_MESSAGES: dict[int, str] = {
     RESPONSE_ERROR_UPDATE_BUSY: (
         "The device is busy with another update that writes to its flash. "
         "Wait for it to finish, then retry."
+    ),
+    RESPONSE_ERROR_UPDATE_FILE: (
+        "The device only takes update files made for its board and display, not a "
+        "plain firmware image. Its log names what does not fit."
     ),
     RESPONSE_ERROR_UNKNOWN: "Unknown error from ESP",
 }

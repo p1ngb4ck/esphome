@@ -394,6 +394,9 @@ class Application {
 
   void safe_reboot();
 
+  void set_reboot_locked(bool locked) { this->reboot_locked_ = locked; }
+  bool is_reboot_locked() const { return this->reboot_locked_; }
+
   /// Run the safe shutdown hooks, give components up to timeout_ms to tear down, then run the powerdown hooks.
   void safe_shutdown(uint32_t timeout_ms);
 
@@ -560,6 +563,9 @@ class Application {
   /// (which is a friend) to decide whether to clear the corresponding bit on
   /// this->app_state_ (the app-wide "any component has this status" indicator).
   bool any_component_has_status_flag_(uint8_t flag) const;
+
+  bool reboot_refused_() const;
+  bool reboot_locked_{false};
 
   /// Register a component, detecting loop() override at compile time.
   /// Uses HasLoopOverride<T> which handles ambiguous &T::loop from multiple inheritance.

@@ -742,6 +742,7 @@ void ESPHomeOTAComponent::handle_data_() {
   }
 #endif
   App.safe_reboot();
+  return;
 
 error:
   this->data_write_byte_(static_cast<uint8_t>(error_code));

@@ -452,6 +452,10 @@ bool SafeModeComponent::switch_to_safe_mode() {
 void SafeModeComponent::go_normal() {
   if (global_safe_level == LEVEL_NORMAL)
     return;
+  if (App.is_reboot_locked()) {
+    ESP_LOGW(TAG, "Safe mode stays on while a firmware is being written");
+    return;
+  }
   if (this->setup_cut_) {
     ESP_LOGI(TAG, "Restarting without safe mode");
     this->clean_rtc();

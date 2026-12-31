@@ -58,6 +58,7 @@ class FirmwareUpdateComponent final : public ota::OTAComponent {
 #endif
 #ifdef USE_FIRMWARE_UPDATE_ASYNC
   bool start_async_();
+  void begin_async_(storage::PathStorage *ps, const std::string &rel, uint64_t size);
   void read_next_();
   void on_chunk_(storage::StorageError err);
   void finish_async_(uint8_t status);
@@ -66,6 +67,8 @@ class FirmwareUpdateComponent final : public ota::OTAComponent {
   storage::StreamHandle stream_{};
   md5::MD5Digest md5_{};
   uint8_t *buf_{nullptr};
+  size_t buf_size_{0};
+  bool buf_own_{false};
   uint64_t total_{0};
   uint64_t offset_{0};
   size_t got_{0};

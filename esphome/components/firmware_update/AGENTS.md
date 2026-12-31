@@ -9,5 +9,8 @@ and state apply.
 - The flash engine (app slot, partition table, combined images with `allow_partition_access`) belongs to the `ota`
   component and is linked, not duplicated.
 - `automation.h`: `firmware_update.flash` with an optional templated path.
+- With an update file handler registered in `ota` (`get_update_file_handler()`, the package manager in one-partition
+  builds) `flash()` only hands the path over: the handler checks, loads and writes the update file and restarts. A plain
+  app image is refused then. No dependency on package_manager; without a handler everything above holds.
 - One update at a time (`is_running()`); a failure reports through the OTA error trigger and leaves the running
   firmware untouched.

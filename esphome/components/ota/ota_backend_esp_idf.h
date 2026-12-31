@@ -7,14 +7,39 @@
 
 #include <esp_ota_ops.h>
 
+#include <memory>
+#include <string>
+
 namespace esphome::ota {
 
 #if defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
 struct PsramFree {
   void operator()(uint8_t *data) const;
 };
+using PsramBlock = std::unique_ptr<uint8_t[], PsramFree>;
+
+inline constexpr const char *NOT_UPDATE_FILE = "Not an update file: create one with the web flasher";
+
+/// Takes every firmware from here on, a plain app image is refused then
+class UpdateFileHandler {
+ public:
+  /// The whole file, received and MD5 checked; OK: the handler writes it
+  virtual OTAResponseTypes update_stream(PsramBlock &&file, size_t size) = 0;
+  virtual bool update_path(const std::string &path) = 0;
+  virtual const char *update_error() const = 0;
+
+ protected:
+  ~UpdateFileHandler() = default;
+};
+void set_update_file_handler(UpdateFileHandler *handler);
+UpdateFileHandler *get_update_file_handler();
 
 bool is_app_image(const uint8_t *head, size_t len);
+/// Over the running app, then verified; may run in an own task
+OTAResponseTypes write_running_app(const uint8_t *image, size_t size, void (*progress)(void *context, float percent),
+                                   void *context);
+/// Any place of the flash, erased first; for a move to another partition table
+bool write_flash(uint32_t address, const uint8_t *data, size_t size, size_t erase_size);
 #endif
 
 #ifdef USE_OTA_PARTITIONS
@@ -133,7 +158,7 @@ class IDFOTABackend final {
   size_t data_stream_pos_{0};
   bool data_active_{false};
 #ifdef USE_OTA_SELF_UPDATE
-  std::unique_ptr<uint8_t[], PsramFree> self_image_;
+  PsramBlock self_image_;
   size_t self_have_{0};
   void (*write_progress_)(void *context, float percent){nullptr};
   void *write_progress_context_{nullptr};

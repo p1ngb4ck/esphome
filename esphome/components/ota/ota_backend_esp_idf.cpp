@@ -52,6 +52,10 @@ OTAResponseTypes IDFOTABackend::write_app_(const uint8_t *data, size_t len) {
 
 OTAResponseTypes IDFOTABackend::decide_stream_head_() {
   this->head_decided_ = true;
+#ifdef USE_OTA_SELF_UPDATE
+  if (get_update_file_handler() != nullptr)
+    return this->self_image_begin_();
+#endif
   if (memcmp(this->head_buf_, PREFILL_MAGIC, sizeof(PREFILL_MAGIC)) != 0) {
 #ifdef USE_OTA_SELF_UPDATE
     if (this->partition_ == esp_ota_get_running_partition())
@@ -388,8 +392,12 @@ OTAResponseTypes IDFOTABackend::end() {
       return result;
   }
 #ifdef USE_OTA_SELF_UPDATE
-  if (this->self_image_ != nullptr)
+  if (this->self_image_ != nullptr) {
+    // The handler takes the lock itself once this backend is gone
+    if (get_update_file_handler() != nullptr)
+      return this->self_image_finish_();
     return this->hold_lock_if_ok_(this->self_image_finish_());
+  }
 #endif
   if (!this->is_app_or_bootloader_update_()) {
     return OTA_RESPONSE_ERROR_UNSUPPORTED_OTA_TYPE;

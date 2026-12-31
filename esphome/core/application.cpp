@@ -500,7 +500,15 @@ bool Application::any_component_has_status_flag_(uint8_t flag) const {
   return false;
 }
 
+bool Application::reboot_refused_() const {
+  if (this->reboot_locked_)
+    ESP_LOGW(TAG, "No reboot while the firmware is being written");
+  return this->reboot_locked_;
+}
+
 void Application::reboot() {
+  if (this->reboot_refused_())
+    return;
   ESP_LOGI(TAG, "Forcing a reboot");
   for (auto &component : std::ranges::reverse_view(this->components_)) {
     component->on_shutdown();
@@ -510,6 +518,8 @@ void Application::reboot() {
   arch_restart();
 }
 void Application::safe_reboot() {
+  if (this->reboot_refused_())
+    return;
   ESP_LOGI(TAG, "Rebooting safely");
   this->safe_shutdown(TEARDOWN_TIMEOUT_REBOOT_MS);
   arch_restart();

@@ -22,7 +22,7 @@ static const char *const TAG = "firmware_update";
 // Firmware read chunk size. One reused buffer on the stack -- never the whole image in RAM.
 static constexpr size_t CHUNK_SIZE = 1024;
 #ifdef USE_FIRMWARE_UPDATE_ASYNC
-static constexpr size_t ASYNC_CHUNK_SIZE = 4096;
+static constexpr size_t ASYNC_CHUNK_SIZE = 65536;
 static constexpr uint32_t ASYNC_PROGRESS_MS = 250;
 #endif
 
@@ -166,6 +166,17 @@ void FirmwareUpdateComponent::flash() {
     this->fail_("No firmware selected");
     return;
   }
+#if defined(USE_ESP32) && defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
+  if (auto *handler = ota::get_update_file_handler(); handler != nullptr) {
+    if (!handler->update_path(this->path_)) {
+      this->fail_(handler->update_error());
+#ifdef USE_OTA_STATE_LISTENER
+      this->notify_state_(ota::OTA_ERROR, 0.0f, ota::OTA_RESPONSE_ERROR_UPDATE_FILE);
+#endif
+    }
+    return;
+  }
+#endif
 #ifdef USE_FIRMWARE_UPDATE_ASYNC
   if (this->running_) {
     ESP_LOGW(TAG, "An update is already running");
@@ -353,34 +364,67 @@ uint8_t FirmwareUpdateComponent::stream_from_storage_(ota::OTABackendPtr &backen
 
 #ifdef USE_FIRMWARE_UPDATE_ASYNC
 bool FirmwareUpdateComponent::start_async_() {
-  storage::TransferBuffer *tb = storage::global_transfer_buffer;
-  if (storage::global_storage_worker == nullptr || storage::global_storage_registry == nullptr || tb == nullptr)
+  if (storage::global_storage_worker == nullptr || storage::global_storage_registry == nullptr)
     return false;
   const char *rel_raw = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->path_.c_str(), &rel_raw);
   if (ps == nullptr || rel_raw == nullptr)
     return false;
   const std::string rel(rel_raw);
-  storage::FileStat st{};
-  if (ps->stat(rel.c_str(), &st) != storage::StorageError::STORAGE_ERROR_OK || st.is_dir || st.size == 0)
-    return false;
-  this->buf_ = tb->try_acquire(ASYNC_CHUNK_SIZE);
-  if (this->buf_ == nullptr)
-    return false;
-
-  ESP_LOGI(TAG, "Firmware size: %llu bytes", static_cast<unsigned long long>(st.size));
   this->running_ = true;
   this->update_started_ = false;
-  this->total_ = st.size;
+  auto *stat = RAMAllocator<storage::FileStat>().allocate(1);
+  if (stat == nullptr) {
+    this->fail_("Not enough free memory");
+    this->finish_async_(ota::OTA_RESPONSE_ERROR_UNKNOWN);
+    return true;
+  }
+  *stat = storage::FileStat{};
+  const storage::StorageError err = storage::global_storage_worker->async_stat(
+      ps, rel.c_str(), stat, [this, ps, rel, stat](storage::StorageError e) {
+        const uint64_t size = stat->is_dir ? 0 : stat->size;
+        RAMAllocator<storage::FileStat>().deallocate(stat, 1);
+        if (e != storage::StorageError::STORAGE_ERROR_OK || size == 0) {
+          ESP_LOGE(TAG, "'%s' is not a readable firmware file (%s)", this->path_.c_str(), storage::error_to_string(e));
+          this->finish_async_(ota::OTA_RESPONSE_ERROR_UNKNOWN);
+          return;
+        }
+        this->begin_async_(ps, rel, size);
+      });
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    ESP_LOGE(TAG, "Cannot stat '%s' (%s)", this->path_.c_str(), storage::error_to_string(err));
+    RAMAllocator<storage::FileStat>().deallocate(stat, 1);
+    this->finish_async_(ota::OTA_RESPONSE_ERROR_UNKNOWN);
+  }
+  return true;
+}
+
+void FirmwareUpdateComponent::begin_async_(storage::PathStorage *ps, const std::string &rel, uint64_t size) {
+  storage::TransferBuffer *tb = storage::global_transfer_buffer;
+  this->buf_size_ = tb != nullptr ? std::min(ASYNC_CHUNK_SIZE, tb->capacity()) : 0;
+  this->buf_ = this->buf_size_ != 0 ? tb->try_acquire(this->buf_size_) : nullptr;
+  this->buf_own_ = this->buf_ == nullptr;
+  if (this->buf_own_) {
+    this->buf_size_ = ASYNC_CHUNK_SIZE;
+    this->buf_ = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(this->buf_size_);
+  }
+  if (this->buf_ == nullptr) {
+    this->fail_("Not enough free PSRAM");
+    this->finish_async_(ota::OTA_RESPONSE_ERROR_UNKNOWN);
+    return;
+  }
+
+  ESP_LOGI(TAG, "Firmware size: %llu bytes", static_cast<unsigned long long>(size));
+  this->total_ = size;
   this->offset_ = 0;
   this->last_progress_ = millis();
   this->md5_.init();
   this->backend_ = ota::make_ota_backend();
-  const auto begin_result = this->backend_->begin(static_cast<size_t>(st.size));
+  const auto begin_result = this->backend_->begin(static_cast<size_t>(size));
   if (begin_result != ota::OTA_RESPONSE_OK) {
     ESP_LOGE(TAG, "backend->begin error: %d", begin_result);
     this->finish_async_(begin_result);
-    return true;
+    return;
   }
   this->stream_open_ = true;
   const storage::StorageError err =
@@ -397,11 +441,10 @@ bool FirmwareUpdateComponent::start_async_() {
     this->stream_open_ = false;
     this->finish_async_(ota::OTA_RESPONSE_ERROR_UNKNOWN);
   }
-  return true;
 }
 
 void FirmwareUpdateComponent::read_next_() {
-  const size_t want = static_cast<size_t>(std::min<uint64_t>(ASYNC_CHUNK_SIZE, this->total_ - this->offset_));
+  const size_t want = static_cast<size_t>(std::min<uint64_t>(this->buf_size_, this->total_ - this->offset_));
   this->got_ = 0;
   const storage::StorageError err = storage::global_storage_worker->read_chunk(
       this->stream_, this->buf_, want, &this->got_, [this](storage::StorageError e) { this->on_chunk_(e); });
@@ -465,7 +508,11 @@ void FirmwareUpdateComponent::finish_async_(uint8_t status) {
     this->stream_open_ = false;
   }
   if (this->buf_ != nullptr) {
-    storage::global_transfer_buffer->release();
+    if (this->buf_own_) {
+      RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).deallocate(this->buf_, this->buf_size_);
+    } else {
+      storage::global_transfer_buffer->release();
+    }
     this->buf_ = nullptr;
   }
   this->running_ = false;
