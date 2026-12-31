@@ -4,7 +4,15 @@ from esphome.components import network, update
 from esphome.components.http_request import CONF_HTTP_REQUEST_ID, HttpRequestComponent
 from esphome.components.time import RealTimeClock
 import esphome.config_validation as cv
-from esphome.const import CONF_CHANNEL, CONF_FILE, CONF_ID, CONF_TIME_ID, CONF_TRIGGER_ID
+from esphome.const import (
+    CONF_CHANNEL,
+    CONF_CHECK,
+    CONF_FILE,
+    CONF_ID,
+    CONF_ON_ERROR,
+    CONF_TIME_ID,
+    CONF_TRIGGER_ID,
+)
 from esphome.types import ConfigType
 
 from .. import PackageManager, package_manager_ns
@@ -35,9 +43,7 @@ UpdateFileReadAction = package_manager_ns.class_(
 
 CONF_PACKAGE_MANAGER_ID = "package_manager_id"
 CONF_AUTOMATIC = "automatic"
-CONF_CHECK = "check"
 CONF_ON_CHANGE = "on_change"
-CONF_ON_ERROR = "on_error"
 CONF_ON_PROGRESS = "on_progress"
 CONF_ON_READ = "on_read"
 
