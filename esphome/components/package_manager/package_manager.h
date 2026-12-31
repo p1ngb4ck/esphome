@@ -1009,6 +1009,7 @@ class PackageManager : public Component,
   binary_storage::LittleFSMount *ramdisk_fs_{nullptr};
 #endif
   bool bundle_hold_{false};
+  bool bundle_last_{false};
   void core_next_(bool ok);
   void core_end_(bool ok);
   void core_finish_(bool ok);

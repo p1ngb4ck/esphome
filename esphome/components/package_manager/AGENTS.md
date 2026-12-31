@@ -171,6 +171,16 @@ ESPHome writes the whole file into its free OTA slot and starts it there: it che
 - Option values and feature choices for packages that are not installed yet are kept over a restart (`parked`, written at
   `core_resume`, without those of installed packages).
 
+### A coprocessor firmware beside the corepackages
+Chosen in the flasher, it lies in the bundle (`c6.json` and its images) on both ways, USB and update file, so on `/ramdisk`.
+
+- Part of the coreinstall: all corepackages are installed and loaded, `esp32_hosted` has its connection, then `Esp32HostedUpdate` sets up,
+  right before Wi-Fi. Is `/ramdisk/c6.json` there, it runs the coprocessor's own update at once and holds the setup until that has
+  ended (`can_proceed()`): nothing to stop, no safe mode, no restart. No file: nothing waits. Without the RAM disk (every other start) it
+  sets up after Wi-Fi as before (`get_setup_priority()`; the components are sorted again once the corepackages are loaded).
+- Failed or already installed: the setup goes on with the firmware the coprocessor has; the page shows why.
+- The bundle's other files stay until the corepackages are up: `core_resume()` gives them back when no setup follows (`bundle_last_`).
+
 ### What a restore keeps
 - A name leaves the saved list only when every enabled repository gave its index (`index_complete_`): a failed download
   is no proof that the package is gone.

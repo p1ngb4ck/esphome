@@ -121,6 +121,10 @@ constexpr uint32_t INITIAL_CHECK_INTERVAL_ID = 0;
 static const char *const ESP_HOSTED_VERSION_STR = STRINGIFY(ESP_HOSTED_VERSION_MAJOR_1) "." STRINGIFY(
     ESP_HOSTED_VERSION_MINOR_1) "." STRINGIFY(ESP_HOSTED_VERSION_PATCH_1);
 static const char *const OFFLOAD_MARK = "+xbt.";
+#ifdef USE_ESP32_HOSTED_STAGED_UPDATE
+// Comes with the corepackages, over USB and in an update file
+static const char *const STAGED_MANIFEST = "/ramdisk/c6.json";
+#endif
 
 struct Version {
   int major{0};
@@ -192,9 +196,63 @@ void Esp32HostedUpdate::version_take_() {
 }
 
 void Esp32HostedUpdate::slot_ask_() {
-  if (!this->flash_task_.create(slot_boot_task_, "c6_slot", UPDATE_TASK_STACK, this, UPDATE_TASK_PRIORITY, true))
-    ESP_LOGE(TAG, "No task for the coprocessor's state");
+  if (this->flash_task_.create(slot_boot_task_, "c6_slot", UPDATE_TASK_STACK, this, UPDATE_TASK_PRIORITY, true))
+    return;
+  ESP_LOGE(TAG, "No task for the coprocessor's state");
+#ifdef USE_ESP32_HOSTED_STAGED_UPDATE
+  this->staged_ = Staged::NONE;
+#endif
 }
+
+#ifdef USE_ESP32_HOSTED_STAGED_UPDATE
+storage::PathStorage *Esp32HostedUpdate::staged_disk_(const char **rel) {
+  return storage::global_storage_registry != nullptr
+             ? storage::global_storage_registry->resolve_path(STAGED_MANIFEST, rel)
+             : nullptr;
+}
+
+void Esp32HostedUpdate::staged_look_() {
+  const char *rel = nullptr;
+  storage::PathStorage *ps = staged_disk_(&rel);
+  if (!this->releases_ || ps == nullptr || rel == nullptr || storage::global_storage_worker == nullptr ||
+      !coprocessor_ready())
+    return;
+  this->staged_ = Staged::LOOK;
+  const storage::StorageError err =
+      storage::global_storage_worker->async_stat(ps, rel, &this->stat_, [this](storage::StorageError e) {
+        if (this->staged_ != Staged::LOOK)
+          return;
+        if (e == storage::StorageError::STORAGE_ERROR_OK) {
+          this->staged_ = Staged::FOUND;
+          this->staged_next_();
+          return;
+        }
+        // The way back to the main firmware still holds the setup
+        this->staged_ = this->busy_ ? Staged::RUNS : Staged::NONE;
+        if (this->slot_known_ && !this->busy_)
+          this->slot_checked_(false);
+      });
+  if (err != storage::StorageError::STORAGE_ERROR_OK)
+    this->staged_ = Staged::NONE;
+}
+
+void Esp32HostedUpdate::staged_next_() {
+  if (this->busy_ || !this->slot_known_)
+    return;
+  if (this->staged_ == Staged::FOUND) {
+    ESP_LOGI(TAG, "Coprocessor firmware beside the corepackages: update before Wi-Fi");
+    this->staged_ = Staged::RUNS;
+    this->set_storage_path(STAGED_MANIFEST);
+    this->perform(false);
+  } else if (this->staged_ == Staged::RUNS) {
+    const std::string summary = this->update_info_.summary;
+    this->set_storage_path("");
+    this->update_info_.summary = summary;
+    this->publish_state();
+    this->staged_ = Staged::NONE;
+  }
+}
+#endif
 
 void Esp32HostedUpdate::hosted_ready_() {
   this->version_take_();
@@ -259,6 +317,9 @@ void Esp32HostedUpdate::setup() {
       this->time_->add_on_time_sync_callback([this]() { this->clock_set_(); });
 #endif
   }
+#endif
+#ifdef USE_ESP32_HOSTED_STAGED_UPDATE
+  this->staged_look_();
 #endif
   if (global_esp32_hosted != nullptr)
     global_esp32_hosted->when_ready([this]() { this->hosted_ready_(); });
@@ -1036,6 +1097,7 @@ void Esp32HostedUpdate::install_failed_(const LogString *what) {
   this->step_set_(UpdateStep::IDLE);
   this->progress_trigger_.trigger(what != nullptr ? -1 : 100);
   this->leave_safe_();
+  this->staged_next_();
 }
 
 bool Esp32HostedUpdate::stops_everything_() const {
@@ -1049,7 +1111,7 @@ bool Esp32HostedUpdate::stops_everything_() const {
 void Esp32HostedUpdate::enter_safe_() {
   this->step_set_(UpdateStep::SAFE_MODE);
 #if defined(USE_ESP32_HOSTED_UPDATE_SAFE_MODE) && defined(USE_SAFE_MODE_SPLIT)
-  if (this->safe_mode_ != nullptr) {
+  if (this->safe_mode_ != nullptr && !this->is_staged_()) {
     if (this->safe_mode_->get_level() == safe_mode::LEVEL_NORMAL) {
       this->await_safe_ = true;
       this->normal_after_flash_ = true;
@@ -1385,7 +1447,7 @@ void Esp32HostedUpdate::load_done_(const LogString *problem) {
     return;
   }
 #if defined(USE_ESP32_HOSTED_UPDATE_SAFE_MODE) && defined(USE_SAFE_MODE_SPLIT)
-  if (this->safe_mode_ != nullptr && !this->safe_mode_->is_safe_ready()) {
+  if (this->safe_mode_ != nullptr && !this->is_staged_() && !this->safe_mode_->is_safe_ready()) {
     this->normal_after_flash_ = false;
     this->install_failed_(LOG_STR("Safe mode was left"));
     return;
@@ -1404,7 +1466,7 @@ static bool other_network() {
 void Esp32HostedUpdate::update_announce_() {
   this->step_set_(UpdateStep::STOP);
   this->progress_trigger_.trigger(0);
-  if (other_network()) {
+  if (this->is_staged_() || other_network()) {
     this->update_start_();
     return;
   }
@@ -1517,6 +1579,10 @@ void Esp32HostedUpdate::slot_checked_(bool boot_main) {
     this->perform(this->force_);
     return;
   }
+  if (this->is_staged_() && !boot_main) {
+    this->staged_next_();
+    return;
+  }
   if (this->slot_.minimal == 0) {
     this->perform_automatic_();
     return;
@@ -1526,6 +1592,10 @@ void Esp32HostedUpdate::slot_checked_(bool boot_main) {
   boot_main = boot_main && this->lock_.try_acquire();
 #endif
   if (boot_main) {
+#ifdef USE_ESP32_HOSTED_STAGED_UPDATE
+    if (this->staged_ == Staged::RUNS)
+      this->staged_ = Staged::FOUND;
+#endif
     ESP_LOGW(TAG, "The coprocessor is in its minimal firmware: back to main");
     this->busy_ = true;
     this->slot_return_ = true;
@@ -1539,6 +1609,7 @@ void Esp32HostedUpdate::slot_checked_(bool boot_main) {
     this->state_ = update::UPDATE_STATE_AVAILABLE;
   this->status_set_error(LOG_STR("Coprocessor has no main firmware"));
   this->publish_state();
+  this->staged_next_();
 }
 
 bool Esp32HostedUpdate::relink_() {
@@ -1899,6 +1970,10 @@ void Esp32HostedUpdate::update_resume_(bool ok) {
     global_esp32_hosted->notify_ready();
   this->step_set_(UpdateStep::IDLE);
   this->progress_trigger_.trigger(ok ? 100 : -1);
+  if (this->is_staged_()) {
+    this->staged_next_();
+    return;
+  }
   if (this->stops_everything_()) {
     this->leave_safe_();
     return;

@@ -53,6 +53,9 @@
 #if defined(USE_ESP32_HOSTED_RELEASES) && defined(USE_TIME)
 #include "esphome/components/time/real_time_clock.h"
 #endif
+#if defined(USE_ESP32_HOSTED_RELEASES) && defined(USE_ESP32_HOSTED_STORAGE_UPDATE)
+#define USE_ESP32_HOSTED_STAGED_UPDATE
+#endif
 
 namespace esphome::esp32_hosted {
 
@@ -74,7 +77,16 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   void on_active_interface(network::NetworkInterface interface) override;
 #endif
   void dump_config() override;
+#ifdef USE_ESP32_HOSTED_STAGED_UPDATE
+  // Before Wi-Fi only in the coreinstall
+  float get_setup_priority() const override {
+    const char *rel = nullptr;
+    return staged_disk_(&rel) != nullptr ? setup_priority::WIFI + 1.0f : setup_priority::AFTER_WIFI;
+  }
+  bool can_proceed() override { return this->staged_ == Staged::NONE; }
+#else
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+#endif
 
   void update() override;
   void perform(bool force) override;
@@ -226,6 +238,17 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   void update_task_free_();
   void slot_ask_();
   const char *running_version_() const;
+#ifdef USE_ESP32_HOSTED_STAGED_UPDATE
+  enum class Staged : uint8_t { NONE, LOOK, FOUND, RUNS };
+  static storage::PathStorage *staged_disk_(const char **rel);
+  void staged_look_();
+  void staged_next_();
+  bool is_staged_() const { return this->staged_ != Staged::NONE; }
+  Staged staged_{Staged::NONE};
+#else
+  void staged_next_() {}
+  bool is_staged_() const { return false; }
+#endif
 
   Trigger<float> progress_trigger_;
   Trigger<> change_trigger_;

@@ -990,6 +990,9 @@ bool PackageManager::core_pending() {
 
 void PackageManager::core_resume() {
   this->core_waiting_ = false;
+  if (this->bundle_last_)
+    this->bundle_release();
+  this->bundle_last_ = false;
   this->prefs_setup_();
   this->parked_keep_();
   this->load();
@@ -8937,12 +8940,15 @@ void PackageManager::first_start_next_(bool ok) {
   this->first_step_ = FirstStartStep::NONE;
   if (step != FirstStartStep::INSTALL)
     this->core_end_(false);
+  bool last = true;
 #ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
-  if (this->setup_text_.empty())
-    this->bundle_release();
-#else
-  this->bundle_release();
+  last = this->setup_text_.empty();
 #endif
+  const bool installed = ok && step == FirstStartStep::INSTALL;
+  // The corepackages take their files from it when they start
+  this->bundle_last_ = last && installed;
+  if (last && !installed)
+    this->bundle_release();
   if (step != FirstStartStep::INSTALL || !ok)
     ESP_LOGE(TAG, "First start: corepackages not installed: %s", this->last_error_);
 }
