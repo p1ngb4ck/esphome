@@ -434,7 +434,7 @@ struct IndexReader {
 struct AvailablePackage {
   char name[sizeof(StoreEntry::name)];
   char version[sizeof(StoreEntry::version)];
-  char depends[sizeof(StoreEntry::depends)];
+  StoreText depends;
   char filename[64];
   char description[64];
   char section[16];
@@ -917,7 +917,7 @@ class PackageManager : public Component,
   bool group_installed_(const char *group, size_t len);
   bool depends_back_(const char *group, size_t len, const char *owner);
   const char *port_holder_(const char *name, const char *depends);
-  bool features_merge_(const char *name, const char *features, const char *selection, char *depends, size_t cap);
+  bool features_merge_(const char *name, const char *features, const char *selection, StoreText &depends);
   void features_commit_();
   bool choice_set_(const std::string &name, const std::string &features, const std::string &prefer);
   bool features_known_(const char *name, const std::string &features);

@@ -1286,22 +1286,12 @@ def check_control(item, control: bytes, line_limit: int, control_limit: int) -> 
                              f"{line[:80].decode('ascii', 'replace')}")
 
 
-def check_depends(item, limit: int, name_limit: int) -> None:
+def check_depends(item, name_limit: int) -> None:
     tokens = [dep.replace("-", "_") for dep in item.get("depends", [])]
     for name in [item["package"].replace("-", "_"), *(alt for token in tokens for alt in token.split("|"))]:
         if len(name) > name_limit:
             raise SystemExit(f"component_as_lib: package name {name} has {len(name)} characters, the device's package "
                              f"store entry holds {name_limit} (StoreEntry::name in package_store.h)")
-    extra = [dep.replace("-", "_") for dep in item.get("soft", [])]
-    for feature in filter(None, item.get("features", "").split(";")):
-        for token in filter(None, feature.split("=")[3].split(",")):
-            if token not in tokens and token not in extra:
-                extra.append(token)
-    text = ",".join(tokens) + (";" + ",".join(extra) if extra else "")
-    if len(text) > limit:
-        raise SystemExit(f"component_as_lib: package {item['package']}: its dependencies with all features need "
-                         f"{len(text)} characters, the device's package store entry holds {limit} "
-                         f"(StoreEntry::depends in package_store.h): {text}")
 
 
 def depend_closure(names, by_package, alternatives: bool):
@@ -2644,12 +2634,11 @@ def main():
         if "lib" in item and item["package"] in exported and not exported[item["package"]] & used:
             print(f"component_as_lib: lib {item['lib']}: no package uses it, not packaged")
             base_libs.add(item["package"].replace("_", "-"))
-    depends_max = store_field_max(source_dir, "depends")
     name_max = store_field_max(source_dir, "name")
     control_limits = (manager_size(source_dir, r"\bINDEX_LINE_SIZE\s*=\s*(\d+)", "INDEX_LINE_SIZE"),
                       manager_size(source_dir, r"\bchar\s+control\[(\d+)\]\s*;", "PackageUnpack::control"))
     for item in files:
-        check_depends(item, depends_max, name_max)
+        check_depends(item, name_max)
     build_core_files(source_dir, binary_dir, cc, files, core_elf(binary_dir), arch, out_dir)
     users = [item for item in items if "lib" not in item or item["package"].replace("_", "-") not in base_libs]
     if items:
@@ -2695,7 +2684,7 @@ def main():
             item["depends"] = [other for other in before if other != token]
             if token.replace("-", "_") not in depend_closure([item["package"]], by_package, False):
                 item["depends"] = before
-        check_depends(item, depends_max, name_max)
+        check_depends(item, name_max)
     for item in [item for item in items if item.get("core")]:
         for entry in str(item.get("features") or "").split(";"):
             fields = entry.split("=")

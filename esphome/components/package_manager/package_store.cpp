@@ -29,8 +29,13 @@ uint32_t StoreIndex::length_for(uint32_t sector_count, uint32_t entry_count) {
   return INDEX_HEADER + (sector_count * 2 + 3) / 4 * 4 + entry_count * sizeof(StoreEntry);
 }
 
+static void clear_texts(StoreEntry *items, uint32_t count) {
+  for (uint32_t i = 0; i < count; i++)
+    items[i].depends.clear();
+}
+
 bool StoreIndex::head_ok(const StoreHead &head) {
-  return (head.magic == STORE_MAGIC || head.magic == STORE_MAGIC_FULL) && head.length >= INDEX_HEADER &&
+  return head.magic == STORE_MAGIC && head.length >= INDEX_HEADER &&
          head.head_crc == esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(&head), offsetof(StoreHead, head_crc));
 }
 
@@ -88,7 +93,7 @@ uint32_t StoreIndex::packed_length() const {
     len += 1;
     if (entry.used)
       len += ENTRY_FLAGS - 1 + ENTRY_NUMBERS + strnlen(entry.name, sizeof(entry.name) - 1) + 1 +
-             strnlen(entry.version, sizeof(entry.version) - 1) + 1 + strnlen(entry.depends, sizeof(entry.depends) - 1) + 1;
+             strnlen(entry.version, sizeof(entry.version) - 1) + 1 + entry.depends.size() + 1;
   }
   return len;
 }
@@ -117,7 +122,7 @@ void StoreIndex::pack(uint8_t *out) const {
     out += ENTRY_FLAGS + ENTRY_NUMBERS;
     text(entry.name, sizeof(entry.name));
     text(entry.version, sizeof(entry.version));
-    text(entry.depends, sizeof(entry.depends));
+    text(entry.depends, entry.depends.size() + 1);
   }
 }
 
@@ -147,6 +152,14 @@ bool StoreIndex::unpack_(const uint8_t *blob, uint32_t blob_length) {
     at += n + 1;
     return true;
   };
+  auto long_text = [&at, end](StoreText &value) {
+    const size_t left = static_cast<size_t>(end - at);
+    const size_t n = strnlen(reinterpret_cast<const char *>(at), left);
+    if (n == left || !value.assign(reinterpret_cast<const char *>(at), n))
+      return false;
+    at += n + 1;
+    return true;
+  };
   bool ok = true;
   for (uint32_t i = 0; ok && i < head[1]; i++, entry++) {
     if (at == end) {
@@ -170,10 +183,11 @@ bool StoreIndex::unpack_(const uint8_t *blob, uint32_t blob_length) {
       entry->iram = numbers[5];
       at += ENTRY_FLAGS + ENTRY_NUMBERS;
       ok = text(entry->name, sizeof(entry->name)) && text(entry->version, sizeof(entry->version)) &&
-           text(entry->depends, sizeof(entry->depends));
+           long_text(entry->depends);
     }
   }
   if (!ok || at != end || !this->adopt(full, len)) {
+    clear_texts(reinterpret_cast<StoreEntry *>(full + fixed), head[1]);
     blob_allocator().deallocate(full, len);
     return false;
   }
@@ -181,11 +195,9 @@ bool StoreIndex::unpack_(const uint8_t *blob, uint32_t blob_length) {
 }
 
 bool StoreIndex::take(const StoreHead &head, uint8_t *blob) {
-  const bool full = head.magic == STORE_MAGIC_FULL;
-  const bool ok = esp_rom_crc32_le(0, blob, head.length) == head.crc &&
-                  (full ? this->adopt(blob, head.length) : this->unpack_(blob, head.length));
-  if (!ok || !full)
-    blob_allocator().deallocate(blob, head.length);
+  const bool ok = head.magic == STORE_MAGIC && esp_rom_crc32_le(0, blob, head.length) == head.crc &&
+                  this->unpack_(blob, head.length);
+  blob_allocator().deallocate(blob, head.length);
   if (!ok)
     return false;
   this->offset = head.offset;
@@ -236,6 +248,7 @@ int StoreIndex::add() {
 }
 
 void StoreIndex::release() {
+  clear_texts(this->entries.items, this->entries.count);
   if (this->data != nullptr)
     blob_allocator().deallocate(this->data, this->length);
   this->keep(nullptr, 0);

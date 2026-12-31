@@ -103,6 +103,10 @@ update dialogs stay for real updates.
 
 - `a|b` = any of them or several: one installed alternative satisfies it, an install brings every offered one
   (a5e4122fa5).
+- The dependency text has no fixed size (since 2026-12-31): `lvgl` depends on one of every `dsi_`
+  model, so it grows with each display model; it was a `char depends[492]` and refused the max build at 531. Store
+  entries, packages and available packages keep it as a PSRAM copy of its own length; the flash index was already
+  variable (pack / unpack_).
 - A group with board hardware in it (`corepackage: board` in the package entry, `ESPHome-Core: board` in the index,
   `AvailablePackage::board`; the camera groups) is a choice (`group_choice_`): a member comes only when it is installed,
   chosen (install step, package list) or the board's own. 2026-12-18: without this all 25 camera sensor packages came,

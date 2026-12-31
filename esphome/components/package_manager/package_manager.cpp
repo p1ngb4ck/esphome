@@ -992,7 +992,7 @@ template<typename F> bool PackageManager::each_dep_(const Package &pkg, F &&fn) 
     return true;
   }
   PackageManager *self = const_cast<PackageManager *>(this);
-  return each_group(pkg.depends, strnlen(pkg.depends, sizeof(pkg.depends)),
+  return each_group(pkg.depends, pkg.depends.size(),
                     [self, &fn](const char *group, size_t len, bool soft) {
                       const char *held = nullptr;
                       size_t held_len = 0;
@@ -1330,6 +1330,15 @@ Package *PackageManager::disk_package_(uint8_t store, uint32_t slot, const char 
   return this->slot_package_(store, slot);
 }
 
+static bool same_entry(const StoreEntry &a, const StoreEntry &b) {
+  constexpr size_t text = offsetof(StoreEntry, depends);
+  constexpr size_t rest = text + sizeof(StoreText);
+  const auto *pa = reinterpret_cast<const uint8_t *>(&a);
+  const auto *pb = reinterpret_cast<const uint8_t *>(&b);
+  return std::memcmp(pa, pb, text) == 0 && std::strcmp(a.depends, b.depends) == 0 &&
+         std::memcmp(pa + rest, pb + rest, sizeof(StoreEntry) - rest) == 0;
+}
+
 void PackageManager::record_update_(const Package &pkg) {
   if (pkg.store == 0 || !pkg.used)
     return;
@@ -1346,7 +1355,7 @@ void PackageManager::record_update_(const Package &pkg) {
         std::strncmp(entry.name, record.name, sizeof(entry.name)) == 0)
       slot = static_cast<int>(s);
   }
-  if (slot >= 0 && std::memcmp(&index.entries[slot], &record, sizeof(record)) == 0)
+  if (slot >= 0 && same_entry(index.entries[slot], record))
     return;
   if (slot < 0)
     slot = index.add();
@@ -1354,7 +1363,7 @@ void PackageManager::record_update_(const Package &pkg) {
     this->refuse_("%s: no room to record where it is installed", pkg.name);
     return;
   }
-  index.entries[slot] = record;
+  index.entries[slot] = std::move(record);
   this->index_changed_(0);
 }
 
@@ -1465,7 +1474,9 @@ bool PackageManager::disk_needs_(const char *user, const char *name, uint8_t dep
     return false;
   const Package *installed = this->find_(user);
   const AvailablePackage *offered = installed == nullptr ? this->find_available_(user) : nullptr;
-  const char *depends = installed != nullptr ? installed->depends : offered != nullptr ? offered->depends : nullptr;
+  const char *depends = installed != nullptr ? installed->depends.c_str()
+                        : offered != nullptr ? offered->depends.c_str()
+                                             : nullptr;
   if (depends == nullptr)
     return false;
   const char *soft = std::strchr(depends, ';');
@@ -4308,6 +4319,16 @@ void PackageManager::need_lines_(const uint8_t *data, size_t len, bool end) {
     check();
 }
 
+static bool assign_depends(StoreText &depends, char *value) {
+  size_t j = 0;
+  for (const char *c = value; *c != '\0'; c++) {
+    if (*c != ' ')
+      value[j++] = *c == '-' ? '_' : *c;
+  }
+  value[j] = '\0';
+  return depends.assign(value, j);
+}
+
 bool PackageManager::control_check_() {
   StoreEntry &entry = this->up_->entry;
   char package[sizeof(StoreEntry::name)];
@@ -4335,12 +4356,10 @@ bool PackageManager::control_check_() {
     } else if (std::strcmp(line, "Version") == 0) {
       copy_field(entry.version, sizeof(entry.version), value);
     } else if (std::strcmp(line, "Depends") == 0) {
-      size_t j = 0;
-      for (; *value != '\0' && j + 1 < sizeof(entry.depends); value++) {
-        if (*value != ' ')
-          entry.depends[j++] = *value == '-' ? '_' : *value;
+      if (!assign_depends(entry.depends, value)) {
+        ESP_LOGE(TAG, "%s: no PSRAM for its dependencies", this->pending_name_);
+        return false;
       }
-      entry.depends[j] = '\0';
     } else if (std::strcmp(line, "ESPHome-ABI") == 0) {
       entry.abi = strtoul(value, nullptr, 10);
     } else if (std::strcmp(line, "ESPHome-Flash") == 0) {
@@ -4446,7 +4465,7 @@ bool PackageManager::control_check_() {
     storage::RamBuffer stored;
     size_t stored_size = 0;
     const char *selection = this->selection_text_(name, stored, &stored_size);
-    if (!this->features_merge_(name, this->up_->features, selection, entry.depends, sizeof(entry.depends)))
+    if (!this->features_merge_(name, this->up_->features, selection, entry.depends))
       return false;
   }
   if (this->up_->file_kind) {
@@ -4884,7 +4903,7 @@ void PackageManager::unpack_free_() {
 void PackageManager::commit_install_() {
   if (this->up_ == nullptr)
     return;
-  StoreEntry entry = this->up_->entry;
+  StoreEntry entry = std::move(this->up_->entry);
   RAMAllocator<char> chars(RAMAllocator<char>::ALLOC_EXTERNAL);
   char *files = chars.allocate(FILES_MAX);
   if (files != nullptr)
@@ -5523,7 +5542,7 @@ bool PackageManager::refresh() {
     if (list == nullptr)
       return this->refuse_("No PSRAM for the package list");
     for (size_t i = 0; i < AVAILABLE_STEP; i++)
-      list[i] = AvailablePackage{};
+      new (&list[i]) AvailablePackage{};
     this->available_ = list;
     this->available_cap_ = AVAILABLE_STEP;
   }
@@ -5534,8 +5553,10 @@ bool PackageManager::refresh() {
   }
   this->reader_ = static_cast<IndexReader *>(mem);
   std::memset(this->reader_, 0, sizeof(IndexReader));
-  for (size_t i = 0; i < this->available_cap_; i++)
+  for (size_t i = 0; i < this->available_cap_; i++) {
     free_features(this->available_[i]);
+    this->available_[i].depends.clear();
+  }
   this->available_count_ = 0;
   this->available_[0] = AvailablePackage{};
   for (size_t i = 0; i < REPO_MAX; i++) {
@@ -5990,12 +6011,8 @@ static void index_field(AvailablePackage &e, bool &arch_ok, char *line) {
   } else if (std::strcmp(line, "Architecture") == 0) {
     arch_ok = std::strcmp(value, CONFIG_IDF_TARGET) == 0;
   } else if (std::strcmp(line, "Depends") == 0) {
-    size_t j = 0;
-    for (; *value != '\0' && j + 1 < sizeof(e.depends); value++) {
-      if (*value != ' ')
-        e.depends[j++] = *value == '-' ? '_' : *value;
-    }
-    e.depends[j] = '\0';
+    if (!assign_depends(e.depends, value))
+      e.name[0] = '\0';
   } else if (std::strcmp(line, "Section") == 0) {
     copy_whole(e.section, sizeof(e.section), value);
   } else if (std::strcmp(line, "ESPHome-Features") == 0) {
@@ -6056,7 +6073,7 @@ AvailablePackage *PackageManager::index_slot_() {
   if (grown == nullptr)
     return nullptr;
   for (size_t i = this->available_cap_; i < cap; i++)
-    grown[i] = AvailablePackage{};
+    new (&grown[i]) AvailablePackage{};
   this->available_ = grown;
   this->available_cap_ = static_cast<uint16_t>(cap);
   return &this->available_[this->available_count_];
@@ -6343,8 +6360,10 @@ void PackageManager::keep_available_() {
 void PackageManager::release_available_() {
   if (this->available_ == nullptr || this->refreshing_ || this->queue_count_ > 0)
     return;
-  for (size_t i = 0; i < this->available_cap_; i++)
+  for (size_t i = 0; i < this->available_cap_; i++) {
     free_features(this->available_[i]);
+    this->available_[i].depends.clear();
+  }
   RAMAllocator<AvailablePackage>(RAMAllocator<AvailablePackage>::ALLOC_EXTERNAL).deallocate(this->available_,
                                                                                               this->available_cap_);
   this->available_ = nullptr;
@@ -8542,7 +8561,7 @@ void PackageManager::tree_bind_(Package &pkg) {
     return;
   pkg.start_rank = static_cast<uint32_t>(found);
   const char *selected = std::strchr(pkg.depends, ';');
-  const size_t selected_len = selected != nullptr ? strnlen(selected, sizeof(pkg.depends) - (selected - pkg.depends)) : 0;
+  const size_t selected_len = selected != nullptr ? std::strlen(selected) : 0;
   uint16_t group = node.soft;
   bool on = false;
   for (uint16_t e = node.soft; e < node.end; e++) {
@@ -9368,12 +9387,20 @@ const char *PackageManager::selection_text_(const char *name, storage::RamBuffer
   return this->text_read_(name, SELECTION_KEY, stored, size) ? reinterpret_cast<const char *>(stored.get()) : nullptr;
 }
 
-bool PackageManager::features_merge_(const char *name, const char *features, const char *selection, char *depends,
-                                     size_t cap) {
-  char *soft = std::strchr(depends, ';');
+bool PackageManager::features_merge_(const char *name, const char *features, const char *selection,
+                                     StoreText &depends) {
+  // Every added group stands in the features text with its separator
+  const size_t cap = depends.size() + std::strlen(features) + 2;
+  char *text = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(cap);
+  if (text == nullptr) {
+    ESP_LOGE(TAG, "%s: no PSRAM for its dependencies", name);
+    return false;
+  }
+  std::memcpy(text, depends.c_str(), depends.size() + 1);
+  char *soft = std::strchr(text, ';');
   if (soft != nullptr)
     *soft = '\0';
-  const size_t base = std::strlen(depends);
+  const size_t base = std::strlen(text);
   size_t used = base;
   bool fits = true;
   each_feature(features, [&](const PackageFeature &feature) {
@@ -9388,24 +9415,26 @@ bool PackageManager::features_merge_(const char *name, const char *features, con
     fits = each_group(feature.depends, feature.depends_len, [&](const char *group, size_t len, bool) {
       if (this->depends_back_(group, len, name))
         return true;
-      const bool listed = !each_group(depends, used, [group, len](const char *known, size_t known_len, bool) {
+      const bool listed = !each_group(text, used, [group, len](const char *known, size_t known_len, bool) {
         return known_len != len || std::memcmp(known, group, len) != 0;
       });
       if (listed)
         return true;
       if (used + 1 + len >= cap)
         return false;
-      depends[used] = used == base ? ';' : ',';
-      std::memcpy(depends + used + 1, group, len);
+      text[used] = used == base ? ';' : ',';
+      std::memcpy(text + used + 1, group, len);
       used += 1 + len;
-      depends[used] = '\0';
+      text[used] = '\0';
       return true;
     });
     return fits;
   });
-  if (!fits)
-    ESP_LOGE(TAG, "%s: the selected features need more dependencies than the package store holds", name);
-  return fits;
+  const bool ok = fits && depends.assign(text, used);
+  RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(text, cap);
+  if (!ok)
+    ESP_LOGE(TAG, "%s: the dependencies of its features could not be stored", name);
+  return ok;
 }
 
 void PackageManager::features_commit_() {
@@ -9418,30 +9447,23 @@ void PackageManager::features_commit_() {
     this->refuse_("%s has no optional features", pkg->name);
     return;
   }
-  constexpr size_t depends_cap = sizeof(StoreEntry::depends);
-  uint8_t *depends_raw = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(depends_cap);
-  if (depends_raw == nullptr) {
+  StoreText depends = pkg->depends;
+  if (depends.size() != pkg->depends.size() ||
+      !this->features_merge_(pkg->name, reinterpret_cast<const char *>(stored.get()), this->choice_->text, depends)) {
     this->refuse_("%s: features not changed, no PSRAM", pkg->name);
     return;
   }
-  storage::RamBuffer depends_buf(depends_raw, storage::RamBufferDeleter{depends_cap});
-  char *depends = reinterpret_cast<char *>(depends_raw);
-  copy_field(depends, depends_cap, pkg->depends);
-  if (!this->features_merge_(pkg->name, reinterpret_cast<const char *>(stored.get()), this->choice_->text, depends,
-                             depends_cap)) {
-    this->refuse_("%s: features not changed, too many dependencies", pkg->name);
-    return;
-  }
+  const bool same = std::strcmp(depends, pkg->depends) == 0;
   storage::RamBuffer chosen;
   size_t chosen_size = 0;
-  if (std::strncmp(depends, pkg->depends, depends_cap) == 0 &&
+  if (same &&
       this->text_read_(pkg->name, SELECTION_KEY, chosen, &chosen_size) &&
       std::strcmp(reinterpret_cast<const char *>(chosen.get()), this->choice_->text) == 0) {
     ESP_LOGI(TAG, "%s: features unchanged", pkg->name);
     return;
   }
-  if (std::strncmp(depends, pkg->depends, depends_cap) != 0) {
-    copy_field(pkg->depends, sizeof(pkg->depends), depends);
+  if (!same) {
+    pkg->depends = std::move(depends);
     this->tree_bind_(*pkg);
     this->write_entry_(*pkg);
   }

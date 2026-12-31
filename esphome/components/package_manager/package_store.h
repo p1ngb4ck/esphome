@@ -6,11 +6,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 
 #include <esp_partition.h>
 
 #include "esphome/components/storage/storage.h"
+#include "esphome/core/helpers.h"
 
 namespace esphome::package_manager {
 
@@ -19,13 +21,68 @@ enum class SettingsTarget : uint8_t { PREFERENCES };
 static constexpr size_t STORE_SECTOR = 0x1000;
 static constexpr size_t STORE_BLOCK = 0x10000;
 static constexpr uint32_t STORE_MAGIC = 0x50534b36;
-static constexpr uint32_t STORE_MAGIC_FULL = 0x50534b35;
 static constexpr uint32_t FIRST_REGION_SECTOR = 2;
+
+class StoreText {
+ public:
+  StoreText() = default;
+  StoreText(const StoreText &other) { this->assign(other.text_, other.len_); }
+  StoreText(StoreText &&other) noexcept : text_(other.text_), len_(other.len_) {
+    other.text_ = nullptr;
+    other.len_ = 0;
+  }
+  StoreText &operator=(const StoreText &other) {
+    if (this != &other)
+      this->assign(other.text_, other.len_);
+    return *this;
+  }
+  StoreText &operator=(StoreText &&other) noexcept {
+    if (this != &other) {
+      this->clear();
+      this->text_ = other.text_;
+      this->len_ = other.len_;
+      other.text_ = nullptr;
+      other.len_ = 0;
+    }
+    return *this;
+  }
+  ~StoreText() { this->clear(); }
+
+  bool assign(const char *text, size_t len) {
+    char *copy = nullptr;
+    if (len > 0) {
+      copy = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(len + 1);
+      if (copy == nullptr) {
+        this->clear();
+        return false;
+      }
+      std::memcpy(copy, text, len);
+      copy[len] = '\0';
+    }
+    this->clear();
+    this->text_ = copy;
+    this->len_ = copy != nullptr ? static_cast<uint32_t>(len) : 0;
+    return true;
+  }
+  void clear() {
+    if (this->text_ != nullptr)
+      RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(this->text_, this->len_ + 1);
+    this->text_ = nullptr;
+    this->len_ = 0;
+  }
+  const char *c_str() const { return this->text_ != nullptr ? this->text_ : ""; }
+  size_t size() const { return this->len_; }
+  operator const char *() const { return this->c_str(); }
+
+ private:
+  char *text_{nullptr};
+  uint32_t len_{0};
+};
 
 struct StoreEntry {
   char name[40];
   char version[16];
-  char depends[492];
+  StoreText depends;
   uint32_t abi;
   uint32_t offset;
   uint32_t size;
@@ -37,8 +94,6 @@ struct StoreEntry {
   uint8_t recovery;
   SettingsTarget settings;
 };
-
-static_assert(sizeof(StoreEntry) == 576, "StoreEntry is the flash index layout");
 
 struct StoreHead {
   uint32_t magic;

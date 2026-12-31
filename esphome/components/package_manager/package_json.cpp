@@ -100,7 +100,7 @@ void PackageManager::dump_info(const std::string &name, JsonObject root) {
     known = true;
     JsonObject e = root["installed"].to<JsonObject>();
     e["version"] = p.version;
-    e["depends"] = p.depends;
+    e["depends"] = p.depends.c_str();
     e["flash"] = p.size;
     e["code"] = p.length;
     e["psram"] = p.psram;
@@ -126,7 +126,7 @@ void PackageManager::dump_info(const std::string &name, JsonObject root) {
     e["flash"] = p.flash;
     e["psram"] = p.psram;
     e["abi"] = p.abi;
-    e["depends"] = p.depends;
+    e["depends"] = p.depends.c_str();
     e["description"] = p.description;
     e["sha256"] = p.has_sha256 != 0;
     if (p.features != nullptr)
@@ -213,13 +213,13 @@ void PackageManager::dump_depends(const std::string &name, bool reverse, bool re
     std::string depends;
     this->for_each([&](const Package &p) {
       if (name == p.name)
-        depends = p.depends;
+        depends = p.depends.c_str();
     });
 #ifdef USE_PACKAGE_MANAGER_HTTP
     if (depends.empty()) {
       this->for_each_available([&](const AvailablePackage &p, const Repository &) {
         if (name == p.name)
-          depends = p.depends;
+          depends = p.depends.c_str();
       });
     }
 #endif
@@ -296,7 +296,7 @@ void PackageManager::dump_available(JsonObject root) {
     e["flash"] = p.flash;
     e["psram"] = p.psram;
     e["abi"] = p.abi;
-    e["depends"] = p.depends;
+    e["depends"] = p.depends.c_str();
     e["description"] = p.description;
     e["features"] = p.features != nullptr;
     const char *installed = "";
