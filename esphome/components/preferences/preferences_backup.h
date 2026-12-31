@@ -50,12 +50,20 @@ struct PrefSelection {
 // entries round-trip), otherwise from every restore_value global in the
 // config (restrict == false: the whole namespace round-trips, table entries
 // render readable, unknown keys -- entity states etc. -- fall back to hex).
-bool preferences_export_to_storage(const char *path, const char *format, const PrefSelection *selection, size_t count,
-                                   bool restrict_to_selection, esphome::EntityBase *const *selected_entities,
-                                   size_t selected_entity_count);
-bool preferences_import_from_storage(const char *path, const char *format, bool reboot, const PrefSelection *selection,
-                                     size_t count, bool restrict_to_selection,
-                                     esphome::EntityBase *const *selected_entities, size_t selected_entity_count);
+struct PreferencesScope {
+  const PrefSelection *selection;
+  size_t count;
+  bool restrict_to_selection;
+  esphome::EntityBase *const *entities;
+  size_t entity_count;
+};
+
+using PreferencesJobDone = void (*)(void *owner, bool success);
+void preferences_job_owner(void *owner);
+bool preferences_export_start(const char *path, const char *format, const PreferencesScope &scope,
+                              PreferencesJobDone done, void *owner);
+bool preferences_import_start(const char *path, const char *format, bool reboot, const PreferencesScope &scope,
+                              PreferencesJobDone done, void *owner);
 
 // Raw-device backup. Same selection semantics as the path variants above (empty list = the
 // whole namespace), but the payload is the encoded blob exactly as NVS stores it: a raw medium
@@ -70,12 +78,10 @@ bool preferences_import_from_storage(const char *path, const char *format, bool 
 // aborts without writing a single byte rather than trampling the neighbouring region -- the one
 // case config-time size validation cannot catch, because an unrestricted selection grows with
 // the app.
-bool preferences_export_to_raw(storage::RawStorage *device, uint64_t address, uint64_t window,
-                               const PrefSelection *selection, size_t count, bool restrict_to_selection,
-                               esphome::EntityBase *const *selected_entities, size_t selected_entity_count);
-bool preferences_import_from_raw(storage::RawStorage *device, uint64_t address, uint64_t window, bool reboot,
-                                 const PrefSelection *selection, size_t count, bool restrict_to_selection,
-                                 esphome::EntityBase *const *selected_entities, size_t selected_entity_count);
+bool preferences_export_raw_start(storage::RawStorage *device, uint64_t address, uint64_t window,
+                                  const PreferencesScope &scope, PreferencesJobDone done, void *owner);
+bool preferences_import_raw_start(storage::RawStorage *device, uint64_t address, uint64_t window, bool reboot,
+                                  const PreferencesScope &scope, PreferencesJobDone done, void *owner);
 
 // ---- runtime entity name registry (baked registration calls) ----
 // Codegen enumerates entity IDs in its coroutine and emits one registration
@@ -141,18 +147,14 @@ struct SettingsSection {
 };
 void register_settings_section(const SettingsSection *section);
 
-bool preferences_import_from_buffer(const uint8_t *data, size_t size, const char *format, bool reboot,
-                                    const PrefSelection *selection, size_t count, bool restrict_to_selection,
-                                    esphome::EntityBase *const *selected_entities, size_t selected_entity_count);
-
 using SettingsDone = void (*)(uint32_t token, bool success, const char *error);
 using SettingsRestart = void (*)();
 bool settings_export_start(const char *path, const char *format, SettingsDone done, uint32_t token,
                            const char **problem);
 bool settings_import_start(const char *path, const char *format, SettingsDone done, uint32_t token,
                            const char **problem, bool restart = false);
-bool settings_import_text(const char *text, size_t length, const char *format, const char **problem,
-                          bool restart = false);
+bool settings_import_text(const char *text, size_t length, const char *format, SettingsDone done, uint32_t token,
+                          const char **problem, bool restart = false);
 bool settings_job_running();
 void settings_restart(SettingsRestart restart);
 void settings_restart_cancel();

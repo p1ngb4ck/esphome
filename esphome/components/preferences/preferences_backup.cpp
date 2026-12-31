@@ -1162,35 +1162,70 @@ static void split_key_tag(const char *value, size_t *value_len, KeyTag *tag, boo
   }
 }
 
+#ifdef USE_PSRAM
+static constexpr uint8_t SETTINGS_ALLOC = RAMAllocator<uint8_t>::ALLOC_EXTERNAL;
+#else
+static constexpr uint8_t SETTINGS_ALLOC = RAMAllocator<uint8_t>::NONE;
+#endif
+
 struct NvsEntry {
   uint32_t key;
-  uint8_t blob[MAX_BLOB_LEN];
+  const uint8_t *blob;
   size_t len;
 };
 
-static bool kv_read_entry(storage::KeyValueStorage *kv, uint32_t key, NvsEntry &e) {
-  e.key = key;
-  e.len = 0;
-  size_t len = 0;
-  if (kv->get_size(key, &len) != storage::StorageError::STORAGE_ERROR_OK || len == 0 || len > MAX_BLOB_LEN)
-    return false;
-  size_t got = 0;
-  if (kv->get(key, e.blob, len, &got) != storage::StorageError::STORAGE_ERROR_OK || got != len)
-    return false;
-  e.len = len;
-  return true;
+template<typename T> struct JobList {
+  JobList() = default;
+  JobList(const JobList &) = delete;
+  JobList &operator=(const JobList &) = delete;
+  ~JobList() { this->clear(); }
+
+  T *add(size_t n) {
+    if (this->count + n > this->cap) {
+      const size_t wanted = std::max(this->count + n, this->cap * 2);
+      T *grown = RAMAllocator<T>(SETTINGS_ALLOC).reallocate(this->data, wanted);
+      if (grown == nullptr) {
+        this->failed = true;
+        return nullptr;
+      }
+      this->data = grown;
+      this->cap = wanted;
+    }
+    T *added = this->data + this->count;
+    this->count += n;
+    return added;
+  }
+  void clear() {
+    if (this->data != nullptr)
+      RAMAllocator<T>(SETTINGS_ALLOC).deallocate(this->data, this->cap);
+    this->data = nullptr;
+    this->count = 0;
+    this->cap = 0;
+  }
+
+  T *data{nullptr};
+  size_t count{0};
+  size_t cap{0};
+  bool failed{false};
+};
+
+static const NvsEntry *stored_entry(const JobList<NvsEntry> &stored, uint32_t key) {
+  for (size_t i = 0; i < stored.count; i++) {
+    if (stored.data[i].key == key && stored.data[i].len != 0)
+      return &stored.data[i];
+  }
+  return nullptr;
 }
 
 template<typename EmitFn>
-static size_t collect_entries(storage::KeyValueStorage *kv, const PrefSelection *sel, size_t count,
+static size_t collect_entries(const JobList<NvsEntry> &stored, const PrefSelection *sel, size_t count,
                               bool restrict_to_selection, esphome::EntityBase *const *selected_entities,
                               size_t selected_entity_count, EmitFn &&emit) {
   size_t n = 0;
-  NvsEntry e;
   if (restrict_to_selection) {
     for (size_t i = 0; i < count; i++) {
-      if (kv_read_entry(kv, sel[i].key, e)) {
-        emit(e, &sel[i]);
+      if (const NvsEntry *e = stored_entry(stored, sel[i].key); e != nullptr) {
+        emit(*e, &sel[i]);
         n++;
       } else {
         ESP_LOGW(TAG, "Preference '%s' has no stored value yet -- skipped", sel[i].name);
@@ -1209,8 +1244,8 @@ static size_t collect_entries(storage::KeyValueStorage *kv, const PrefSelection 
         ESP_LOGW(TAG, "Selected entity #%zu stores no known preference -- skipped", i);
         continue;
       }
-      if (kv_read_entry(kv, re->key, e)) {
-        emit(e, nullptr);  // emit resolves the name via runtime_by_key
+      if (const NvsEntry *e = stored_entry(stored, re->key); e != nullptr) {
+        emit(*e, nullptr);
         n++;
       } else {
         ESP_LOGW(TAG, "Entity preference '%s' has no stored value yet -- skipped", re->name.c_str());
@@ -1218,23 +1253,12 @@ static size_t collect_entries(storage::KeyValueStorage *kv, const PrefSelection 
     }
     return n;
   }
-  // Unrestricted: enumerate the whole namespace through the KV interface. list_keys takes a plain
-  // function pointer, so gather the keys first and read each afterwards rather than threading the
-  // emit closure through a void* context.
-  std::vector<uint32_t> keys;
-  kv->list_keys(
-      [](uint32_t key, size_t, void *ctx) {
-        static_cast<std::vector<uint32_t> *>(ctx)->push_back(key);
-        return true;
-      },
-      &keys);
-  for (uint32_t key : keys) {
-    if (kv_read_entry(kv, key, e)) {
-      // Unrestricted mode still knows names/types for everything codegen
-      // could see (all restore_value globals) -- render those readable.
-      emit(e, find_by_key(key, sel, count));
-      n++;
-    }
+  for (size_t i = 0; i < stored.count; i++) {
+    const NvsEntry &e = stored.data[i];
+    if (e.len == 0)
+      continue;
+    emit(e, find_by_key(e.key, sel, count));
+    n++;
   }
   return n;
 }
@@ -1475,50 +1499,13 @@ static void append_u32(std::string &out, uint32_t v) {
     out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
 }
 
-// Blocking chunked helpers -- the RawStorage contract is "caller chunks and yields".
-static bool raw_read_exact(RawStorage *device, uint64_t address, uint8_t *buf, size_t len) {
-  size_t done = 0;
-  while (done < len) {
-    size_t got = 0;
-    if (device->read(address + done, buf + done, len - done, &got) != StorageError::STORAGE_ERROR_OK || got == 0)
-      return false;
-    done += got;
-  }
-  return true;
-}
-
-static bool raw_write_exact(RawStorage *device, uint64_t address, const uint8_t *buf, size_t len) {
-  size_t done = 0;
-  while (done < len) {
-    size_t written = 0;
-    if (device->write(address + done, buf + done, len - done, &written) != StorageError::STORAGE_ERROR_OK || written == 0)
-      return false;
-    done += written;
-    App.feed_wdt();
-  }
-  return true;
-}
-
-bool preferences_export_to_raw(RawStorage *device, uint64_t address, uint64_t window, const PrefSelection *sel,
-                               size_t count, bool restrict_to_selection, esphome::EntityBase *const *selected_entities,
-                               size_t selected_entity_count) {
-  if (device == nullptr)
-    return false;
+static bool render_raw(const JobList<NvsEntry> &stored, RawStorage *device, uint64_t address, uint64_t window,
+                       const PreferencesScope &scope, std::string &out, size_t &exported, bool &erase) {
   RawGeometry geo;
   device->get_raw_geometry(&geo);
   if (address >= geo.capacity) {
     ESP_LOGE(TAG, "Export address 0x%08" PRIX32 " is beyond the device (%" PRIu32 " bytes)", (uint32_t) address,
              (uint32_t) geo.capacity);
-    return false;
-  }
-
-  sweep_app_entities();
-  // Flush pending preference writes so NVS reflects the current state.
-  global_preferences->sync();
-
-  storage::KeyValueStorage *kv = preferences::get_backup_store();
-  if (kv == nullptr) {
-    ESP_LOGE(TAG, "preferences store unavailable");
     return false;
   }
 
@@ -1528,19 +1515,19 @@ bool preferences_export_to_raw(RawStorage *device, uint64_t address, uint64_t wi
   // not fit and report it instead.
   const uint64_t budget = window > sizeof(RawHeader) ? window - sizeof(RawHeader) : 0;
   bool over_budget = false;
-  std::string payload;
-  size_t exported = collect_entries(kv, sel, count, restrict_to_selection, selected_entities, selected_entity_count,
-                                    [&](const NvsEntry &e, const PrefSelection *s) {
-                                      if (over_budget)
-                                        return;
-                                      if (payload.size() + 6 + e.len > budget) {
-                                        over_budget = true;
-                                        return;
-                                      }
-                                      append_u32(payload, e.key);
-                                      append_u16(payload, static_cast<uint16_t>(e.len));
-                                      payload.append(reinterpret_cast<const char *>(e.blob), e.len);
-                                    });
+  out.assign(sizeof(RawHeader), '\0');
+  exported = collect_entries(stored, scope.selection, scope.count, scope.restrict_to_selection, scope.entities,
+                             scope.entity_count, [&](const NvsEntry &e, const PrefSelection *s) {
+                               if (over_budget)
+                                 return;
+                               if (out.size() - sizeof(RawHeader) + 6 + e.len > budget) {
+                                 over_budget = true;
+                                 return;
+                               }
+                               append_u32(out, e.key);
+                               append_u16(out, static_cast<uint16_t>(e.len));
+                               out.append(reinterpret_cast<const char *>(e.blob), e.len);
+                             });
   if (over_budget) {
     ESP_LOGE(TAG, "Export does not fit the %" PRIu32 " bytes reserved at 0x%08" PRIX32 " -- nothing written",
              (uint32_t) window, (uint32_t) address);
@@ -1551,21 +1538,21 @@ bool preferences_export_to_raw(RawStorage *device, uint64_t address, uint64_t wi
   hdr.magic = RAW_MAGIC;
   hdr.version = RAW_VERSION;
   hdr.entries = static_cast<uint16_t>(exported);
-  hdr.payload_len = static_cast<uint32_t>(payload.size());
-  hdr.crc32 = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
-
-  const uint64_t total = sizeof(RawHeader) + payload.size();
+  hdr.payload_len = static_cast<uint32_t>(out.size() - sizeof(RawHeader));
+  hdr.crc32 = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(out.data()) + sizeof(RawHeader), hdr.payload_len);
+  std::memcpy(out.data(), &hdr, sizeof(hdr));
 
   // Media that only clear bits on write need the covering sectors erased first. Rounding the
   // erase outward would take the region in front of us with it, so demand alignment instead of
   // guessing -- and never erase past the window into the neighbouring region.
-  if ((geo.caps & RAW_WRITE_NEEDS_ERASE) != 0) {
+  erase = (geo.caps & RAW_WRITE_NEEDS_ERASE) != 0;
+  if (erase) {
     if (geo.erase_sector == 0 || (address % geo.erase_sector) != 0) {
       ESP_LOGE(TAG, "Export address 0x%08" PRIX32 " must be aligned to this device's %" PRIu32 " byte sector size",
                (uint32_t) address, (uint32_t) geo.erase_sector);
       return false;
     }
-    uint64_t erase_len = total;
+    uint64_t erase_len = out.size();
     if ((erase_len % geo.erase_sector) != 0)
       erase_len += geo.erase_sector - (erase_len % geo.erase_sector);
     if (erase_len > window) {
@@ -1573,41 +1560,16 @@ bool preferences_export_to_raw(RawStorage *device, uint64_t address, uint64_t wi
                (uint32_t) erase_len, (uint32_t) window);
       return false;
     }
-    StorageError eerr = device->erase(address, static_cast<size_t>(erase_len));
-    if (eerr != StorageError::STORAGE_ERROR_OK) {
-      ESP_LOGE(TAG, "Erase before export failed (%s)", error_to_string(eerr));
-      return false;
-    }
   }
-
-  if (!raw_write_exact(device, address, reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr)) ||
-      !raw_write_exact(device, address + sizeof(hdr), reinterpret_cast<const uint8_t *>(payload.data()),
-                       payload.size())) {
-    ESP_LOGE(TAG, "Writing export to the device failed");
-    return false;
-  }
-  ESP_LOGI(TAG, "Exported %zu preference(s), %" PRIu32 " bytes to 0x%08" PRIX32, exported, (uint32_t) total,
-           (uint32_t) address);
   return true;
 }
 
-bool preferences_import_from_raw(RawStorage *device, uint64_t address, uint64_t window, bool reboot,
-                                 const PrefSelection *sel, size_t count, bool restrict_to_selection,
-                                 esphome::EntityBase *const *selected_entities, size_t selected_entity_count) {
-  if (device == nullptr)
-    return false;
-  RawGeometry geo;
-  device->get_raw_geometry(&geo);
-  if (address + sizeof(RawHeader) > geo.capacity) {
-    ESP_LOGE(TAG, "Import address 0x%08" PRIX32 " is beyond the device", (uint32_t) address);
-    return false;
-  }
+static bool in_scope(uint32_t key, const PreferencesScope &scope) {
+  return !scope.restrict_to_selection || find_by_key(key, scope.selection, scope.count) != nullptr ||
+         (scope.entity_count != 0 && runtime_by_key(key, scope.entities, scope.entity_count) != nullptr);
+}
 
-  RawHeader hdr{};
-  if (!raw_read_exact(device, address, reinterpret_cast<uint8_t *>(&hdr), sizeof(hdr))) {
-    ESP_LOGE(TAG, "Reading the export header failed");
-    return false;
-  }
+static bool raw_header_ok(const RawHeader &hdr, uint64_t address, uint64_t window) {
   if (hdr.magic != RAW_MAGIC) {
     ESP_LOGE(TAG, "No preferences export at 0x%08" PRIX32 " (magic 0x%08" PRIX32 ")", (uint32_t) address, hdr.magic);
     return false;
@@ -1622,93 +1584,52 @@ bool preferences_import_from_raw(RawStorage *device, uint64_t address, uint64_t 
              hdr.payload_len, (uint32_t) window);
     return false;
   }
+  return true;
+}
 
-  uint8_t *raw = RAMAllocator<uint8_t>().allocate(hdr.payload_len);
-  if (raw == nullptr) {
-    ESP_LOGE(TAG, "Cannot allocate %" PRIu32 " bytes for the import", hdr.payload_len);
-    return false;
-  }
-  RamBuffer payload(raw, RamBufferDeleter{hdr.payload_len});
-  if (!raw_read_exact(device, address + sizeof(RawHeader), payload.get(), hdr.payload_len)) {
-    ESP_LOGE(TAG, "Reading the export payload failed");
-    return false;
-  }
-  uint32_t crc = esp_rom_crc32_le(0, payload.get(), hdr.payload_len);
+static bool import_raw(const RawHeader &hdr, uint8_t *payload, uint64_t address, const PreferencesScope &scope,
+                       size_t &kept, size_t &imported, size_t &skipped) {
+  uint32_t crc = esp_rom_crc32_le(0, payload, hdr.payload_len);
   if (crc != hdr.crc32) {
     ESP_LOGE(TAG, "Export at 0x%08" PRIX32 " is corrupt (CRC 0x%08" PRIX32 ", expected 0x%08" PRIX32 ")",
              (uint32_t) address, crc, hdr.crc32);
     return false;
   }
 
-  sweep_app_entities();
-  storage::KeyValueStorage *kv = preferences::get_backup_store();
-  if (kv == nullptr) {
-    ESP_LOGE(TAG, "preferences store unavailable");
-    return false;
-  }
-
-  size_t imported = 0, skipped = 0;
-  bool ok = true;
   uint32_t pos = 0;
-  for (uint16_t i = 0; i < hdr.entries && ok; i++) {
+  for (uint16_t i = 0; i < hdr.entries; i++) {
+    const uint32_t start = pos;
     if (pos + 6 > hdr.payload_len) {
       ESP_LOGE(TAG, "Export is truncated after %zu entries", imported + skipped);
-      ok = false;
-      break;
+      return false;
     }
     uint32_t key = payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24);
     uint16_t len = payload[pos + 4] | (payload[pos + 5] << 8);
     pos += 6;
     if (pos + len > hdr.payload_len) {
       ESP_LOGE(TAG, "Export entry for key %" PRIu32 " runs past the payload", key);
-      ok = false;
-      break;
+      return false;
     }
-    const uint8_t *blob = payload.get() + pos;
     pos += len;
-
-    // Same filter rule as the path variants: an explicit selection restricts what round-trips,
-    // an empty one lets the whole namespace through.
-    if (restrict_to_selection && find_by_key(key, sel, count) == nullptr &&
-        runtime_by_key(key, selected_entities, selected_entity_count) == nullptr) {
+    if (!in_scope(key, scope)) {
       skipped++;
       continue;
     }
-    if (kv->set(key, blob, len) != storage::StorageError::STORAGE_ERROR_OK) {
-      ESP_LOGE(TAG, "storing key %" PRIu32 " failed", key);
-      ok = false;
-      break;
-    }
+    std::memmove(payload + kept, payload + start, pos - start);
+    kept += pos - start;
     imported++;
-  }
-  if (!ok)
-    return false;
-
-  ESP_LOGI(TAG, "Imported %zu preference(s), skipped %zu -- values take effect after reboot", imported, skipped);
-  if (reboot) {
-    ESP_LOGI(TAG, "Rebooting to apply imported preferences");
-    App.safe_reboot();
   }
   return true;
 }
 
-static bool render_export(bool as_json, const PrefSelection *sel, size_t count, bool restrict_to_selection,
-                          esphome::EntityBase *const *selected_entities, size_t selected_entity_count,
+static bool render_export(const JobList<NvsEntry> &stored, bool as_json, const PreferencesScope &scope,
                           std::string &out, size_t &exported) {
-  sweep_app_entities();
-  // Flush pending preference writes so NVS reflects the current state.
-  global_preferences->sync();
-
-  storage::KeyValueStorage *kv = preferences::get_backup_store();
-  if (kv == nullptr) {
-    ESP_LOGE(TAG, "preferences store unavailable");
-    return false;
-  }
-
-  // Same reasoning as the raw export: max_blocking_transfer_size is what write_file() below
-  // would reject the result by, but by then the whole rendering already sits in RAM, and a
-  // std::string that cannot grow aborts rather than reporting it. Stop rendering once the
-  // limit is reached. 0 means the check is off, per the option's contract.
+  const PrefSelection *sel = scope.selection;
+  const size_t count = scope.count;
+  const bool restrict_to_selection = scope.restrict_to_selection;
+  esphome::EntityBase *const *selected_entities = scope.entities;
+  const size_t selected_entity_count = scope.entity_count;
+  // A std::string that cannot grow aborts: stop at the limit, 0 = none
   const uint64_t budget =
       global_storage_registry != nullptr ? global_storage_registry->get_max_blocking_transfer_size() : 0;
   bool over_budget = false;
@@ -1721,7 +1642,7 @@ static bool render_export(bool as_json, const PrefSelection *sel, size_t count, 
       JsonObject prefs = root["preferences"].to<JsonObject>();
       JsonObject types = root["types"].to<JsonObject>();
       exported = collect_entries(
-          kv, sel, count, restrict_to_selection, selected_entities, selected_entity_count,
+          stored, sel, count, restrict_to_selection, selected_entities, selected_entity_count,
           [&](const NvsEntry &e, const PrefSelection *s) {
             if (over_budget)
               return;
@@ -1763,7 +1684,7 @@ static bool render_export(bool as_json, const PrefSelection *sel, size_t count, 
   {
     out += restrict_to_selection ? "# ESPHome preferences export (kv v1)\n" : "# ESPHome preferences export (kv v2)\n";
     out += "# <global id or numeric NVS key>=<typed value or hex:...> @<NVS key>:<type>\n";
-    exported = collect_entries(kv, sel, count, restrict_to_selection, selected_entities, selected_entity_count,
+    exported = collect_entries(stored, sel, count, restrict_to_selection, selected_entities, selected_entity_count,
                                [&](const NvsEntry &e, const PrefSelection *s) {
                                  if (over_budget)
                                    return;
@@ -1813,38 +1734,23 @@ static bool render_export(bool as_json, const PrefSelection *sel, size_t count, 
   return true;
 }
 
-bool preferences_export_to_storage(const char *path, const char *format, const PrefSelection *sel, size_t count,
-                                   bool restrict_to_selection, esphome::EntityBase *const *selected_entities,
-                                   size_t selected_entity_count) {
-  bool as_json = false;
-  if (!parse_format(format, &as_json)) {
-    ESP_LOGE(TAG, "Unsupported format '%s'", format);
+// ---- import ----
+
+// Same layout as an entry of the raw container
+static bool note_value(JobList<uint8_t> &values, uint32_t key, const uint8_t *blob, size_t len) {
+  const auto size = static_cast<uint16_t>(len);
+  uint8_t *at = values.add(sizeof(key) + sizeof(size) + len);
+  if (at == nullptr) {
+    ESP_LOGE(TAG, "No memory to store key %" PRIu32, key);
     return false;
   }
-  const char *rel = nullptr;
-  PathStorage *ps = resolve_file_target(path, &rel);
-  if (ps == nullptr)
-    return false;
-
-  std::string out;
-  size_t exported = 0;
-  if (!render_export(as_json, sel, count, restrict_to_selection, selected_entities, selected_entity_count, out,
-                     exported))
-    return false;
-
-  StorageError werr = write_file(ps, rel, reinterpret_cast<const uint8_t *>(out.data()), out.size());
-  if (werr != StorageError::STORAGE_ERROR_OK) {
-    ESP_LOGE(TAG, "Writing export failed (%s)", error_to_string(werr));
-    return false;
-  }
-  ESP_LOGI(TAG, "Exported %zu preference(s), %zu bytes to '%s'", exported, out.size(), path);
+  std::memcpy(at, &key, sizeof(key));
+  std::memcpy(at + sizeof(key), &size, sizeof(size));
+  std::memcpy(at + sizeof(key) + sizeof(size), blob, len);
   return true;
 }
 
-// ---- import ----
-
-// Writes one parsed name/value pair through the preferences KV store; shared by both formats.
-static bool import_tagged(storage::KeyValueStorage *kv, const char *name, size_t name_len, const char *value,
+static bool import_tagged(JobList<uint8_t> &values, const char *name, size_t name_len, const char *value,
                           size_t value_len, const KeyTag &tag, uint8_t *blob, size_t &imported, size_t &skipped) {
   size_t blob_len = 0;
   bool ok;
@@ -1863,30 +1769,16 @@ static bool import_tagged(storage::KeyValueStorage *kv, const char *name, size_t
     skipped++;
     return true;
   }
-  if (kv->set(tag.key, blob, blob_len) != storage::StorageError::STORAGE_ERROR_OK) {
-    ESP_LOGE(TAG, "storing key %" PRIu32 " failed", tag.key);
+  if (!note_value(values, tag.key, blob, blob_len))
     return false;
-  }
   imported++;
   return true;
 }
-
-#ifdef USE_PSRAM
-static constexpr uint8_t SETTINGS_ALLOC = RAMAllocator<uint8_t>::ALLOC_EXTERNAL;
-#else
-static constexpr uint8_t SETTINGS_ALLOC = RAMAllocator<uint8_t>::NONE;
-#endif
 
 enum BarrierArm : uint8_t {
   BARRIER_ARMED,
   BARRIER_NOTHING_QUEUED,
   BARRIER_REFUSED,
-};
-
-enum ImportRestart : uint8_t {
-  RESTART_NONE,
-  RESTART_HERE,
-  RESTART_BY_CALLER,
 };
 
 static void reboot_device() { App.safe_reboot(); }
@@ -1897,6 +1789,7 @@ struct RestartBarrier {
   KvRead items[2];
   SettingsRestart restart;
   uint8_t flying;
+  uint8_t quiet;
   bool last_queued;
   bool cancelled;
 };
@@ -1929,22 +1822,11 @@ static void barrier_fire() {
 }
 
 static bool barrier_store_busy() {
-  if (global_storage_worker == nullptr)
-    return false;
 #ifdef USE_ESP32_PREFERENCES_STORAGE
   if (global_storage_worker->is_busy_with(preferences::settings_store()))
     return true;
 #endif
   return global_storage_worker->is_busy_with(preferences::get_backup_store());
-}
-
-static void barrier_again() {
-  if (s_barrier == nullptr || s_barrier->flying != 0)
-    return;
-  if (barrier_read(1))
-    return;
-  ESP_LOGE(TAG, "No restart after the import: the storage worker took no job");
-  barrier_free();
 }
 
 static void barrier_done() {
@@ -1967,8 +1849,13 @@ static void barrier_done() {
   }
   if (!barrier->last_queued)
     return;
-  if (barrier_store_busy()) {
-    App.scheduler.set_timeout(static_cast<const void *>(&s_barrier), 0, []() { barrier_again(); });
+  // Twice idle: a finished job may queue the next one in its completion
+  barrier->quiet = barrier_store_busy() ? 0 : barrier->quiet + 1;
+  if (barrier->quiet < 2) {
+    if (!barrier_read(1)) {
+      ESP_LOGE(TAG, "No restart after the import: the storage worker took no job");
+      barrier_free();
+    }
     return;
   }
   App.scheduler.set_timeout(static_cast<const void *>(&s_barrier), 0, []() { barrier_fire(); });
@@ -2030,7 +1917,7 @@ void settings_restart_cancel() {}
 
 #endif
 
-static bool import_one(storage::KeyValueStorage *kv, const char *name, size_t name_len, const char *value,
+static bool import_one(JobList<uint8_t> &values, const char *name, size_t name_len, const char *value,
                        size_t value_len, const PrefSelection *sel, size_t count, bool restrict_to_selection,
                        esphome::EntityBase *const *selected_entities, size_t selected_entity_count, size_t &imported,
                        size_t &skipped, const KeyTag *tag = nullptr) {
@@ -2043,22 +1930,23 @@ static bool import_one(storage::KeyValueStorage *kv, const char *name, size_t na
   uint32_t key;
   if (s != nullptr) {
     key = s->key;
-  } else if (const RuntimeEntry *re = runtime_by_name(
-                 name, name_len, restrict_to_selection ? selected_entities : nullptr, selected_entity_count)) {
+  } else if (const RuntimeEntry *re =
+                 restrict_to_selection && selected_entity_count == 0
+                     ? nullptr
+                     : runtime_by_name(name, name_len, restrict_to_selection ? selected_entities : nullptr,
+                                       selected_entity_count)) {
     key = re->key;
     // typed parse first; hex: prefix (and stale-format hex) still accepted below
     if (value_len < strlen(HEX_PREFIX) || memcmp(value, HEX_PREFIX, strlen(HEX_PREFIX)) != 0) {
       if (decode_entity_value(value, value_len, *re, blob, &blob_len)) {
-        if (kv->set(key, blob, blob_len) != storage::StorageError::STORAGE_ERROR_OK) {
-          ESP_LOGE(TAG, "storing key %" PRIu32 " failed", key);
+        if (!note_value(values, key, blob, blob_len))
           return false;
-        }
         imported++;
         return true;
       }
     }
   } else if (tag != nullptr && !restrict_to_selection) {
-    return import_tagged(kv, name, name_len, value, value_len, *tag, blob, imported, skipped);
+    return import_tagged(values, name, name_len, value, value_len, *tag, blob, imported, skipped);
   } else {
     char buf[16];
     if (name_len == 0 || name_len >= sizeof(buf)) {
@@ -2097,160 +1985,122 @@ static bool import_one(storage::KeyValueStorage *kv, const char *name, size_t na
     return true;
   }
 
-  if (kv->set(key, blob, blob_len) != storage::StorageError::STORAGE_ERROR_OK) {
-    ESP_LOGE(TAG, "storing key %" PRIu32 " failed", key);
+  if (!note_value(values, key, blob, blob_len))
     return false;
-  }
   imported++;
   return true;
 }
 
-bool preferences_import_from_storage(const char *path, const char *format, bool reboot, const PrefSelection *sel,
-                                     size_t count, bool restrict_to_selection,
-                                     esphome::EntityBase *const *selected_entities, size_t selected_entity_count) {
-  bool as_json = false;
-  if (!parse_format(format, &as_json)) {
-    ESP_LOGE(TAG, "Unsupported format '%s'", format);
-    return false;
-  }
-  const char *rel = nullptr;
-  PathStorage *ps = resolve_file_target(path, &rel);
-  if (ps == nullptr)
-    return false;
-
-  sweep_app_entities();
-
-  RamBuffer buf;
-  size_t size = 0;
-  StorageError rerr = read_file(ps, rel, buf, &size);
-  if (rerr != StorageError::STORAGE_ERROR_OK) {
-    ESP_LOGE(TAG, "Reading '%s' failed (%s)", path, error_to_string(rerr));
-    return false;
-  }
-  return preferences_import_from_buffer(buf.get(), size, format, reboot, sel, count, restrict_to_selection,
-                                        selected_entities, selected_entity_count);
+static bool import_allowed(bool restart) {
+  if ((restart ? barrier_arm() : barrier_active() ? BARRIER_REFUSED : BARRIER_NOTHING_QUEUED) !=
+      BARRIER_REFUSED)
+    return true;
+  ESP_LOGE(TAG, "Import refused: a restart is pending or the preferences store is not ready");
+  return false;
 }
 
-static bool import_buffer(const uint8_t *data, size_t size, const char *format, uint8_t restart,
-                          const PrefSelection *sel, size_t count, bool restrict_to_selection,
-                          esphome::EntityBase *const *selected_entities, size_t selected_entity_count) {
-  bool as_json = false;
-  if (!parse_format(format, &as_json)) {
-    ESP_LOGE(TAG, "Unsupported format '%s'", format);
-    return false;
-  }
+struct TextLine {
+  const char *text;
+  size_t start;
+  size_t len;
+  size_t raw_len;
+};
 
-  sweep_app_entities();
-
-  storage::KeyValueStorage *store = preferences::get_backup_store();
-  if (store == nullptr) {
-    ESP_LOGE(TAG, "preferences store unavailable");
-    return false;
-  }
-  if ((restart != RESTART_NONE ? barrier_arm() : barrier_active() ? BARRIER_REFUSED : BARRIER_NOTHING_QUEUED) ==
-      BARRIER_REFUSED) {
-    ESP_LOGE(TAG, "Import refused: a restart is pending or the preferences store is not ready");
-    return false;
-  }
-
-  size_t imported = 0, skipped = 0;
-  bool ok = true;
-  SectionImport sections;
-#ifdef USE_JSON
-  if (as_json) {
-    ok = json::parse_json(data, size, [&](JsonObject root) -> bool {
-      JsonObject prefs = root["preferences"];
-      if (prefs.isNull()) {
-        ESP_LOGE(TAG, "JSON import: missing 'preferences' object");
-        return false;
-      }
-      JsonObject types = root["types"];
-      for (JsonPair kv : prefs) {
-        const char *value = kv.value().as<const char *>();
-        if (value == nullptr) {
-          ESP_LOGW(TAG, "Skipping non-string value for '%s'", kv.key().c_str());
-          skipped++;
-          continue;
-        }
-        KeyTag tag{};
-        const char *tag_text = types.isNull() ? nullptr : types[kv.key()].as<const char *>();
-        const bool tagged = tag_text != nullptr && parse_key_tag(tag_text, strlen(tag_text), &tag);
-        if (!import_one(store, kv.key().c_str(), strlen(kv.key().c_str()), value, strlen(value), sel, count,
-                        restrict_to_selection, selected_entities, selected_entity_count, imported, skipped,
-                        tagged ? &tag : nullptr))
-          return false;
-      }
-      if (!restrict_to_selection)
-        import_json_sections(root, sections);
+static bool next_line(const char *text, size_t size, size_t &pos, TextLine &line) {
+  while (pos < size) {
+    size_t eol = pos;
+    while (eol < size && text[eol] != '\n')
+      eol++;
+    line.text = text + pos;
+    line.start = pos;
+    line.raw_len = eol - pos;
+    line.len = line.raw_len;
+    pos = eol + 1;
+    while (line.len > 0 && (line.text[line.len - 1] == '\r' || line.text[line.len - 1] == ' '))
+      line.len--;
+    if (line.len != 0 && line.text[0] != '#')
       return true;
-    });
-  } else
-#endif
-  {
-    const char *text = reinterpret_cast<const char *>(data);
-    size_t pos = 0;
-    while (ok && pos < size) {
-      size_t eol = pos;
-      while (eol < size && text[eol] != '\n')
-        eol++;
-      size_t raw_len = eol - pos;
-      size_t line_len = raw_len;
-      while (line_len > 0 && (text[pos + line_len - 1] == '\r' || text[pos + line_len - 1] == ' '))
-        line_len--;
-      const char *line = text + pos;
-      pos = eol + 1;
-      if (line_len == 0 || line[0] == '#')
-        continue;
-      if (line[0] == '[' && line[line_len - 1] == ']') {
-        section_open(sections, line + 1, line_len - 2, restrict_to_selection);
-        continue;
-      }
-      if (sections.inside) {
-        if (line[raw_len - 1] == '\r')
-          raw_len--;
-        const char *split = static_cast<const char *>(memchr(line, '=', raw_len));
-        if (split == nullptr) {
-          ESP_LOGW(TAG, "Skipping malformed line (no '=')");
-          sections.skipped++;
-          continue;
-        }
-        section_pair(sections, line, split - line, split + 1, raw_len - (split + 1 - line));
-        continue;
-      }
-      const char *eq = static_cast<const char *>(memchr(line, '=', line_len));
-      if (eq == nullptr) {
-        ESP_LOGW(TAG, "Skipping malformed line (no '=')");
-        skipped++;
-        continue;
-      }
-      size_t value_len = line_len - (eq + 1 - line);
-      KeyTag tag{};
-      bool tagged = false;
-      split_key_tag(eq + 1, &value_len, &tag, &tagged);
-      ok = import_one(store, line, eq - line, eq + 1, value_len, sel, count, restrict_to_selection,
-                      selected_entities, selected_entity_count, imported, skipped, tagged ? &tag : nullptr);
-    }
   }
-  sections_end(sections);
+  return false;
+}
 
-  if (!ok) {
-    settings_restart_cancel();
-    return false;
-  }
-  ESP_LOGI(TAG, "Imported %zu preference(s), skipped %zu -- values take effect after reboot", imported, skipped);
-  if (restart == RESTART_HERE) {
-    ESP_LOGI(TAG, "Rebooting to apply imported preferences");
-    settings_restart(&reboot_device);
+static bool opens_section(const TextLine &line) { return line.text[0] == '[' && line.text[line.len - 1] == ']'; }
+
+// Stops at the first section: *sections_at
+static bool import_text_values(const char *text, size_t size, const PreferencesScope &scope, JobList<uint8_t> &values,
+                               size_t &sections_at, size_t &imported, size_t &skipped) {
+  size_t pos = 0;
+  TextLine line{};
+  sections_at = size;
+  while (next_line(text, size, pos, line)) {
+    if (opens_section(line)) {
+      sections_at = line.start;
+      return true;
+    }
+    const char *eq = static_cast<const char *>(memchr(line.text, '=', line.len));
+    if (eq == nullptr) {
+      ESP_LOGW(TAG, "Skipping malformed line (no '=')");
+      skipped++;
+      continue;
+    }
+    size_t value_len = line.len - (eq + 1 - line.text);
+    KeyTag tag{};
+    bool tagged = false;
+    split_key_tag(eq + 1, &value_len, &tag, &tagged);
+    if (!import_one(values, line.text, eq - line.text, eq + 1, value_len, scope.selection, scope.count,
+                    scope.restrict_to_selection, scope.entities, scope.entity_count, imported, skipped,
+                    tagged ? &tag : nullptr))
+      return false;
   }
   return true;
 }
 
-bool preferences_import_from_buffer(const uint8_t *data, size_t size, const char *format, bool reboot,
-                                    const PrefSelection *sel, size_t count, bool restrict_to_selection,
-                                    esphome::EntityBase *const *selected_entities, size_t selected_entity_count) {
-  return import_buffer(data, size, format, reboot ? RESTART_HERE : RESTART_NONE, sel, count, restrict_to_selection,
-                       selected_entities, selected_entity_count);
+static void import_text_sections(const char *text, size_t size, size_t pos, bool restrict_to_selection,
+                                 SectionImport &sections) {
+  TextLine line{};
+  while (next_line(text, size, pos, line)) {
+    if (opens_section(line)) {
+      section_open(sections, line.text + 1, line.len - 2, restrict_to_selection);
+      continue;
+    }
+    const size_t raw_len = line.text[line.raw_len - 1] == '\r' ? line.raw_len - 1 : line.raw_len;
+    const char *split = static_cast<const char *>(memchr(line.text, '=', raw_len));
+    if (split == nullptr) {
+      ESP_LOGW(TAG, "Skipping malformed line (no '=')");
+      sections.skipped++;
+      continue;
+    }
+    section_pair(sections, line.text, split - line.text, split + 1, raw_len - (split + 1 - line.text));
+  }
 }
+
+#ifdef USE_JSON
+static bool import_json_values(JsonObject root, const PreferencesScope &scope, JobList<uint8_t> &values,
+                               size_t &imported, size_t &skipped) {
+  JsonObject prefs = root["preferences"];
+  if (prefs.isNull()) {
+    ESP_LOGE(TAG, "JSON import: missing 'preferences' object");
+    return false;
+  }
+  JsonObject types = root["types"];
+  for (JsonPair kv : prefs) {
+    const char *value = kv.value().as<const char *>();
+    if (value == nullptr) {
+      ESP_LOGW(TAG, "Skipping non-string value for '%s'", kv.key().c_str());
+      skipped++;
+      continue;
+    }
+    KeyTag tag{};
+    const char *tag_text = types.isNull() ? nullptr : types[kv.key()].as<const char *>();
+    const bool tagged = tag_text != nullptr && parse_key_tag(tag_text, strlen(tag_text), &tag);
+    if (!import_one(values, kv.key().c_str(), strlen(kv.key().c_str()), value, strlen(value), scope.selection,
+                    scope.count, scope.restrict_to_selection, scope.entities, scope.entity_count, imported, skipped,
+                    tagged ? &tag : nullptr))
+      return false;
+  }
+  return true;
+}
+#endif
 
 static const PrefSelection *settings_selection(size_t *count) {
 #ifdef USE_PREFERENCES_SETTINGS_SELECTION
@@ -2263,30 +2113,6 @@ static const PrefSelection *settings_selection(size_t *count) {
   *count = 0;
   return nullptr;
 #endif
-}
-
-static bool import_settings_buffer(const uint8_t *data, size_t size, bool as_json, bool restart) {
-  size_t count = 0;
-  const PrefSelection *selection = settings_selection(&count);
-  global_preferences->sync();
-  return import_buffer(data, size, as_json ? "json" : "kv", restart ? RESTART_BY_CALLER : RESTART_NONE, selection,
-                       count, false, nullptr, 0);
-}
-
-bool settings_import_text(const char *text, size_t length, const char *format, const char **problem, bool restart) {
-  const char *ignored = nullptr;
-  if (problem == nullptr)
-    problem = &ignored;
-  bool as_json = false;
-  if (!parse_format(format, &as_json)) {
-    *problem = "unsupported format";
-    return false;
-  }
-  if (!import_settings_buffer(reinterpret_cast<const uint8_t *>(text), length, as_json, restart)) {
-    *problem = "import failed";
-    return false;
-  }
-  return true;
 }
 
 #ifdef USE_STORAGE_WORKER
@@ -2305,9 +2131,26 @@ struct FileJob {
   bool as_json;
   bool exporting;
   bool restart;
+  bool reboot;
+  bool dropped;
   std::string text;
   FileStat stat;
   char rel[STORAGE_PATH_MAX];
+  PreferencesScope scope;
+  PreferencesJobDone owner_done;
+  void *owner;
+  RawStorage *device;
+  uint64_t address;
+  uint64_t window;
+  RawHeader hdr;
+  JobList<NvsEntry> stored;
+  JobList<uint8_t> values;
+  JobList<uint8_t> batch;
+  size_t imported;
+  size_t skipped;
+#ifdef USE_JSON
+  JsonDocument document;
+#endif
 };
 
 static FileJob *s_job = nullptr;
@@ -2325,22 +2168,141 @@ static void job_finish(bool success, const char *error) {
     return;
   const SettingsDone done = job->done;
   const uint32_t token = job->token;
+  const PreferencesJobDone owner_done = job->owner_done;
+  void *owner = job->owner;
+  const bool reboot = success && job->reboot;
+  if (!success && owner != nullptr)
+    ESP_LOGE(TAG, "%s failed: %s", job->exporting ? "Export" : "Import", error);
   s_job = nullptr;
   job_free(job);
   if (done != nullptr)
     done(token, success, error);
-  settings_restart_cancel();
+  if (owner_done != nullptr)
+    owner_done(owner, success);
+  if (reboot) {
+    ESP_LOGI(TAG, "Rebooting to apply imported preferences");
+    settings_restart(&reboot_device);
+  } else {
+    settings_restart_cancel();
+  }
 #ifdef USE_PREFERENCES_INITIAL_SETTINGS
   initial_settings_job_idle();
 #endif
+}
+
+static bool import_values(FileJob *job, size_t &raw_len) {
+  if (job->device != nullptr)
+    return import_raw(job->hdr, job->buffer, job->address, job->scope, raw_len, job->imported, job->skipped);
+#ifdef USE_JSON
+  if (job->as_json) {
+    job->document = json::parse_json(job->buffer, job->size);
+    return !job->document.overflowed() && !job->document.isNull() &&
+           import_json_values(job->document.as<JsonObject>(), job->scope, job->values, job->imported, job->skipped);
+  }
+#endif
+  return import_text_values(reinterpret_cast<const char *>(job->buffer), job->size, job->scope, job->values, job->at,
+                            job->imported, job->skipped);
+}
+
+static void values_stored(StorageError e) {
+  FileJob *job = s_job;
+  if (job == nullptr)
+    return;
+  if (e != StorageError::STORAGE_ERROR_OK) {
+    ESP_LOGE(TAG, "Storing the preferences failed (%s)", error_to_string(e));
+    job_finish(false, "import failed");
+    return;
+  }
+  job->batch.clear();
+  job->values.clear();
+  // Holds a slot before the sections can fill the pool
+  if (s_barrier != nullptr && s_barrier->flying == 0)
+    barrier_read(0);
+  if (job->device == nullptr) {
+    SectionImport sections;
+#ifdef USE_JSON
+    if (job->as_json) {
+      if (!job->scope.restrict_to_selection)
+        import_json_sections(job->document.as<JsonObject>(), sections);
+    } else
+#endif
+    {
+      import_text_sections(reinterpret_cast<const char *>(job->buffer), job->size, job->at,
+                           job->scope.restrict_to_selection, sections);
+    }
+    sections_end(sections);
+  }
+  ESP_LOGI(TAG, "Imported %zu preference(s), skipped %zu -- values take effect after reboot", job->imported,
+           job->skipped);
+  job_finish(true, "");
+}
+
+// "4294967295" and its end
+static constexpr size_t KEY_TEXT = 11;
+static constexpr size_t VALUE_HEAD = sizeof(uint32_t) + sizeof(uint16_t);
+
+static size_t noted_len(const uint8_t *at) {
+  uint16_t len;
+  std::memcpy(&len, at + sizeof(uint32_t), sizeof(len));
+  return len;
+}
+
+static void store_values(FileJob *job, const uint8_t *data, size_t size) {
+  size_t count = 0;
+  for (size_t pos = 0; pos < size; pos += VALUE_HEAD + noted_len(data + pos))
+    count++;
+  if (count == 0) {
+    values_stored(StorageError::STORAGE_ERROR_OK);
+    return;
+  }
+  uint8_t *block = job->batch.add(count * (sizeof(KvItem) + KEY_TEXT));
+  if (block == nullptr) {
+    job_finish(false, "out of memory");
+    return;
+  }
+  auto *items = reinterpret_cast<KvItem *>(block);
+  char *text = reinterpret_cast<char *>(items + count);
+  size_t index = 0;
+  for (size_t pos = 0; pos < size; index++, text += KEY_TEXT) {
+    uint32_t key;
+    std::memcpy(&key, data + pos, sizeof(key));
+    const size_t len = noted_len(data + pos);
+    snprintf(text, KEY_TEXT, "%" PRIu32, key);
+    new (&items[index]) KvItem{text, reinterpret_cast<const char *>(data + pos + VALUE_HEAD), KV_BLOB, len};
+    pos += VALUE_HEAD + len;
+  }
+  const StorageError err = global_storage_worker->async_kv_batch(
+      preferences::get_backup_store(), preferences::backup_store_namespace(), items, count,
+      [](StorageError e) { values_stored(e); });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    values_stored(err);
 }
 
 static void job_import() {
   FileJob *job = s_job;
   if (job == nullptr)
     return;
-  const bool ok = import_settings_buffer(job->buffer, job->size, job->as_json, job->restart);
-  job_finish(ok, ok ? "" : "import failed");
+  if (job->dropped) {
+    job_finish(false, "its package was stopped");
+    return;
+  }
+  global_preferences->sync();
+  sweep_app_entities();
+  if (preferences::get_backup_store() == nullptr) {
+    ESP_LOGE(TAG, "preferences store unavailable");
+    job_finish(false, "import failed");
+    return;
+  }
+  size_t raw_len = 0;
+  if (!import_allowed(job->restart) || !import_values(job, raw_len)) {
+    job_finish(false, "import failed");
+    return;
+  }
+  if (job->device != nullptr) {
+    store_values(job, job->buffer, raw_len);
+  } else {
+    store_values(job, job->values.data, job->values.count);
+  }
 }
 
 static void job_closed(StorageError closed) {
@@ -2389,8 +2351,7 @@ static void job_read_next() {
     return;
   }
   const StorageError err = global_storage_worker->read_chunk(
-      job->handle, job->buffer + job->at, std::min<size_t>(room, STORAGE_COPY_CHUNK_SIZE), &job->step,
-      [](StorageError e) {
+      job->handle, job->buffer + job->at, room, &job->step, [](StorageError e) {
         FileJob *running = s_job;
         if (running == nullptr)
           return;
@@ -2405,25 +2366,12 @@ static void job_read_next() {
     job_close(err);
 }
 
-static void job_write_next() {
+static void job_write() {
   FileJob *job = s_job;
-  const size_t left = job->text.size() - job->at;
-  if (left == 0) {
-    job_close(StorageError::STORAGE_ERROR_OK);
-    return;
-  }
-  job->step = std::min<size_t>(left, STORAGE_COPY_CHUNK_SIZE);
   const StorageError err = global_storage_worker->write_chunk(
-      job->handle, reinterpret_cast<const uint8_t *>(job->text.data()) + job->at, job->step, [](StorageError e) {
-        FileJob *running = s_job;
-        if (running == nullptr)
-          return;
-        if (e != StorageError::STORAGE_ERROR_OK) {
+      job->handle, reinterpret_cast<const uint8_t *>(job->text.data()), job->text.size(), [](StorageError e) {
+        if (s_job != nullptr)
           job_close(e);
-          return;
-        }
-        running->at += running->step;
-        job_write_next();
       });
   if (err != StorageError::STORAGE_ERROR_OK)
     job_close(err);
@@ -2473,19 +2421,33 @@ static void job_stat_done(StorageError e) {
     job_finish(false, error_to_string(err));
 }
 
-static FileJob *job_begin(const char *path, const char *format, bool exporting, SettingsDone done, uint32_t token,
-                          const char **problem) {
-  bool as_json = false;
-  if (!parse_format(format, &as_json)) {
-    *problem = "unsupported format";
-    return nullptr;
-  }
+static FileJob *job_new(bool exporting, const PreferencesScope &scope, const char **problem) {
   if (s_job != nullptr) {
     *problem = "busy";
     return nullptr;
   }
   if (global_storage_worker == nullptr) {
     *problem = "no storage worker";
+    return nullptr;
+  }
+  void *memory = RAMAllocator<FileJob>(SETTINGS_ALLOC).allocate(1);
+  if (memory == nullptr) {
+    ESP_LOGE(TAG, "Cannot allocate %zu bytes for the settings job", sizeof(FileJob));
+    *problem = "out of memory";
+    return nullptr;
+  }
+  auto *job = new (memory) FileJob();
+  job->exporting = exporting;
+  job->scope = scope;
+  s_job = job;
+  return job;
+}
+
+static FileJob *job_begin(const char *path, const char *format, bool exporting, const PreferencesScope &scope,
+                          const char **problem) {
+  bool as_json = false;
+  if (!parse_format(format, &as_json)) {
+    *problem = "unsupported format";
     return nullptr;
   }
   const char *rel = nullptr;
@@ -2498,20 +2460,12 @@ static FileJob *job_begin(const char *path, const char *format, bool exporting, 
     *problem = "path too long";
     return nullptr;
   }
-  void *memory = RAMAllocator<FileJob>(SETTINGS_ALLOC).allocate(1);
-  if (memory == nullptr) {
-    ESP_LOGE(TAG, "Cannot allocate %zu bytes for the settings job", sizeof(FileJob));
-    *problem = "out of memory";
+  FileJob *job = job_new(exporting, scope, problem);
+  if (job == nullptr)
     return nullptr;
-  }
-  auto *job = new (memory) FileJob();
   job->storage = ps;
-  job->done = done;
-  job->token = token;
   job->as_json = as_json;
-  job->exporting = exporting;
   strcpy(job->rel, rel);
-  s_job = job;
   return job;
 }
 
@@ -2522,22 +2476,66 @@ static void job_drop(FileJob *job) {
 
 bool settings_job_running() { return s_job != nullptr; }
 
+static bool job_queued(StorageError err, const char **problem) {
+  if (err == StorageError::STORAGE_ERROR_OK)
+    return true;
+  *problem = error_to_string(err);
+  job_drop(s_job);
+  return false;
+}
+
+static PreferencesScope settings_scope() {
+  PreferencesScope scope{};
+  scope.selection = settings_selection(&scope.count);
+  return scope;
+}
+
+static bool import_begin(FileJob *job, const char **problem) {
+  return job_queued(global_storage_worker->async_stat(job->storage, job->rel, &job->stat,
+                                                      [](StorageError e) { job_stat_done(e); }),
+                    problem);
+}
+
 bool settings_import_start(const char *path, const char *format, SettingsDone done, uint32_t token,
                            const char **problem, bool restart) {
   const char *ignored = nullptr;
   if (problem == nullptr)
     problem = &ignored;
-  FileJob *job = job_begin(path, format, false, done, token, problem);
+  FileJob *job = job_begin(path, format, false, settings_scope(), problem);
   if (job == nullptr)
     return false;
+  job->done = done;
+  job->token = token;
   job->restart = restart;
-  const StorageError err = global_storage_worker->async_stat(job->storage, job->rel, &job->stat,
-                                                             [](StorageError e) { job_stat_done(e); });
-  if (err != StorageError::STORAGE_ERROR_OK) {
-    *problem = error_to_string(err);
+  return import_begin(job, problem);
+}
+
+bool settings_import_text(const char *text, size_t length, const char *format, SettingsDone done, uint32_t token,
+                          const char **problem, bool restart) {
+  const char *ignored = nullptr;
+  if (problem == nullptr)
+    problem = &ignored;
+  bool as_json = false;
+  if (!parse_format(format, &as_json)) {
+    *problem = "unsupported format";
+    return false;
+  }
+  FileJob *job = job_new(false, settings_scope(), problem);
+  if (job == nullptr)
+    return false;
+  job->buffer = RAMAllocator<uint8_t>(SETTINGS_ALLOC).allocate(length);
+  if (job->buffer == nullptr) {
+    *problem = "out of memory";
     job_drop(job);
     return false;
   }
+  std::memcpy(job->buffer, text, length);
+  job->size = length;
+  job->as_json = as_json;
+  job->done = done;
+  job->token = token;
+  job->restart = restart;
+  job_closed(StorageError::STORAGE_ERROR_OK);
   return true;
 }
 
@@ -2550,8 +2548,145 @@ static StorageError export_begin_write() {
       job_finish(false, error_to_string(opened));
       return;
     }
-    job_write_next();
+    job_write();
   });
+}
+
+static StorageError export_file(FileJob *job) {
+  const char *slash = std::strrchr(job->rel, '/');
+  if (slash == nullptr || slash == job->rel)
+    return export_begin_write();
+  char parent[STORAGE_PATH_MAX];
+  const size_t length = static_cast<size_t>(slash - job->rel);
+  std::memcpy(parent, job->rel, length);
+  parent[length] = '\0';
+  return global_storage_worker->async_mkdir(job->storage, parent, [](StorageError) {
+    if (s_job == nullptr)
+      return;
+    const StorageError opened = export_begin_write();
+    if (opened != StorageError::STORAGE_ERROR_OK)
+      job_finish(false, error_to_string(opened));
+  });
+}
+
+static void raw_written(StorageError e) {
+  FileJob *job = s_job;
+  if (job == nullptr)
+    return;
+  if (e != StorageError::STORAGE_ERROR_OK) {
+    job_finish(false, error_to_string(e));
+    return;
+  }
+  ESP_LOGI(TAG, "Exported %zu preference(s), %zu bytes to 0x%08" PRIX32, job->exported, job->text.size(),
+           (uint32_t) job->address);
+  job_finish(true, "");
+}
+
+static FileJob *export_running(StorageError e) {
+  FileJob *job = s_job;
+  if (job == nullptr)
+    return nullptr;
+  if (job->dropped) {
+    job_finish(false, "its package was stopped");
+    return nullptr;
+  }
+  if (e != StorageError::STORAGE_ERROR_OK) {
+    ESP_LOGE(TAG, "Reading the preferences failed (%s)", error_to_string(e));
+    job_finish(false, error_to_string(e));
+    return nullptr;
+  }
+  return job;
+}
+
+static void values_read(StorageError e) {
+  FileJob *job = export_running(e);
+  if (job == nullptr)
+    return;
+  const auto *reads = reinterpret_cast<const KvRead *>(job->batch.data);
+  for (size_t i = 0; i < job->stored.count; i++) {
+    if (reads[i].err != StorageError::STORAGE_ERROR_OK || reads[i].len != job->stored.data[i].len)
+      job->stored.data[i].len = 0;
+  }
+  bool erase = false;
+  const bool rendered = job->device != nullptr
+                            ? render_raw(job->stored, job->device, job->address, job->window, job->scope, job->text,
+                                         job->exported, erase)
+                            : render_export(job->stored, job->as_json, job->scope, job->text, job->exported);
+  job->batch.clear();
+  job->stored.clear();
+  if (!rendered) {
+    job_finish(false, "export failed");
+    return;
+  }
+  const StorageError err =
+      job->device != nullptr
+          ? global_storage_worker->async_raw_write_buffer(
+                job->device, job->address, reinterpret_cast<const uint8_t *>(job->text.data()), job->text.size(),
+                erase, [](StorageError written) { raw_written(written); })
+          : export_file(job);
+  if (err != StorageError::STORAGE_ERROR_OK)
+    job_finish(false, error_to_string(err));
+}
+
+static void values_listed(StorageError e) {
+  FileJob *job = export_running(e);
+  if (job == nullptr)
+    return;
+  if (job->stored.failed) {
+    job_finish(false, "out of memory");
+    return;
+  }
+  size_t count = 0;
+  size_t bytes = 0;
+  for (size_t i = 0; i < job->stored.count; i++) {
+    const NvsEntry entry = job->stored.data[i];
+    if (entry.len == 0 || entry.len > MAX_BLOB_LEN || !in_scope(entry.key, job->scope))
+      continue;
+    job->stored.data[count++] = entry;
+    bytes += entry.len;
+  }
+  job->stored.count = count;
+  if (count == 0) {
+    values_read(StorageError::STORAGE_ERROR_OK);
+    return;
+  }
+  uint8_t *block = job->batch.add(count * (sizeof(KvRead) + KEY_TEXT) + bytes);
+  if (block == nullptr) {
+    job_finish(false, "out of memory");
+    return;
+  }
+  auto *reads = reinterpret_cast<KvRead *>(block);
+  char *text = reinterpret_cast<char *>(reads + count);
+  char *value = text + count * KEY_TEXT;
+  for (size_t i = 0; i < count; i++) {
+    NvsEntry &entry = job->stored.data[i];
+    snprintf(text, KEY_TEXT, "%" PRIu32, entry.key);
+    new (&reads[i]) KvRead{text, value, entry.len, 0, KV_BLOB};
+    entry.blob = reinterpret_cast<const uint8_t *>(value);
+    text += KEY_TEXT;
+    value += entry.len;
+  }
+  const StorageError err = global_storage_worker->async_kv_read(
+      preferences::get_backup_store(), preferences::backup_store_namespace(), reads, count,
+      [](StorageError read) { values_read(read); });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    job_finish(false, error_to_string(err));
+}
+
+static bool note_stored(uint32_t key, size_t size, void *ctx) {
+  NvsEntry *entry = static_cast<JobList<NvsEntry> *>(ctx)->add(1);
+  if (entry == nullptr)
+    return false;
+  *entry = NvsEntry{key, nullptr, size};
+  return true;
+}
+
+static bool export_begin(FileJob *job, const char **problem) {
+  sweep_app_entities();
+  global_preferences->sync();
+  return job_queued(global_storage_worker->async_kv_list(preferences::get_backup_store(), &note_stored, &job->stored,
+                                                         [](StorageError e) { values_listed(e); }),
+                    problem);
 }
 
 bool settings_export_start(const char *path, const char *format, SettingsDone done, uint32_t token,
@@ -2559,46 +2694,160 @@ bool settings_export_start(const char *path, const char *format, SettingsDone do
   const char *ignored = nullptr;
   if (problem == nullptr)
     problem = &ignored;
-  FileJob *job = job_begin(path, format, true, done, token, problem);
+  FileJob *job = job_begin(path, format, true, settings_scope(), problem);
   if (job == nullptr)
     return false;
-  size_t count = 0;
-  const PrefSelection *selection = settings_selection(&count);
-  if (!render_export(job->as_json, selection, count, false, nullptr, 0, job->text, job->exported)) {
-    *problem = "export failed";
-    job_drop(job);
-    return false;
+  job->done = done;
+  job->token = token;
+  return export_begin(job, problem);
+}
+
+static void job_owner_gone(void *, void *owner, void *) {
+  if (s_job == nullptr || s_job->owner != owner)
+    return;
+  s_job->owner = nullptr;
+  s_job->owner_done = nullptr;
+  s_job->dropped = true;
+}
+
+void preferences_job_owner(void *owner) { note_registration(&job_owner_gone, nullptr, owner, nullptr); }
+
+static void job_own(FileJob *job, bool reboot, PreferencesJobDone done, void *owner) {
+  job->restart = reboot;
+  job->reboot = reboot;
+  job->owner_done = done;
+  job->owner = owner;
+}
+
+bool preferences_export_start(const char *path, const char *format, const PreferencesScope &scope,
+                              PreferencesJobDone done, void *owner) {
+  const char *problem = "";
+  FileJob *job = job_begin(path, format, true, scope, &problem);
+  if (job != nullptr) {
+    job_own(job, false, done, owner);
+    if (export_begin(job, &problem))
+      return true;
   }
-  StorageError err;
-  const char *slash = std::strrchr(job->rel, '/');
-  if (slash != nullptr && slash != job->rel) {
-    char parent[STORAGE_PATH_MAX];
-    const size_t length = static_cast<size_t>(slash - job->rel);
-    std::memcpy(parent, job->rel, length);
-    parent[length] = '\0';
-    err = global_storage_worker->async_mkdir(job->storage, parent, [](StorageError) {
-      if (s_job == nullptr)
-        return;
-      const StorageError opened = export_begin_write();
-      if (opened != StorageError::STORAGE_ERROR_OK)
-        job_finish(false, error_to_string(opened));
-    });
-  } else {
-    err = export_begin_write();
+  ESP_LOGE(TAG, "Export to '%s' not started: %s", path, problem);
+  return false;
+}
+
+bool preferences_import_start(const char *path, const char *format, bool reboot, const PreferencesScope &scope,
+                              PreferencesJobDone done, void *owner) {
+  const char *problem = "";
+  FileJob *job = job_begin(path, format, false, scope, &problem);
+  if (job != nullptr) {
+    job_own(job, reboot, done, owner);
+    if (import_begin(job, &problem))
+      return true;
   }
-  if (err != StorageError::STORAGE_ERROR_OK) {
-    *problem = error_to_string(err);
-    job_drop(job);
-    return false;
+  ESP_LOGE(TAG, "Import from '%s' not started: %s", path, problem);
+  return false;
+}
+
+bool preferences_export_raw_start(RawStorage *device, uint64_t address, uint64_t window, const PreferencesScope &scope,
+                                  PreferencesJobDone done, void *owner) {
+  const char *problem = "";
+  FileJob *job = job_new(true, scope, &problem);
+  if (job != nullptr) {
+    job_own(job, false, done, owner);
+    job->device = device;
+    job->address = address;
+    job->window = window;
+    if (export_begin(job, &problem))
+      return true;
   }
-  return true;
+  ESP_LOGE(TAG, "Export to 0x%08" PRIX32 " not started: %s", (uint32_t) address, problem);
+  return false;
+}
+
+static void raw_payload_read(StorageError e) {
+  if (s_job == nullptr)
+    return;
+  s_job->error = e;
+  job_closed(StorageError::STORAGE_ERROR_OK);
+}
+
+static void raw_header_read(StorageError e) {
+  FileJob *job = s_job;
+  if (job == nullptr)
+    return;
+  if (e != StorageError::STORAGE_ERROR_OK) {
+    job_finish(false, error_to_string(e));
+    return;
+  }
+  if (!raw_header_ok(job->hdr, job->address, job->window)) {
+    job_finish(false, "no usable export");
+    return;
+  }
+  const size_t size = job->hdr.payload_len;
+  if (size == 0) {
+    raw_payload_read(StorageError::STORAGE_ERROR_OK);
+    return;
+  }
+  job->buffer = RAMAllocator<uint8_t>(SETTINGS_ALLOC).allocate(size);
+  if (job->buffer == nullptr) {
+    ESP_LOGE(TAG, "Cannot allocate %zu bytes for the import", size);
+    job_finish(false, "out of memory");
+    return;
+  }
+  job->size = size;
+  const StorageError err = global_storage_worker->async_raw_read_buffer(
+      job->device, job->address + sizeof(RawHeader), job->buffer, size, [](StorageError read) { raw_payload_read(read); });
+  if (err != StorageError::STORAGE_ERROR_OK)
+    job_finish(false, error_to_string(err));
+}
+
+bool preferences_import_raw_start(RawStorage *device, uint64_t address, uint64_t window, bool reboot,
+                                  const PreferencesScope &scope, PreferencesJobDone done, void *owner) {
+  const char *problem = "";
+  FileJob *job = job_new(false, scope, &problem);
+  if (job != nullptr) {
+    job_own(job, reboot, done, owner);
+    job->device = device;
+    job->address = address;
+    job->window = window;
+    if (job_queued(global_storage_worker->async_raw_read_buffer(device, address, reinterpret_cast<uint8_t *>(&job->hdr),
+                                                                sizeof(RawHeader),
+                                                                [](StorageError e) { raw_header_read(e); }),
+                   &problem))
+      return true;
+  }
+  ESP_LOGE(TAG, "Import from 0x%08" PRIX32 " not started: %s", (uint32_t) address, problem);
+  return false;
 }
 
 #else
 
+void preferences_job_owner(void *) {}
+
+bool preferences_export_start(const char *, const char *, const PreferencesScope &, PreferencesJobDone, void *) {
+  return false;
+}
+
+bool preferences_import_start(const char *, const char *, bool, const PreferencesScope &, PreferencesJobDone, void *) {
+  return false;
+}
+
+bool preferences_export_raw_start(RawStorage *, uint64_t, uint64_t, const PreferencesScope &, PreferencesJobDone,
+                                  void *) {
+  return false;
+}
+
+bool preferences_import_raw_start(RawStorage *, uint64_t, uint64_t, bool, const PreferencesScope &, PreferencesJobDone,
+                                  void *) {
+  return false;
+}
+
 bool settings_job_running() { return false; }
 
 bool settings_import_start(const char *, const char *, SettingsDone, uint32_t, const char **problem, bool) {
+  if (problem != nullptr)
+    *problem = "no storage worker";
+  return false;
+}
+
+bool settings_import_text(const char *, size_t, const char *, SettingsDone, uint32_t, const char **problem, bool) {
   if (problem != nullptr)
     *problem = "no storage worker";
   return false;

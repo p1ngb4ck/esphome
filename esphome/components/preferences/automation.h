@@ -15,7 +15,10 @@
 #include "esphome/core/entity_base.h"
 #include "esphome/core/helpers.h"
 
+#include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace esphome::preferences {
@@ -31,8 +34,9 @@ using namespace esphome::storage;  // NOLINT(google-build-using-namespace)
 // plus address (the encoded blob as stored). Codegen picks exactly one and hands the raw variant
 // its window -- the room up to the next region on that device, 0 meaning "to the end of the
 // device", which only the device itself knows.
-template<typename... Ts> class ExportPreferencesAction : public Action<Ts...> {
+template<typename... Ts> class PreferencesJobAction : public Action<Ts...> {
  public:
+  PreferencesJobAction() { preferences_job_owner(this); }
   TEMPLATABLE_VALUE(std::string, path)
   TEMPLATABLE_VALUE(std::string, format)
   Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
@@ -49,22 +53,48 @@ template<typename... Ts> class ExportPreferencesAction : public Action<Ts...> {
   }
   void add_selected_entity(esphome::EntityBase *entity) { this->selected_entities_.push_back(entity); }
 
-  void play(const Ts &...x) override {
+  void play_complex(const Ts &...x) override {
+    this->num_running_++;
+    std::string path;
+    bool started;
     if (this->device_ != nullptr) {
-      preferences_export_to_raw(this->device_, this->address_, this->resolved_window_(), this->selection_, this->count_,
-                                this->restrict_, this->selected_entities_.data(), this->selected_entities_.size());
+      started = this->start_raw_(this);
+    } else {
+      path = this->path_.value(x...);
+      const std::string format = this->format_.has_value() ? this->format_.value(x...) : std::string("kv");
+      started = this->start_file_(path.c_str(), format.c_str(), this);
+    }
+    if (started) {
+      this->target_ = std::move(path);
+      this->args_.emplace(x...);
       return;
     }
-    const std::string path = this->path_.value(x...);
-    const std::string format = this->format_.has_value() ? this->format_.value(x...) : std::string("kv");
-    if (preferences_export_to_storage(path.c_str(), format.c_str(), this->selection_, this->count_, this->restrict_,
-                                      this->selected_entities_.data(), this->selected_entities_.size()))
-      this->done_trigger_.trigger(path);
-    else
-      this->error_trigger_.trigger(path);
+    this->error_trigger_.trigger(path);
+    this->play_next_(x...);
   }
+  void play(const Ts &...x) override {}
 
  protected:
+  using Args = std::tuple<stored_trigger_arg_t<Ts>...>;
+
+  virtual bool start_raw_(void *owner) = 0;
+  virtual bool start_file_(const char *path, const char *format, void *owner) = 0;
+
+  static void job_done_(void *owner, bool success) {
+    auto *self = static_cast<PreferencesJobAction *>(owner);
+    const std::string path = std::move(self->target_);
+    std::optional<Args> args = std::move(self->args_);
+    self->args_.reset();
+    (success ? self->done_trigger_ : self->error_trigger_).trigger(path);
+    if (args.has_value())
+      std::apply([self](auto &...x) { self->play_next_(x...); }, *args);
+  }
+
+  PreferencesScope scope_() const {
+    return {this->selection_, this->count_, this->restrict_, this->selected_entities_.data(),
+            this->selected_entities_.size()};
+  }
+
   // window 0 = the last region on this device: everything from here to the end of it.
   uint64_t resolved_window_() {
     if (this->window_ != 0)
@@ -83,64 +113,36 @@ template<typename... Ts> class ExportPreferencesAction : public Action<Ts...> {
   std::vector<esphome::EntityBase *> selected_entities_;
   Trigger<std::string> done_trigger_;
   Trigger<std::string> error_trigger_;
+  std::string target_;
+  std::optional<Args> args_;
 };
 
-template<typename... Ts> class ImportPreferencesAction : public Action<Ts...> {
- public:
-  TEMPLATABLE_VALUE(std::string, path)
-  TEMPLATABLE_VALUE(std::string, format)
-  Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
-  Trigger<std::string> *get_error_trigger() { return &this->error_trigger_; }
-  void set_raw_target(RawStorage *device, uint32_t address, uint32_t window) {
-    this->device_ = device;
-    this->address_ = address;
-    this->window_ = window;
+template<typename... Ts> class ExportPreferencesAction : public PreferencesJobAction<Ts...> {
+ protected:
+  bool start_raw_(void *owner) override {
+    return preferences_export_raw_start(this->device_, this->address_, this->resolved_window_(), this->scope_(),
+                                        &PreferencesJobAction<Ts...>::job_done_, owner);
   }
-  void set_reboot(bool reboot) { this->reboot_ = reboot; }
-  void set_selection(const PrefSelection *selection, size_t count, bool restrict_to_selection) {
-    this->selection_ = selection;
-    this->count_ = count;
-    this->restrict_ = restrict_to_selection;
+  bool start_file_(const char *path, const char *format, void *owner) override {
+    return preferences_export_start(path, format, this->scope_(), &PreferencesJobAction<Ts...>::job_done_, owner);
   }
-  void add_selected_entity(esphome::EntityBase *entity) { this->selected_entities_.push_back(entity); }
+};
 
-  void play(const Ts &...x) override {
-    if (this->device_ != nullptr) {
-      preferences_import_from_raw(this->device_, this->address_, this->resolved_window_(), this->reboot_,
-                                  this->selection_, this->count_, this->restrict_, this->selected_entities_.data(),
-                                  this->selected_entities_.size());
-      return;
-    }
-    const std::string path = this->path_.value(x...);
-    const std::string format = this->format_.has_value() ? this->format_.value(x...) : std::string("kv");
-    if (preferences_import_from_storage(path.c_str(), format.c_str(), this->reboot_, this->selection_, this->count_,
-                                        this->restrict_, this->selected_entities_.data(),
-                                        this->selected_entities_.size()))
-      this->done_trigger_.trigger(path);
-    else
-      this->error_trigger_.trigger(path);
-  }
+template<typename... Ts> class ImportPreferencesAction : public PreferencesJobAction<Ts...> {
+ public:
+  void set_reboot(bool reboot) { this->reboot_ = reboot; }
 
  protected:
-  // window 0 = the last region on this device: everything from here to the end of it.
-  uint64_t resolved_window_() {
-    if (this->window_ != 0)
-      return this->window_;
-    RawGeometry geo;
-    this->device_->get_raw_geometry(&geo);
-    return geo.capacity > this->address_ ? geo.capacity - this->address_ : 0;
+  bool start_raw_(void *owner) override {
+    return preferences_import_raw_start(this->device_, this->address_, this->resolved_window_(), this->reboot_,
+                                        this->scope_(), &PreferencesJobAction<Ts...>::job_done_, owner);
+  }
+  bool start_file_(const char *path, const char *format, void *owner) override {
+    return preferences_import_start(path, format, this->reboot_, this->scope_(),
+                                    &PreferencesJobAction<Ts...>::job_done_, owner);
   }
 
-  RawStorage *device_{nullptr};
-  uint32_t address_{0};
-  uint32_t window_{0};
   bool reboot_{false};
-  const PrefSelection *selection_{nullptr};
-  size_t count_{0};
-  bool restrict_{false};
-  std::vector<esphome::EntityBase *> selected_entities_;
-  Trigger<std::string> done_trigger_;
-  Trigger<std::string> error_trigger_;
 };
 
 }  // namespace esphome::preferences

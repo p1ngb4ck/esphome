@@ -217,6 +217,10 @@ async def to_code(config: ConfigType) -> None:
             "PREFERENCES_INITIAL_SETTINGS_FORMAT",
             cg.RawExpression(cpp_string_escape(initial[CONF_FORMAT])),
         )
+    if _get_pref_data().backup_used:
+        from esphome.components.storage import request_storage_worker
+
+        request_storage_worker()
     CORE.add_job(_add_settings_entry_points)
     await cg.register_component(var, config)
 
@@ -662,7 +666,7 @@ async def _build_preferences_action(
     "preferences.export",
     ExportPreferencesAction,
     _EXPORT_PREFERENCES_SCHEMA,
-    synchronous=True,
+    synchronous=False,
 )
 async def export_preferences_to_code(
     config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args: list
@@ -674,7 +678,7 @@ async def export_preferences_to_code(
     "preferences.import",
     ImportPreferencesAction,
     _IMPORT_PREFERENCES_SCHEMA,
-    synchronous=True,
+    synchronous=False,
 )
 async def import_preferences_to_code(
     config: ConfigType, action_id: ID, template_arg: cg.TemplateArguments, args: list

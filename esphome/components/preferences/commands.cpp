@@ -121,14 +121,9 @@ class SettingsCommands final : public CommandProvider {
     const bool reboot = flag.is<const char *>() ? (std::strcmp(flag.as<const char *>(), "true") == 0 ||
                                                    std::strcmp(flag.as<const char *>(), "1") == 0)
                                                 : flag.as<bool>();
-    if (content[0] != '\0') {
-      if (!settings_import_text(content, strlen(content), format, problem, reboot))
-        return false;
-      s_reboot = reboot;
-      answer(call_id, true, "");
-      return true;
-    }
-    if (!settings_import_start(path, format, &answer, call_id, problem, reboot))
+    if (!(content[0] != '\0'
+              ? settings_import_text(content, strlen(content), format, &answer, call_id, problem, reboot)
+              : settings_import_start(path, format, &answer, call_id, problem, reboot)))
       return false;
     s_reboot = reboot;
     return true;

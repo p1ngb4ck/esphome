@@ -46,6 +46,11 @@ storage::KeyValueStorage *get_backup_store() {
 #endif
 }
 
+const char *backup_store_namespace() {
+  const auto *store = static_cast<const binary_storage::NVSStore *>(get_backup_store());
+  return store != nullptr ? store->get_namespace() : nullptr;
+}
+
 bool backup_store_ready() { return s_external == nullptr || s_external->is_initialized(); }
 
 #ifdef USE_ESP32_PREFERENCES_STORAGE
