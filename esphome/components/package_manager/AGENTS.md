@@ -61,7 +61,8 @@ corepackages; only the source differs.
   reports `starting` = true, `start_done()` of `start_total()` and the package being loaded. It ends only in `changed_()`:
   nothing runs or waits any more and the UI has seen the installed change. `installed_change_seen()` (the UI arranges Home
   in the same script) defers one `changed_()`, so the dialog closes right after Home stands; a switch to safe mode ends it
-  at once. Nothing is started later than before by it.
+  at once. Nothing is started later than before by it. Its end is logged once as `Package start finished` (right after
+  `Package restore finished` when nothing is left to start); the flashers wait for that line before their last step.
 - A package's `module_loop` goes on past a failed component (`is_failed()`), as the core's setup does; before, one that
   never came up held its dependents, Home and this dialog for good.
 - The unpack task reads, unpacks and checks (`unpack_work_`); only what needs the manager's state goes to the main loop

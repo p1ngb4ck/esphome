@@ -2331,8 +2331,10 @@ void PackageManager::changed_() {
   }
   more = more || busy;
   App.set_packages_busy(busy);
-  if (this->starting_ && !more && sig == this->installed_sig_ && sig == this->installed_seen_)
+  if (this->starting_ && !more && sig == this->installed_sig_ && sig == this->installed_seen_) {
     this->starting_ = false;
+    ESP_LOGI(TAG, "Package start finished");
+  }
   if (sig == this->installed_sig_ || (more && this->boot_settled_))
     return;
   this->installed_sig_ = sig;
@@ -6236,6 +6238,8 @@ void PackageManager::restore_finish_() {
   } else if (ran) {
     ESP_LOGI(TAG, "Package restore finished");
   }
+  if (ran && !this->starting_)
+    ESP_LOGI(TAG, "Package start finished");
   this->index_flush_(AFTER_STARTS);
   this->changed_();
   if (ran && this->disks_waited_)
