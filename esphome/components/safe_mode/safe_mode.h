@@ -74,6 +74,7 @@ class SafeModeComponent final : public Component
   void go_normal();
   void enter_recovery();
   uint8_t get_level() const { return global_safe_level; }
+  bool is_active() const { return global_safe_mode_active; }
   uint8_t get_target_level() const { return this->target_level_; }
   bool is_safe_ready() const { return global_safe_level < LEVEL_NORMAL && !this->stopping_; }
   const char *get_refusal() const { return this->refusal_ != nullptr ? this->refusal_ : ""; }

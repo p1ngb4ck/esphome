@@ -170,6 +170,17 @@ automation.register_apply_action(
 )
 
 
+automation.register_apply_condition(
+    "safe_mode.is_active",
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(SafeModeComponent),
+        }
+    ),
+    "is_active()",
+)
+
+
 automation.register_apply_action(
     "safe_mode.mark_successful",
     cv.Schema(
