@@ -48,6 +48,7 @@ class IDFI2CBus final : public InternalI2CBus, public Component {
     return (this->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION;
   }
   uint8_t used_pins(int8_t *out, uint8_t max) const;
+  void use() override;
 #ifdef USE_PREFERENCES_BACKUP
   const char *bus_save(int sda, int scl, uint32_t frequency, bool pullup, preferences::NvsSlotsDone &&done,
                        const void *owner = nullptr);
@@ -91,6 +92,8 @@ class IDFI2CBus final : public InternalI2CBus, public Component {
   const char *nvs_namespace_{nullptr};
   bool nvs_configured_{true};
   bool nvs_board_{false};
+  bool used_{false};
+  bool held_{false};
 #endif
   i2c_master_bus_handle_t bus_{};
   i2c_port_t port_{};

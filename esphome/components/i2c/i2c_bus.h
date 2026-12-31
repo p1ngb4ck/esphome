@@ -67,6 +67,11 @@ class I2CBus {
   virtual uint32_t get_frequency() const { return 0; }
 #endif
 
+#ifdef USE_I2C_NVS_PINS
+  /// A device uses this bus
+  virtual void use() {}
+#endif
+
  protected:
   /// @brief Scans the I2C bus and keeps each address that answered (ERROR_OK) or returned ERROR_UNKNOWN
   void i2c_scan_();

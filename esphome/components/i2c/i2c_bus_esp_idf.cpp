@@ -16,6 +16,9 @@
 #ifdef USE_PREFERENCES_BACKUP
 #include "esphome/components/preferences/nvs_slots.h"
 #endif
+#ifdef USE_SAFE_MODE_SPLIT
+#include "esphome/components/safe_mode/safe_mode.h"
+#endif
 #endif
 
 #ifdef USE_I2C_ISR_GUARD
@@ -166,6 +169,12 @@ uint8_t IDFI2CBus::used_pins(int8_t *out, uint8_t max) const {
   return 2;
 }
 
+void IDFI2CBus::use() {
+  this->used_ = true;
+  if (this->held_)
+    this->setup();
+}
+
 void IDFI2CBus::set_nvs_namespace(const char *ns) {
   this->nvs_namespace_ = ns;
 #ifdef USE_PREFERENCES_BACKUP
@@ -215,6 +224,15 @@ void IDFI2CBus::setup() {
       ESP_LOGD(TAG, "%s: no bus configured", this->nvs_namespace_);
       return;
     }
+#ifdef USE_SAFE_MODE_SPLIT
+    // Only packages that stay active in safe mode are loaded there
+    this->held_ = !this->used_ && safe_mode::global_safe_mode_component != nullptr &&
+                  safe_mode::global_safe_mode_component->get_target_level() < safe_mode::LEVEL_NORMAL;
+    if (this->held_) {
+      ESP_LOGD(TAG, "%s: not started, no device uses it", this->nvs_namespace_);
+      return;
+    }
+#endif
   }
 #endif
 
@@ -307,6 +325,10 @@ void IDFI2CBus::dump_config() {
 #ifdef USE_I2C_NVS_PINS
   if (!this->nvs_configured_) {
     ESP_LOGCONFIG(TAG, "I2C Bus %s: not configured", this->nvs_namespace_);
+    return;
+  }
+  if (this->held_) {
+    ESP_LOGCONFIG(TAG, "I2C Bus %s: not started, no device uses it", this->nvs_namespace_);
     return;
   }
 #endif

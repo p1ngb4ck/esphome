@@ -177,7 +177,13 @@ class MipiCsiCamera final : public camera::Camera {
   uint8_t get_framerate() const { return this->framerate_; }
   uint8_t get_jpeg_quality() const { return this->jpeg_quality_; }
   void set_frame_buffer_count(uint8_t count) { this->frame_buffer_count_ = count; }
-  void set_i2c_bus(i2c::InternalI2CBus *bus) { this->i2c_bus_ = bus; }
+  void set_i2c_bus(i2c::InternalI2CBus *bus) {
+    this->i2c_bus_ = bus;
+#ifdef USE_I2C_NVS_PINS
+    if (bus != nullptr)
+      bus->use();
+#endif
+  }
   void set_sccb_frequency(uint32_t frequency) { this->sccb_frequency_ = frequency; }
   void set_init_ldo(bool init_ldo) { this->init_ldo_ = init_ldo; }
   void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }

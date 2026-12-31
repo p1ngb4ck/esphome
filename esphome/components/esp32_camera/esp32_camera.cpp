@@ -386,6 +386,10 @@ void ESP32Camera::set_i2c_pins(uint8_t sda, uint8_t scl) {
 #ifdef USE_I2C
 void ESP32Camera::set_i2c_id(i2c::InternalI2CBus *i2c_bus) {
   this->i2c_bus_ = i2c_bus;
+#ifdef USE_I2C_NVS_PINS
+  if (i2c_bus != nullptr)
+    i2c_bus->use();
+#endif
   this->config_.pin_sccb_sda = -1;
   this->config_.pin_sccb_scl = -1;
 }

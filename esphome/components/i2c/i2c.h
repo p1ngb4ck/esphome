@@ -156,7 +156,13 @@ class I2CDevice {
 
   /// @brief we store the pointer to the I2CBus to use
   /// @param bus pointer to the I2CBus object
-  void set_i2c_bus(I2CBus *bus) { bus_ = bus; }
+  void set_i2c_bus(I2CBus *bus) {
+    bus_ = bus;
+#ifdef USE_I2C_NVS_PINS
+    if (bus != nullptr)
+      bus->use();
+#endif
+  }
 
   /// @brief calls the I2CRegister constructor
   /// @param a_register address of the I²C register
