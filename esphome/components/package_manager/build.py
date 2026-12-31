@@ -2187,6 +2187,8 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
     option_lines, option_code, option_names, option_live, option_pins = _option_apply(
         CORE.data.get("package_manager_option_list", []), main_texts, external
     )
+    option_code = [rename(text) for text in option_code]
+    option_live = [rename(text) for text in option_live]
     for i, text in enumerate(construct):
         for var, (index, key) in option_names.items():
             register = re.search(rf"\bApp\.register_\w+\(\s*{re.escape(var)}\s*,\s*", text)
