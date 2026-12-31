@@ -502,10 +502,8 @@ async def apply_model_code(
             ("read_registers_count", len(registers)),
             ("transforms", _transform_bits(model)),
         )
-        reset = cg.nullptr
         if reset_pin is None:
             reset_pin = built.get(CONF_RESET_PIN)
-        if reset_pin is not None:
-            reset = await cg.gpio_pin_expression(reset_pin)
         enable = [await cg.gpio_pin_expression(pin) for pin in built.get(CONF_ENABLE_PIN) or []]
-        cg.add(var.apply_model(data, reset, enable))
+        cg.add(var.apply_model(data, enable))
+        await cg.add_pin(var.set_reset_pin, reset_pin)

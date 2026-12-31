@@ -105,7 +105,7 @@ class MipiDsi final : public display::Display, public display::DisplayClient {
     this->init_sequence_len_ = len;
   }
   void set_model(const char *model) { this->model_ = model; }
-  void apply_model(const ModelData &data, GPIOPin *reset_pin, std::vector<GPIOPin *> enable_pins);
+  void apply_model(const ModelData &data, std::vector<GPIOPin *> enable_pins);
   void set_lane_bit_rate(float lane_bit_rate) { this->lane_bit_rate_ = lane_bit_rate; }
   void set_lanes(uint8_t lanes) { this->lanes_ = lanes; }
   /// Set the panel brightness with the MIPI DCS command; before setup the value is stored and sent after the init

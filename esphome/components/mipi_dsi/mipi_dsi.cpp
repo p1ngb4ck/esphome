@@ -56,7 +56,7 @@ void MipiDsi::smark_failed(const LogString *message, esp_err_t err) {
   this->mark_failed(message);
 }
 
-void MipiDsi::apply_model(const ModelData &d, GPIOPin *reset_pin, std::vector<GPIOPin *> enable_pins) {
+void MipiDsi::apply_model(const ModelData &d, std::vector<GPIOPin *> enable_pins) {
   this->model_ = d.name;
     this->width_ = d.width;
     this->height_ = d.height;
@@ -83,7 +83,6 @@ void MipiDsi::apply_model(const ModelData &d, GPIOPin *reset_pin, std::vector<GP
     this->read_registers_ = d.read_registers;
     this->read_registers_count_ = d.read_registers_count;
   this->hw_transforms_ = d.transforms;
-  this->reset_pin_ = reset_pin;
   this->enable_pins_ = std::move(enable_pins);
 }
 
