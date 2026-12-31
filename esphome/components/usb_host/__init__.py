@@ -727,8 +727,9 @@ async def to_code(config: ConfigType) -> None:
     if namespace := config.get(CONF_NVS_NAMESPACE):
         cg.add_define("USE_USB_HOST_NVS_FS_PINS")
         cg.add(var.set_nvs_namespace(namespace))
-    if config.get(CONF_FULL_SPEED_ONLY):
-        cg.add(var.set_full_speed_only(True))
+    full_speed_only = config.get(CONF_FULL_SPEED_ONLY)
+    if full_speed_only is not None and per_port_fifo_bias_available():
+        cg.add(var.set_full_speed_only(full_speed_only))
     if config[CONF_ISOCHRONOUS]:
         require_isoc_transfers()
     if (bias := config.get(CONF_FS_FIFO_BIAS)) is not None:

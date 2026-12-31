@@ -45,4 +45,7 @@ Two controllers: high-speed (UTMI PHY) and full-speed (FS PHY on `fs_pins`). `co
 time: 0 GPIO24/25, 1 GPIO26/27, 2 no FS host (with `dual_host`: high-speed only, no PHY swap, so USB-Serial-JTAG
 stays on GPIO24/25). Read once at setup; a new value applies from the next start. The flasher writes it before the
 first boot from the board file's `usb_fs_pins` (2 during the install on a board whose install console is USB-JTAG on
-the same pins, the board's value at the end of the install).
+the same pins, the board's value or the user's choice at the end of the install).
+`full_speed_only`: the high-speed controller as a full / low-speed host (`usb_host_config_t.fsls_only`), so FS / LS
+devices work behind a hub on it. With the key in the YAML its setter is always generated, which makes it a runtime
+package option (`usb_host.0.full_speed_only`), applied before setup.
