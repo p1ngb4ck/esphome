@@ -76,6 +76,7 @@ enum class RequestOp : uint8_t {
   RAW_READ_BUFFER,
   KV_BATCH,
   KV_READ,
+  KV_LIST,
   REMOVE,
   MKDIR,
   RENAME,
@@ -578,6 +579,10 @@ class StorageWorker : public PollingComponent {
                                        size_t count, CompletionCallback &&on_done, TransferJob *job_out = nullptr);
   storage::StorageError async_kv_read(storage::KeyValueStorage *target, const char *ns, storage::KvRead *items,
                                       size_t count, CompletionCallback &&on_done, TransferJob *job_out = nullptr);
+  // `entry` runs on the worker task: ctx belongs to the walk until on_done fires
+  storage::StorageError async_kv_list(storage::KeyValueStorage *target,
+                                      bool (*entry)(uint32_t key, size_t size, void *ctx), void *ctx,
+                                      CompletionCallback &&on_done, TransferJob *job_out = nullptr);
   storage::StorageError async_remove(storage::PathStorage *target, const char *path, CompletionCallback &&on_done,
                                      TransferJob *job_out = nullptr, bool recursive = true);
   storage::StorageError async_mkdir(storage::PathStorage *target, const char *path, CompletionCallback &&on_done,
@@ -722,7 +727,10 @@ class StorageWorker : public PollingComponent {
   void run_raw_chunk_(TransferRequest &req, bool on_task);
   void run_raw_buffer_chunk_(TransferRequest &req);
   static bool uses_target_(RequestOp op) {
-    return op == RequestOp::FORMAT || op == RequestOp::KV_BATCH || op == RequestOp::KV_READ;
+    return op == RequestOp::FORMAT || kv_op_(op);
+  }
+  static bool kv_op_(RequestOp op) {
+    return op == RequestOp::KV_BATCH || op == RequestOp::KV_READ || op == RequestOp::KV_LIST;
   }
   static bool path_control_(RequestOp op) {
     return op == RequestOp::MOUNT || op == RequestOp::LIST_DIR || op == RequestOp::REMOVE || op == RequestOp::MKDIR ||

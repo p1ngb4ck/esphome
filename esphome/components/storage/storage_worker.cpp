@@ -240,8 +240,7 @@ bool StorageWorker::overlaps_active_(const TransferRequest &candidate) const {
     RequestState state = req.state.load();
     if (state != RequestState::RUNNING && state != RequestState::CANCELLED)
       continue;
-    if (req.op == RequestOp::KV_BATCH || candidate.op == RequestOp::KV_BATCH || req.op == RequestOp::KV_READ ||
-        candidate.op == RequestOp::KV_READ) {
+    if (kv_op_(req.op) || kv_op_(candidate.op)) {
       if ((req.op == RequestOp::FORMAT || candidate.op == RequestOp::FORMAT) &&
           req.format_target == candidate.format_target)
         return true;
@@ -680,6 +679,17 @@ StorageError StorageWorker::async_kv_read(KeyValueStorage *target, const char *n
     return StorageError::STORAGE_ERROR_INVALID_ARGS;
   return this->submit_control_op_(RequestOp::KV_READ, target, std::move(on_done), job_out, "", nullptr, nullptr, ns,
                                   reinterpret_cast<const uint8_t *>(items), count);
+}
+
+using KvListEntry = bool (*)(uint32_t, size_t, void *);
+using ListEntry = bool (*)(const FileStat *, void *);
+
+StorageError StorageWorker::async_kv_list(KeyValueStorage *target, KvListEntry entry, void *ctx,
+                                          CompletionCallback &&on_done, TransferJob *job_out) {
+  if (target == nullptr || entry == nullptr)
+    return StorageError::STORAGE_ERROR_INVALID_ARGS;
+  return this->submit_control_op_(RequestOp::KV_LIST, target, std::move(on_done), job_out, "",
+                                  reinterpret_cast<ListEntry>(entry), ctx);
 }
 
 StorageError StorageWorker::async_mkdir(PathStorage *target, const char *path, CompletionCallback &&on_done,
@@ -2251,6 +2261,11 @@ void StorageWorker::run_chunk_(TransferRequest &req, bool on_task) {
                                         static_cast<size_t>(req.raw_address)));
     return;
   }
+  if (req.op == RequestOp::KV_LIST) {
+    finish_request(req, static_cast<KeyValueStorage *>(req.format_target)
+                            ->list_keys(reinterpret_cast<KvListEntry>(req.list_entry), req.list_ctx));
+    return;
+  }
   if (req.op == RequestOp::RAW_WRITE_BUFFER || req.op == RequestOp::RAW_READ_BUFFER) {
     this->run_raw_buffer_chunk_(req);
     return;
@@ -2567,7 +2582,9 @@ bool StorageWorker::is_task_safe_(const StreamRequest &req) const {
 #if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
   if (!this->task_running_)
     return false;
-  return (req.storage->get_capabilities() & StorageCaps::STORAGE_CAP_IO_TASK_SAFE) != 0;
+  // A direct chunk can come after the medium is gone
+  const PathStorage *storage = req.storage;
+  return storage != nullptr && (storage->get_capabilities() & StorageCaps::STORAGE_CAP_IO_TASK_SAFE) != 0;
 #else
   return false;
 #endif

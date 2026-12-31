@@ -28,6 +28,7 @@ class NVSStore : public storage::KeyValueStorage {
   void set_partition_label(const char *label) { this->partition_label_ = label; }
   const char *get_partition_label() const { return this->partition_label_; }
   void set_namespace(const char *ns) { this->namespace_ = ns; }
+  const char *get_namespace() const { return this->namespace_; }
   void set_storage_id(const char *id) { this->storage_id_ = id; }
   void set_storage_name(const char *name) { this->storage_name_ = name; }
 

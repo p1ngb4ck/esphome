@@ -37,7 +37,6 @@ namespace st = esphome::storage;
 
 static constexpr size_t EDIT_MAX = 256 * 1024;   // a file up to this is read whole and editable
 static constexpr size_t WINDOW_MAX = 32 * 1024;  // a larger one: its last bytes, read only
-static constexpr size_t CHUNK = 16 * 1024;       // per read_chunk / write_chunk
 static constexpr size_t UNDO_MAX = 256;          // the text one undo step can bring back
 static constexpr uint32_t UNDO_MERGE_MS = 2000;  // typing within this joins the same undo step
 
@@ -103,14 +102,6 @@ inline st::PathStorage *resolve_(const std::string &path, std::string *rel) {
   return ps;
 }
 
-inline bool task_busy_(const st::Storage *s) {
-#ifdef USE_STORAGE_WORKER
-  return st::global_storage_worker != nullptr && st::global_storage_worker->has_active_task_io(s);
-#else
-  return false;
-#endif
-}
-
 #ifdef USE_STORAGE_WORKER
 // ---- Reading ---------------------------------------------------------------------------------------------
 
@@ -151,7 +142,7 @@ inline void read_step_(Doc &d) {
   d.step = 0;
   Doc *p = &d;
   const st::StorageError err = st::global_storage_worker->read_chunk(
-      d.stream, d.buf + d.len, std::min(CHUNK, d.want - d.len), &d.step, [p](st::StorageError e) {
+      d.stream, d.buf + d.len, d.want - d.len, &d.step, [p](st::StorageError e) {
         Doc &d = *p;
         if (e != st::StorageError::STORAGE_ERROR_OK) {
           read_close_(d, e);
@@ -324,7 +315,7 @@ inline void save_step_(Doc &d) {
     });
     return;
   }
-  const size_t n = std::min(CHUNK, d.len - d.step);
+  const size_t n = d.len - d.step;
   const st::StorageError err = st::global_storage_worker->write_chunk(
       d.stream, reinterpret_cast<const uint8_t *>(d.src + d.step), n, [p, n](st::StorageError e) {
         if (e != st::StorageError::STORAGE_ERROR_OK) {
@@ -348,8 +339,6 @@ inline st::StorageError save(Doc &d, const std::string &path, const char *text, 
   st::PathStorage *ps = resolve_(path, &rel);
   if (ps == nullptr)
     return st::StorageError::STORAGE_ERROR_NOT_FOUND;
-  if (task_busy_(ps))
-    return st::StorageError::STORAGE_ERROR_NOT_READY;
   d.path = path;
   d.ps = ps;
   d.rel = rel;

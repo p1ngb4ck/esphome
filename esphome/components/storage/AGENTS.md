@@ -64,6 +64,12 @@ without callback: `NOT_READY` = pool full (`max_pending`), `INVALID_ARGS` = path
   storage is a rename), `async_copy_tree` / `async_move_tree`, `async_mount`, `async_format`.
 - `async_list_dir(target, rel, entry_fn, ctx, cb)`: `entry_fn` runs on the task - `ctx` must be task-safe and
   untouched until `cb`; copy entries into your own PSRAM list.
+- Settings (`KeyValueStorage`): `async_kv_batch(target, ns, items, n, cb)` writes many values with one commit,
+  `async_kv_read(target, ns, reads, n, cb)` reads many, `async_kv_list(target, entry_fn, ctx, cb)` hands every key with
+  its size to `entry_fn` on the task (own PSRAM list, as with `async_list_dir`). Types: `'s'` text, `'b'` int8, `'u'`
+  uint32, `KV_BLOB` binary (`KvItem.len` bytes; numeric preference keys as decimal text). A `KV_BLOB` read answers in
+  `KvRead.err`: OK, `NOT_FOUND`, `INVALID_ARGS` = larger than `cap` (`len` = its size), `READ_ERROR`. `items`, `reads`
+  and the values stay valid until `cb`.
 - Raw: `async_raw_read`, `async_raw_write`, `async_raw_verify_file`, `async_raw_erase`.
 - Progress: `get_transfer_status(job, &status)` until the completion is delivered; `set_progress_listener()` fires
   on the main loop at most every 250 ms while transfers move (no polling).

@@ -283,10 +283,14 @@ class RawStorage : public Storage {
 #endif
 };
 
+static constexpr char KV_BLOB = 'x';
+
 struct KvItem {
   const char *key;
   const char *value;
   char type{'s'};
+  // KV_BLOB only: bytes at value
+  size_t len{0};
 };
 
 struct KvRead {
@@ -295,6 +299,8 @@ struct KvRead {
   size_t cap;
   size_t len;
   char type{'s'};
+  // KV_BLOB only: NOT_FOUND, INVALID_ARGS = larger than cap, len says how large
+  StorageError err{StorageError::STORAGE_ERROR_OK};
 };
 
 // Opaque blobs addressed by a 32-bit key, NOT by offset or path. A sibling of RawStorage, not a
