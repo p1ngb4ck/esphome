@@ -12,6 +12,7 @@
 #include "esphome/components/storage/storage.h"
 #include "esphome/components/storage/storage_worker.h"
 #include "esphome/components/sha256/sha256.h"
+#include "update_chain.h"
 #include "ipk_reader.h"
 #ifdef USE_PACKAGE_MANAGER_HTTP
 #include "esphome/components/http_request/http_request.h"
@@ -361,6 +362,7 @@ struct InstallTail {
   size_t options_len{0};
   ParkedOption *parked{nullptr};
   storage::KvRead *parked_reads{nullptr};
+  storage::KvRead *stored_reads{nullptr};
   storage::KvItem *parked_items{nullptr};
   size_t parked_count{0};
   size_t parked_write{0};
@@ -471,6 +473,21 @@ enum class PackStep : uint8_t { MORE, PACKAGE, FAILED };
 struct GitPack;
 #endif
 
+// NVS blob, followed by the corepackage names
+struct FirstStartNote {
+  uint32_t magic;
+  uint32_t abi;
+  uint32_t tree;
+  uint32_t bundle;
+  uint32_t files;
+  uint8_t sha256[32];
+};
+
+static constexpr uint32_t FIRST_START_MAGIC = 0x31535450;
+static constexpr size_t CORE_NAMES_MAX = 3072;
+
+enum class FirstStartStep : uint8_t { NONE, TREE, SETUP, BUNDLE, INSTALL };
+
 class PackageManager : public Component,
                        public CommandProvider
 #ifdef USE_PACKAGE_MANAGER_NETWORK_RESTORE
@@ -550,6 +567,7 @@ class PackageManager : public Component,
   bool disk_create(const std::string &path, uint32_t size_mb);
   bool disk_forget(const std::string &path);
   bool set_default_store(uint8_t store);
+  bool set_default_store(const std::string &path);
   void set_install_store(uint8_t store) { this->install_store_ = store; }
   uint8_t default_store() const { return this->default_store_; }
   bool store_open(uint8_t store) const {
@@ -658,6 +676,16 @@ class PackageManager : public Component,
   bool repo_delete(const std::string &name);
   bool repo_enable(const std::string &name, bool enabled);
   bool is_refreshing() const { return this->refreshing_; }
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  bool firmware_update(const FirmwareOffer &offer);
+  bool firmware_update_file(const std::string &path);
+  bool firmware_file_check(const std::string &path, UpdateChain::FileChecked &&done);
+  uint32_t update_target() const { return this->update_chain_ != nullptr ? this->update_chain_->target() : 0; }
+  void on_shutdown() override;
+  /// The packages are up and nothing runs that refuses an update
+  bool update_possible() const { return this->boot_settled_ && !this->busy_(); }
+  void set_update_listener(UpdateChain::Listener &&listener);
+#endif
   int download_progress() const;
   template<typename F> void add_on_progress_callback(F &&callback) {
     this->on_progress_.add(std::forward<F>(callback));
@@ -821,6 +849,7 @@ class PackageManager : public Component,
   const char *safe_refusal();
   bool safe_after_load();
   void hold_kept() { this->safe_hold_ = true; }
+  void tier_started();
 #endif
 
  protected:
@@ -832,6 +861,7 @@ class PackageManager : public Component,
                 SettingsTarget settings, const std::string &target, const uint8_t *sha256);
   void install_ended_(bool ok);
   bool refuse_(const char *format, ...) __attribute__((format(printf, 2, 3)));
+  bool update_refuses_();
   Package *installed_or_refuse_(const std::string &name);
   bool open_();
   Package *add_package_(uint8_t store, uint32_t slot);
@@ -867,6 +897,7 @@ class PackageManager : public Component,
   void install_done_(InstallTail *tail);
   void title_load_(Package &pkg);
   bool parked_read_(InstallTail *tail);
+  bool pins_stored_read_(InstallTail *tail);
   void parked_apply_(InstallTail *tail);
   bool selected_(const char *name) const;
   bool name_setting_(const char *name, const char *key, const char *value);
@@ -902,6 +933,9 @@ class PackageManager : public Component,
   const PendingText *parked_value_(const char *name, const char *key) const;
   void parked_set_(const char *name, const char *key, const char *value);
   void parked_drop_(const char *name);
+  void parked_load_(uint32_t handle);
+  void parked_keep_();
+  uint32_t parked_sum_{0};
   DiskPlaces disk_places_{RAMAllocator<DiskPlace>(RAMAllocator<DiskPlace>::ALLOC_EXTERNAL)};
 #ifdef USE_JSON
   json::JsonBuilder *opt_cache_{nullptr};
@@ -979,6 +1013,15 @@ class PackageManager : public Component,
   void core_end_(bool ok);
   void core_finish_(bool ok);
   bool core_ok_{false};
+  bool first_start_load_();
+  void first_start_run_();
+  void first_start_next_(bool ok);
+  void first_start_drop_();
+  FirstStartNote first_note_{};
+  PendingText first_names_;
+  FirstStartStep first_step_{FirstStartStep::NONE};
+  uint8_t first_tries_{0};
+  uint8_t early_prefs_{0};
   void core_list_set_(const char *names);
   void core_list_load_();
   void tree_read_();
@@ -1017,6 +1060,7 @@ class PackageManager : public Component,
   bool core_waiting_{false};
   bool core_marked_{false};
   void prefs_setup_();
+  void early_pref_(uint8_t pref) { this->early_prefs_ |= this->core_waiting_ ? pref : 0; }
   char *core_names_{nullptr};
   size_t core_len_{0};
   size_t core_pos_{0};
@@ -1126,7 +1170,37 @@ class PackageManager : public Component,
   PackageUnpack *up_{nullptr};
   InstallChoice *choice_{nullptr};
   void restore_load_();
-  void restore_save_();
+  void restore_save_(const std::function<void(bool)> &done = {});
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  friend class UpdateChain;
+  void core_roots_(const std::function<void(const char *name, const char *selected)> &fn);
+  void restore_for_update_(const std::function<void(bool)> &done);
+  void restore_update_undo_();
+  bool first_start_note_(const FirstStartNote &note, const std::string &names);
+  enum class SetupState : uint8_t { IDLE, CALLING, ANSWERED, WAITING };
+  enum class SetupResult : uint8_t { NO_WAIT, DONE, MISSING, LEFT_OVER };
+  SetupResult setup_result_(const std::string &name, std::string_view args, std::string &value);
+  bool setup_save_(const char *text, size_t size);
+  void setup_load_(bool from_start);
+  void setup_next_();
+  bool setup_ready_(const std::string &name) const;
+  void setup_rest_();
+  void setup_store_();
+  void setup_end_();
+  static void setup_answer_(void *context, bool success, const char *error, const uint8_t *data, size_t length);
+  PendingText setup_text_;
+  size_t setup_pos_{0};
+  SetupState setup_state_{SetupState::IDLE};
+  enum class SetupWait : uint8_t { NONE, STORAGE, NETWORK };
+  void setup_event_(SetupWait what);
+  SetupWait setup_wait_{SetupWait::NONE};
+  bool busy_() const;
+  bool update_ready_();
+  UpdateChain *update_chain_get_();
+  UpdateChain *update_chain_{nullptr};
+  uint8_t undo_first_install_{0};
+  uint8_t undo_restore_auto_{0};
+#endif
   void restore_free_();
   void restore_forget_(const char *name);
   using RestoreName = char[sizeof(StoreEntry::name)];
@@ -1246,6 +1320,7 @@ class PackageManager : public Component,
   bool queue_next_();
   void queue_end_();
   void restore_next_();
+  bool index_complete_() const;
   void restore_finish_();
   void first_install_end_();
   void restore_marked_start_();

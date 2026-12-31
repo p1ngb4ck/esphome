@@ -74,6 +74,9 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
 
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
+  /// Runs a whole frame as if it had come over the serial port
+  void take_frame(const uint8_t *data, size_t size);
+
 #ifdef USE_IMPROV_SERIAL_UART
   void set_uart(uart::UARTComponent *uart) { this->uart_ = uart; }
 #endif

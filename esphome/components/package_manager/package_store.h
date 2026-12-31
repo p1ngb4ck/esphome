@@ -188,6 +188,9 @@ class PackageStore {
   void write(uint32_t offset, uint32_t position, const uint8_t *data, size_t len, Done &&done);
   void commit(Done &&done);
   void sync_code(uint32_t offset, uint32_t size);
+  bool tail_ok(uint32_t size, const uint8_t *sha256) const;
+  bool start_empty(uint32_t tail);
+  void keep_tail(uint32_t tail) { this->tail_sectors_ = (tail + STORE_SECTOR - 1) / STORE_SECTOR; }
 
  protected:
   bool region_free_(uint32_t first, uint32_t count, uint32_t skip_offset) const;
@@ -220,6 +223,7 @@ class PackageStore {
   uint8_t copy_{0};
   uint32_t sequence_{0};
   uint32_t sectors_{0};
+  uint32_t tail_sectors_{0};
   uint32_t pending_first_{0};
   uint32_t pending_count_{0};
   uint32_t erased_through_{0};

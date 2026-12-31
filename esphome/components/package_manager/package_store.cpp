@@ -11,6 +11,7 @@
 #include <esp_mmu_map.h>
 #include <esp_rom_crc.h>
 
+#include "esphome/components/sha256/sha256.h"
 #include "esphome/components/storage/storage_worker.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -381,6 +382,38 @@ bool PackageStore::open() {
   return true;
 }
 
+bool PackageStore::tail_ok(uint32_t size, const uint8_t *sha256) const {
+  if (this->partition_ == nullptr || size == 0 || size % STORE_SECTOR != 0 ||
+      size > this->partition_->size - FIRST_REGION_SECTOR * STORE_SECTOR)
+    return false;
+  uint8_t *chunk = blob_allocator().allocate(STORE_BLOCK);
+  if (chunk == nullptr)
+    return false;
+  sha256::SHA256 sha;
+  sha.init();
+  bool ok = true;
+  for (uint32_t done = 0; ok && done < size;) {
+    const uint32_t n = std::min<uint32_t>(size - done, STORE_BLOCK);
+    ok = esp_partition_read(this->partition_, this->partition_->size - size + done, chunk, n) == ESP_OK;
+    if (ok)
+      sha.add(chunk, n);
+    done += n;
+  }
+  blob_allocator().deallocate(chunk, STORE_BLOCK);
+  sha.calculate();
+  return ok && sha.equals_bytes(sha256);
+}
+
+// The sequence stays, so that the next index written wins over the old one
+bool PackageStore::start_empty(uint32_t tail) {
+  if (this->index_ == nullptr || !this->index_->init(this->sectors_))
+    return false;
+  this->index_->next = FIRST_REGION_SECTOR * STORE_SECTOR;
+  this->erased_offset_ = UINT32_MAX;
+  this->keep_tail(tail);
+  return true;
+}
+
 StoreEntry *PackageStore::find(const char *name) {
   for (auto &entry : this->index_->entries) {
     if (entry.used && std::strncmp(entry.name, name, sizeof(entry.name)) == 0)
@@ -395,7 +428,7 @@ StoreEntry *PackageStore::free_entry() {
 }
 
 bool PackageStore::region_free_(uint32_t first, uint32_t count, uint32_t skip_offset) const {
-  if (first < FIRST_REGION_SECTOR || first + count > this->sectors_)
+  if (first < FIRST_REGION_SECTOR || first + count + this->tail_sectors_ > this->sectors_)
     return false;
   if (this->pending_count_ != 0 && first < this->pending_first_ + this->pending_count_ &&
       this->pending_first_ < first + count)

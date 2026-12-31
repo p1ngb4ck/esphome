@@ -55,6 +55,9 @@ enum PackageRun : uint8_t {
   RUN_CORE_INSTALL,
   RUN_TREE,
   RUN_BUNDLE_RELEASE,
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  RUN_UPDATE_FILE,
+#endif
 #ifdef USE_PACKAGE_MANAGER_HTTP
   RUN_REFRESH,
   RUN_REPO_ADD,
@@ -119,6 +122,9 @@ static constexpr PackageCommand COMMANDS[] = {
     {"package_core_install", {}, 0, 0, RUN_CORE_INSTALL},
     {"package_tree", {"text"}, 1, 0, RUN_TREE},
     {"package_bundle_release", {}, 0, 0, RUN_BUNDLE_RELEASE},
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+    {"firmware_update_file", {"path"}, 1, 0, RUN_UPDATE_FILE},
+#endif
 #ifdef USE_PACKAGE_MANAGER_HTTP
     {"package_available", {}, 0, 0, RUN_AVAILABLE},
     {"package_refresh", {}, 0, 0, RUN_REFRESH},
@@ -253,7 +259,8 @@ static bool run_status(PackageManager &pm, const PackageCommand &command, JsonOb
     case RUN_DISK_FORGET:
       return pm.disk_forget(text(0));
     case RUN_DEFAULT_STORE:
-      return pm.set_default_store(static_cast<uint8_t>(number(0)));
+      return number(0) == 0 && text(0)[0] != '0' ? pm.set_default_store(std::string(text(0)))
+                                                 : pm.set_default_store(static_cast<uint8_t>(number(0)));
     case RUN_INSTALL_STORE:
       pm.set_install_store(static_cast<uint8_t>(number(0)));
       return true;
@@ -365,6 +372,17 @@ bool PackageManager::run_command(const char *name, const char *args, size_t leng
       global_commands.respond(call_id, false, this->last_error());
     return true;
   }
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  if (command->run == RUN_UPDATE_FILE) {
+    if (!this->firmware_file_check(text_arg(root, "path"), [this, call_id](FirmwareFile &&file) {
+          const bool started = file.problem.empty() && this->firmware_update_file(file.path);
+          const char *error = file.problem.empty() ? this->last_error() : file.problem.c_str();
+          global_commands.respond(call_id, started, started ? "" : error);
+        }))
+      global_commands.respond(call_id, false, this->last_error());
+    return true;
+  }
+#endif
   const bool ok = run_status(*this, *command, root);
   global_commands.respond(call_id, ok, ok ? "" : this->last_error());
   return true;

@@ -406,6 +406,13 @@ void ImprovSerialComponent::loop() {
 #endif
 }
 
+void ImprovSerialComponent::take_frame(const uint8_t *data, size_t size) {
+  this->reset_rx_buffer_();
+  for (size_t i = 0; i < size && this->parse_improv_serial_byte_(data[i]); i++) {
+  }
+  this->reset_rx_buffer_();
+}
+
 void ImprovSerialComponent::dump_config() { ESP_LOGCONFIG(TAG, "Improv Serial:"); }
 
 #if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)

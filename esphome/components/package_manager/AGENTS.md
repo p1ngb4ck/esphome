@@ -99,6 +99,86 @@ update dialogs stay for real updates.
 - `App.set_packages_busy()` follows `changed_()`: every end of an install, a failed or cancelled one too, has to reach
   `changed_()`, else Home Assistant is kept out.
 
+### First start of a new firmware from its note
+A firmware that finds the NVS blob `first_start` in `pm_restore` installs its own corepackages, without the coreinstaller.
+
+- Who writes it: the old firmware during an update, or the web flasher. `FirstStartNote` + the corepackage names. The
+  last sectors of `packages` hold the dependency tree, then the bundle (the coreinstaller's format, read by
+  `core_bundle`), each padded to whole sectors with 0xFF; `sha256` covers both with the padding. The writer also stores the
+  list of the normal packages (`pm_restore` / `list`, head `*,`): the old index is not read any more, so nothing else names
+  them.
+- `first_start_load_` (in `setup()`): firmware id, attempts and SHA-256 are right -> the store starts with an empty index
+  (`PackageStore::start_empty`: the sequence goes on, so the new index wins over the old one) and never uses the tail
+  (`keep_tail`). Anything else drops the note, and the panel waits for the coreinstaller as before.
+- Then the coreinstaller's own steps, called directly: `core_select`, `tree_store`, `core_bundle`, `core_install`. Their
+  completions drive it (`first_start_next_`), no command call: a call answers "timeout" after 30 s.
+- `first_tries` counts the starts; after 3 without success the note is dropped. Success drops it too.
+
+### The firmware's own update
+`PackageUpdate` (`update/`) finds a build in the repositories' `updates.json`, `UpdateChain` writes it: CHECK (own task) ->
+SAFE_MODE -> LOAD (own task, all into PSRAM) -> WRITE -> RESTART. The coprocessor has its own update; nothing of it is
+read here.
+
+- When it checks: "at start" once when the network is up, daily / weekly when the last check is that old, both also right
+  after a settings change. A due check without network waits for the active-interface event (`due_`). The poller's first
+  call comes within 5 s of its start, so `update()` compares with `due_at_`; every end of a check arms it again
+  (`schedule_next_`), a failed one too. Without a set clock the age is unknown: then it checks at each start.
+- The own build's `published` counts over all repositories, 0 is ignored (then the build time counts); the offer is
+  compared with it after the last list. A check that ends while the update runs is dropped.
+- Automatic: every check that ends with an offer starts the update, a refused one is tried again at the next check. The
+  "available" trigger comes only for a new offer.
+- While the chain runs `update_refuses_()` refuses install, uninstall, feature changes, restore, repository refresh,
+  `core_select`, `tree_store` and formatting the partition; `busy_()` is asked at the start and again before the write.
+- `tier_started()` (from `package_manager::go_normal()`) tells the chain that a tier came up: safe mode left while it
+  waits, or before the write, ends it as failed. It goes back to normal mode only when it made the switch (`switched_`).
+- A failure before the first byte is written takes the note and the restore list back (`restore_update_undo_`, with
+  `first_install_` and `restore_auto_`). After it the blocks stay in PSRAM and the reboot stays locked for the next try.
+
+### The update file
+One file with the firmware and the corepackages of one board and display, the second source of `UpdateChain` (`Source::FILE`, `Source::STREAM`).
+
+- Layout (`update_file.h`, little endian): firmware image, `UpdateFileHead`, corepackage names, setup, partition table (0xC00 bytes),
+  tail, `UpdateFileFooter`. The tail is the one of the first-start note (tree, bundle, each padded to whole sectors). The footer holds
+  the offset of the head, so the head is read without the image. A panel with this firmware ignores setup and table: its settings
+  and its partition table stay.
+- `FILE`: a path on a storage, read through the storage worker. `STREAM`: the `ota` component received the whole file and hands
+  over its PSRAM block (`ota::UpdateFileHandler`).
+- Refused before anything is written: no update file, another format, chip revision, partition table, too big, a corepackage of
+  this board missing, corepackages that are not the ones the tree gives for this board. An image without the block is refused too.
+- Actions: `package_manager.update_file_read` reads the head only (`firmware_id`, `revision`, `size_kb`, `packages`, `problem`, empty
+  = it fits), `package_manager.update_start` with `file:` starts it. `update_read` gives `target`, the build being installed.
+
+### The same file on a device with official ESPHome
+ESPHome writes the whole file into its free OTA slot and starts it there: it checks the image only, not what follows it.
+
+- `UpdateChain::move_start()` in `setup()`, before the store opens: started from an OTA slot and no partition `packages` = a foreign
+  table. A task of its own reads the slot into one PSRAM block and checks everything (file, revision, image, corepackages, setup,
+  table; `esp_partition_table_verify` refuses a table larger than the flash the bootloader knows, as the bootloader itself would).
+- Anything wrong, or no block behind the image: back to the slot that ran before, restart. Nothing was written then.
+- Else: image to the app partition of the new table (not when it runs there already), NVS area and the store's two index sectors
+  erased, tail to the end of `packages`, coredump area erased, the image verified, the table last. Then the partitions are read again, NVS
+  gets the setup (`first_setup`) and the first-start note, restart. The bootloader stays ESPHome's; without otadata it starts the
+  factory app. Three tries from PSRAM.
+- The setup is what the web flasher sends over USB, in its order: one line per command, `<command>\t<json>`, or `improv\t<hex frame>`
+  for what only improv can set. The line `-` stands where the corepackages are installed.
+- `setup_next_()` runs it, one command at a time (`setup_answer_`): before `-` in the step `SETUP` of the first start, after it when the
+  boot is settled and nothing runs (`setup_ready_`); repository and restore wait for the network, a package disk for its storage. It
+  goes on by the events that are there anyway (`changed_`, active interface, a storage registered or mounted). `package_restore` and
+  `package_disk_create` answer before their work is done: their line stays until `setup_result_` sees the packages installed / the disk
+  open; what failed is tried again at the next event of its kind (`setup_wait_`), never at every `changed_`. What is left is stored
+  whenever it waits, so a restart goes on from there; such a rest has no `-` and never runs before the corepackages. The language is
+  the first line after `-`: its file is on the RAM disk. At the end the listed packages install by themselves.
+- Option values and feature choices for packages that are not installed yet are kept over a restart (`parked`, written at
+  `core_resume`, without those of installed packages).
+
+### What a restore keeps
+- A name leaves the saved list only when every enabled repository gave its index (`index_complete_`): a failed download
+  is no proof that the package is gone.
+- A pin stored for a package wins over the assignment when it is installed again (`pins_stored_read_`): an uninstall
+  leaves option values in NVS. Not when another package got that pin meanwhile: then a free one is assigned as before.
+- Board pins, folders, download and auto restore settings that arrive while the coreinstall waits are saved right after it
+  (`early_prefs_`): the preferences are not up before.
+
 ## One of several (`any:` / `a|b`) and the packages of a board
 
 - `a|b` = any of them or several: one installed alternative satisfies it, an install brings every offered one

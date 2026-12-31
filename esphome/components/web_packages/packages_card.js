@@ -6,7 +6,7 @@
   var available = null;
   var busyTimer = null;
   var canUpload = false;
-  var view, errorLine, nameInput, fileInput, storeSelect, uploadButton;
+  var view, errorLine, nameInput, fileInput, storeSelect, uploadButton, updateButton;
 
   function call(method, op, params, cb) {
     var name = 'package_' + op;
@@ -39,6 +39,7 @@
       canUpload = true;
       nameInput.style.display = '';
       uploadButton.style.display = '';
+      updateButton.style.display = window.ESPH_COMMAND ? '' : 'none';
       render();
     };
     xhr.send();
@@ -685,8 +686,59 @@
     xhr.send(form);
   }
 
+  function updateStart(path) {
+    window.ESPH_COMMAND('firmware_update_file', { path: path }, function (success, data, error) {
+      showError(success ? 'The update runs, the panel restarts by itself' : error);
+    });
+  }
+
+  function updateStored(job, path) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/files/job?id=' + job, true);
+    xhr.onload = function () {
+      var state = xhr.status === 200 ? JSON.parse(xhr.responseText) : { state: 'done', result: 'HTTP ' + xhr.status };
+      if (state.state !== 'done') setTimeout(function () { updateStored(job, path); }, 500);
+      else if (state.result !== 'OK') showError('Upload failed (' + state.result + ')');
+      else updateStart(path);
+    };
+    xhr.onerror = function () {
+      showError('Upload failed');
+    };
+    xhr.send();
+  }
+
+  function updateUpload(file) {
+    var dir = installed && installed.directory;
+    if (!dir) {
+      showError('No packages folder configured on the device');
+      return;
+    }
+    if (!confirm('Start the firmware update with ' + file.name + '? Everything running stops and the panel restarts. Settings stay.')) return;
+    var path = dir + '/' + file.name;
+    var form = new FormData();
+    form.append('file', file, file.name);
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/files/upload?path=' + encodeURIComponent(path) + '&overwrite=1', true);
+    xhr.upload.onprogress = function (e) {
+      if (e.lengthComputable) showError('Uploading ' + file.name + ' ' + Math.floor(e.loaded * 100 / e.total) + ' %');
+    };
+    xhr.onload = function () {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        showError('Upload failed (HTTP ' + xhr.status + ')');
+        return;
+      }
+      var job = JSON.parse(xhr.responseText).job;
+      if (job) updateStored(job, path);
+      else updateStart(path);
+    };
+    xhr.onerror = function () {
+      showError('Upload failed');
+    };
+    xhr.send(form);
+  }
+
   function build() {
-    var card = el('div', 'margin:1em 0;background:rgba(127,127,127,.08);border-radius:12px;padding:10px 12px');
+    var card =el('div', 'margin:1em 0;background:rgba(127,127,127,.08);border-radius:12px;padding:10px 12px');
     card.id = 'esp-packages';
     var head = el('div', 'display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap');
     head.appendChild(el('b', 'font-size:16px', 'Packages'));
@@ -732,6 +784,19 @@
     });
     uploadButton.style.display = 'none';
     head.appendChild(uploadButton);
+    var updateInput = el('input', 'display:none');
+    updateInput.type = 'file';
+    updateInput.accept = '.bin';
+    updateInput.addEventListener('change', function () {
+      if (updateInput.files.length) updateUpload(updateInput.files[0]);
+      updateInput.value = '';
+    });
+    head.appendChild(updateInput);
+    updateButton = button('Upload update file', false, function () {
+      updateInput.click();
+    });
+    updateButton.style.display = 'none';
+    head.appendChild(updateButton);
     card.appendChild(head);
     view = el('div');
     card.appendChild(view);
