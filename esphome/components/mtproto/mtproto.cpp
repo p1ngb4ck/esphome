@@ -313,6 +313,8 @@ Mtproto *Mtproto::create() {
 }
 
 void Mtproto::set_default_api(int32_t api_id, const char *api_hash) {
+  this->default_api_id_ = api_id;
+  this->default_api_hash_ = api_hash;
   this->api_id_ = api_id;
   copy_text(this->api_hash_, sizeof(this->api_hash_), api_hash, strlen(api_hash));
 }
@@ -759,7 +761,8 @@ void Mtproto::handle_command_(const Command &command) {
     case CommandType::SET_API: {
       if (command.api_id <= 0 || strlen(command.text) != 32) {
         this->fail_("API ID / hash invalid");
-        this->set_state_(State::NO_API);
+        if (this->api_id_ == 0)
+          this->set_state_(State::NO_API);
         break;
       }
       this->api_id_ = command.api_id;
@@ -1907,6 +1910,8 @@ void Mtproto::handle_error_(Request request, int32_t code, const char *message, 
     const int seconds = atoi(text + 11);
     this->fail_("Telegram asks to wait before trying again");
     this->token_deadline_ = millis() + static_cast<uint32_t>(seconds > 0 ? seconds : 30) * 1000;
+    if (this->user_id_ == 0 && this->state_ == State::CONNECTING)
+      this->set_state_(State::ERROR);
     return;
   }
   if (request == Request::GET_SELF &&
@@ -1927,8 +1932,10 @@ void Mtproto::handle_error_(Request request, int32_t code, const char *message, 
       this->request_login_token_();
       return;
     }
-    if (strncmp(text, "API_ID_", 7) == 0) {
-      this->api_id_ = 0;
+    if (strstr(text, "API_ID_") != nullptr) {
+      const bool own = this->api_id_ != this->default_api_id_ || strcmp(this->api_hash_, this->default_api_hash_) != 0;
+      this->api_id_ = own ? this->default_api_id_ : 0;
+      copy_text(this->api_hash_, sizeof(this->api_hash_), this->default_api_hash_, strlen(this->default_api_hash_));
       {
         LockGuard guard(this->lock_);
         this->session_.api_id = 0;
@@ -1936,7 +1943,12 @@ void Mtproto::handle_error_(Request request, int32_t code, const char *message, 
       }
       this->post_event_(EventType::SAVE_SESSION);
       this->fail_("Telegram refused the API ID / hash");
-      this->set_state_(State::NO_API);
+      if (this->api_id_ == 0) {
+        this->set_state_(State::NO_API);
+        return;
+      }
+      this->token_deadline_ = millis() + RETRY_MAX_MS / 6;
+      this->set_state_(State::ERROR);
       return;
     }
     this->fail_(text);

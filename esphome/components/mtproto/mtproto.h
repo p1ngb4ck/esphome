@@ -237,6 +237,8 @@ class Mtproto final : public Component
 
   int32_t api_id_{0};
   char api_hash_[33]{};
+  int32_t default_api_id_{0};
+  const char *default_api_hash_{""};
   const char *device_model_{"ESPHome"};
   const char *app_version_{"1.0"};
   const char *lang_code_{"en"};
