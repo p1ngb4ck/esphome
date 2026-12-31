@@ -1711,7 +1711,7 @@ SETTER_ALIASES = {"address": ("i2c_address",), "i2c_id": ("i2c_bus",), "spi_id":
                   "cs_pin": ("cs_pin_number",), "pin": ("pin_number",), "power_pin": ("power_pin_number",),
                   "file_system": ("requested_file_system",), "i2s_lrclk_pin": ("lrclk_pin",),
                   "i2s_bclk_pin": ("bclk_pin",), "i2s_mclk_pin": ("mclk_pin",), "i2s_dout_pin": ("dout_pin",),
-                  "i2s_din_pin": ("din_pin",)}
+                  "i2s_din_pin": ("din_pin",), "deviceaddress": ("device_address",)}
 SETTER_LITERALS = {"bool": r"(?:true|false)\)", "int": r"-?\d", "float": r"-?[\d.]", "time": r"\d", "string": r'"',
                    "secret": r'"'}
 OPTION_TEXT_KINDS = ("string", "secret", "usb_list", "usb_modeswitch")
