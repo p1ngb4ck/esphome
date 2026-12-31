@@ -47,6 +47,8 @@ class FtpStream {
   ssize_t read(void *buf, size_t len);
   ssize_t write(const void *buf, size_t len);
   void close();
+  // Between two commands: open, and nothing unread
+  bool alive();
 
 #ifdef USE_FTP_CLIENT_TLS
   // Hands the current socket to mbedTLS and runs the handshake using the caller-owned config.
@@ -158,6 +160,7 @@ class FTPClient final : public storage::NetworkStorage, public storage::Mountabl
   // Resolves host (getaddrinfo) and returns a connected, blocking socket, or nullptr.
   std::unique_ptr<socket::Socket> open_tcp_(const std::string &host, uint16_t port);
   void control_close_();
+  int control_lost_();
 
   // FTP control protocol (operates on control_)
   int send_cmd_(const std::string &cmd, std::string *reply_text = nullptr);  // returns 3-digit code, or -1

@@ -15,7 +15,9 @@ Carved out of the former `ftp` component together with `ftp_server`; the two sha
 - `make()` builds an `FTPClient` in internal RAM (plan RAM list: touched per chunk) from the record (it keeps its own
   copies of the mount path, base folder and certificate names); network_shares calls its `setup()` (registers the storage, loads the TLS config, mounts through the worker
   when the network is up and `auto` is on). Without the network a share connects on its first use
-  (`ensure_connected_` on the worker task). No loop.
+  (`ensure_connected_` on the worker task). No loop. A dropped control connection (closed by the server while idle, no
+  answer, unread data) is noticed before each access and after each failed command (`control_lost_`); the next access
+  connects again. `NOT_FOUND` comes only from the server's 550, any other failed look-up is an error.
 - FTPS: the TLS config is prepared on the main loop by cert_store's `apply_async()` with NAMED references when the
   cert_store id is there (feature `tls`, optional import, guarded by `USE_FTP_CLIENT_CERT_STORE`), else the
   certificate bundle is attached; names without a store fail with an error.

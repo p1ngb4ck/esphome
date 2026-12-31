@@ -168,8 +168,11 @@ void FTPClient::dump_config() {
 // ---------------------------------------------------------------------------
 
 bool FTPClient::ensure_connected_() {
-  if (this->connected_)
-    return true;
+  if (this->connected_) {
+    if (this->control_ != nullptr && this->control_->alive())
+      return true;
+    this->control_lost_();
+  }
   // Rate-limited inline connect so a dead server does not turn every action into a fresh
   // stack of socket timeouts (mirrors nfs_client::ensure_mounted_).
   uint32_t now = millis();
@@ -292,6 +295,18 @@ ssize_t FtpStream::write(const void *buf, size_t len) {
   if (this->sock_ == nullptr)
     return -1;
   return this->sock_->write(buf, len);
+}
+
+bool FtpStream::alive() {
+  if (this->sock_ == nullptr)
+    return false;
+  char ch;
+  this->sock_->setblocking(false);
+  errno = 0;
+  const ssize_t n = this->read(&ch, 1);
+  const int err = errno;
+  this->sock_->setblocking(true);
+  return n < 0 && (err == EAGAIN || err == EWOULDBLOCK);
 }
 
 void FtpStream::close() {
@@ -530,7 +545,8 @@ storage::StorageError FTPClient::do_connect_() {
 #endif
 
   // Binary transfers.
-  this->send_cmd_("TYPE I");
+  if (this->send_cmd_("TYPE I") < 0)
+    return storage::StorageError::STORAGE_ERROR_NOT_READY;
 
   this->connected_ = true;
   ESP_LOGI(TAG, "Connected to %s:%u as %s", this->server_.c_str(), this->port_, this->username_.c_str());
@@ -546,6 +562,14 @@ void FTPClient::do_disconnect_() {
 }
 
 void FTPClient::control_close_() { this->control_.reset(); }
+
+int FTPClient::control_lost_() {
+  if (this->connected_)
+    ESP_LOGW(TAG, "Connection to %s:%u lost", this->server_.c_str(), this->port_);
+  this->control_close_();
+  this->connected_ = false;
+  return -1;
+}
 
 // ---------------------------------------------------------------------------
 // FTP control protocol
@@ -572,15 +596,15 @@ int FTPClient::read_reply_(std::string *text) {
         continue;
       }
       if (n == 0)
-        return -1;  // peer closed
+        return this->control_lost_();
       if (millis() - start > FTP_TIMEOUT_MS)
-        return -1;
+        return this->control_lost_();
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         delay(1);
         App.feed_wdt();
         continue;
       }
-      return -1;
+      return this->control_lost_();
     }
 
     if (text != nullptr) {
@@ -611,7 +635,7 @@ int FTPClient::send_cmd_(const std::string &cmd, std::string *reply_text) {
     return -1;
   std::string line = cmd + "\r\n";
   if (!this->send_all_(this->control_.get(), reinterpret_cast<const uint8_t *>(line.data()), line.size()))
-    return -1;
+    return this->control_lost_();
   return this->read_reply_(reply_text);
 }
 
@@ -850,14 +874,18 @@ storage::StorageError FTPClient::stat(const char *path, storage::FileStat *out) 
     out->size = (uint64_t) strtoull(text.c_str() + 3, nullptr, 10);
     return storage::StorageError::STORAGE_ERROR_OK;
   }
+  if (c < 0)
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
   // SIZE fails on directories on most servers -- probe with CWD (all our paths are absolute,
   // so a changed working directory does not affect later commands).
-  if (this->send_cmd_("CWD " + remote) == 250) {
+  const int dir = this->send_cmd_("CWD " + remote);
+  if (dir == 250) {
     out->is_dir = true;
     out->size = 0;
     return storage::StorageError::STORAGE_ERROR_OK;
   }
-  return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  return c == 550 && dir == 550 ? storage::StorageError::STORAGE_ERROR_NOT_FOUND
+                                : storage::StorageError::STORAGE_ERROR_READ_ERROR;
 }
 
 storage::StorageError FTPClient::list_dir(const char *path,
@@ -1015,7 +1043,9 @@ storage::StorageError FTPClient::remove(const char *path) {
   if (!this->ensure_connected_())
     return storage::StorageError::STORAGE_ERROR_NOT_READY;
   int c = this->send_cmd_("DELE " + this->remote_path_(path));
-  return c == 250 ? storage::StorageError::STORAGE_ERROR_OK : storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  if (c == 250)
+    return storage::StorageError::STORAGE_ERROR_OK;
+  return c == 550 ? storage::StorageError::STORAGE_ERROR_NOT_FOUND : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
 }
 
 storage::StorageError FTPClient::write_done(const char *path, uint64_t size) {
@@ -1033,9 +1063,10 @@ storage::StorageError FTPClient::rename(const char *old_path, const char *new_pa
 #endif
   if (!this->ensure_connected_())
     return storage::StorageError::STORAGE_ERROR_NOT_READY;
-  if (this->send_cmd_("RNFR " + this->remote_path_(old_path)) != 350)
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-  int c = this->send_cmd_("RNTO " + this->remote_path_(new_path));
+  int c = this->send_cmd_("RNFR " + this->remote_path_(old_path));
+  if (c != 350)
+    return c == 550 ? storage::StorageError::STORAGE_ERROR_NOT_FOUND : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
+  c = this->send_cmd_("RNTO " + this->remote_path_(new_path));
   return c == 250 ? storage::StorageError::STORAGE_ERROR_OK : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
 }
 

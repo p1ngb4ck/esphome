@@ -713,8 +713,9 @@ storage::StorageError NFSClient::read_chunk(const char *path, uint8_t *buf, uint
     fh = this->cached_fh_;
     attr = this->cached_attr_;
   } else {
-    if (!this->resolve_path_(path_str, fh, attr)) {
-      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    const storage::StorageError err = this->resolve_path_(path_str, fh, attr);
+    if (err != storage::StorageError::STORAGE_ERROR_OK) {
+      return err;
     }
     this->cached_path_ = path_str;
     this->cached_fh_ = fh;
@@ -799,12 +800,17 @@ storage::StorageError NFSClient::write_chunk(const char *path, const uint8_t *bu
   NFSFileHandle fh;
   NFSFileAttr attr;
 
-  if (!this->resolve_path_(path_str, fh, attr)) {
+  storage::StorageError err = this->resolve_path_(path_str, fh, attr);
+  if (err != storage::StorageError::STORAGE_ERROR_OK && err != storage::StorageError::STORAGE_ERROR_NOT_FOUND) {
+    return err;
+  }
+  if (err == storage::StorageError::STORAGE_ERROR_NOT_FOUND) {
     // File does not exist -- create it
     NFSFileHandle parent_fh;
     std::string filename;
-    if (!this->resolve_parent_path_(path_str, parent_fh, filename)) {
-      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    err = this->resolve_parent_path_(path_str, parent_fh, filename);
+    if (err != storage::StorageError::STORAGE_ERROR_OK) {
+      return err;
     }
     if (!this->nfs_create_(parent_fh, filename, 0644, fh)) {
       return storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
@@ -832,14 +838,19 @@ storage::StorageError NFSClient::truncate(const char *path, uint64_t size) {
   NFSFileHandle fh;
   NFSFileAttr attr;
 
-  if (!this->resolve_path_(path_str, fh, attr)) {
+  storage::StorageError err = this->resolve_path_(path_str, fh, attr);
+  if (err != storage::StorageError::STORAGE_ERROR_OK && err != storage::StorageError::STORAGE_ERROR_NOT_FOUND) {
+    return err;
+  }
+  if (err == storage::StorageError::STORAGE_ERROR_NOT_FOUND) {
     // Contract: truncate() creates the file when it is absent, so a caller preparing a
     // destination does not have to probe for it first. A fresh file is already the requested
     // length when that length is 0, which is what every caller in the interface asks for.
     NFSFileHandle parent_fh;
     std::string filename;
-    if (!this->resolve_parent_path_(path_str, parent_fh, filename)) {
-      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    err = this->resolve_parent_path_(path_str, parent_fh, filename);
+    if (err != storage::StorageError::STORAGE_ERROR_OK) {
+      return err;
     }
     if (!this->nfs_create_(parent_fh, filename, 0644, fh)) {
       return storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
@@ -864,9 +875,11 @@ storage::StorageError NFSClient::stat(const char *path, storage::FileStat *stat)
     return storage::StorageError::STORAGE_ERROR_NOT_READY;
   }
 
+  NFSFileHandle fh;
   NFSFileAttr attr;
-  if (!this->get_file_attributes(std::string(path), attr)) {
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  const storage::StorageError err = this->resolve_path_(std::string(path), fh, attr);
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    return err;
   }
 
   // Fill FileStat -- extract filename component from path
@@ -897,8 +910,9 @@ storage::StorageError NFSClient::list_dir(const char *path, bool (*callback)(con
     const std::string path_str(path);
     NFSFileHandle fh;
     NFSFileAttr attr;
-    if (!this->resolve_path_(path_str, fh, attr)) {
-      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    const storage::StorageError err = this->resolve_path_(path_str, fh, attr);
+    if (err != storage::StorageError::STORAGE_ERROR_OK) {
+      return err;
     }
     if (attr.type != NF3DIR) {
       return storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
@@ -934,8 +948,9 @@ storage::StorageError NFSClient::mkdir(const char *path) {
   const std::string path_str(path);
   NFSFileHandle parent_fh;
   std::string dirname;
-  if (!this->resolve_parent_path_(path_str, parent_fh, dirname)) {
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  const storage::StorageError err = this->resolve_parent_path_(path_str, parent_fh, dirname);
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    return err;
   }
 
   NFSFileHandle fh;
@@ -965,8 +980,9 @@ storage::StorageError NFSClient::rmdir(const char *path) {
   // of list_dir()/remove()/this rmdir() -- no need to duplicate that tree-walk here.
   NFSFileHandle fh;
   NFSFileAttr attr;
-  if (!this->resolve_path_(path_str, fh, attr)) {
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  storage::StorageError err = this->resolve_path_(path_str, fh, attr);
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    return err;
   }
   if (attr.type != NF3DIR) {
     return storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
@@ -982,8 +998,9 @@ storage::StorageError NFSClient::rmdir(const char *path) {
 
   NFSFileHandle parent_fh;
   std::string dirname;
-  if (!this->resolve_parent_path_(path_str, parent_fh, dirname)) {
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  err = this->resolve_parent_path_(path_str, parent_fh, dirname);
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    return err;
   }
 
   return this->nfs_rmdir_(parent_fh, dirname) ? storage::StorageError::STORAGE_ERROR_OK : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
@@ -1001,8 +1018,9 @@ storage::StorageError NFSClient::remove(const char *path) {
   const std::string path_str(path);
   NFSFileHandle parent_fh;
   std::string filename;
-  if (!this->resolve_parent_path_(path_str, parent_fh, filename)) {
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  const storage::StorageError err = this->resolve_parent_path_(path_str, parent_fh, filename);
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    return err;
   }
 
   return this->nfs_remove_(parent_fh, filename) ? storage::StorageError::STORAGE_ERROR_OK : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
@@ -1022,14 +1040,16 @@ storage::StorageError NFSClient::rename(const char *old_path, const char *new_pa
 
   NFSFileHandle old_parent_fh;
   std::string old_name;
-  if (!this->resolve_parent_path_(old_str, old_parent_fh, old_name)) {
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  storage::StorageError err = this->resolve_parent_path_(old_str, old_parent_fh, old_name);
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    return err;
   }
 
   NFSFileHandle new_parent_fh;
   std::string new_name;
-  if (!this->resolve_parent_path_(new_str, new_parent_fh, new_name)) {
-    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+  err = this->resolve_parent_path_(new_str, new_parent_fh, new_name);
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    return err;
   }
 
   // Same reasoning as mkdir above and as the VFS-backed drivers: an occupied destination is a
@@ -1073,7 +1093,7 @@ storage::StorageError NFSClient::rename(const char *old_path, const char *new_pa
 bool NFSClient::get_file_attributes(const std::string &path, NFSFileAttr &attr) {
   CallLock lock(this);
   NFSFileHandle fh;
-  return this->resolve_path_(path, fh, attr);
+  return this->resolve_path_(path, fh, attr) == storage::StorageError::STORAGE_ERROR_OK;
 }
 
 bool NFSClient::get_space_info(uint64_t &total_bytes, uint64_t &free_bytes) {
@@ -1661,10 +1681,25 @@ std::vector<std::string> NFSClient::split_path_(const std::string &path) {
   return components;
 }
 
-bool NFSClient::resolve_path_(const std::string &path, NFSFileHandle &fh, NFSFileAttr &attr) {
+static storage::StorageError lookup_error(uint32_t nfs_status) {
+  switch (nfs_status) {
+    case NFS3ERR_NOENT:
+    case NFS3ERR_NOTDIR:
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    case NFS3ERR_ACCES:
+    case NFS3ERR_PERM:
+      return storage::StorageError::STORAGE_ERROR_PERMISSION_DENIED;
+    case NFS3ERR_NAMETOOLONG:
+      return storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
+    default:
+      return storage::StorageError::STORAGE_ERROR_READ_ERROR;
+  }
+}
+
+storage::StorageError NFSClient::resolve_path_(const std::string &path, NFSFileHandle &fh, NFSFileAttr &attr) {
   if (!this->ensure_mounted_()) {
     ESP_LOGW(TAG, "resolve_path_: not mounted");
-    return false;
+    return storage::StorageError::STORAGE_ERROR_NOT_READY;
   }
 
   fh = this->root_fh_;
@@ -1678,23 +1713,25 @@ bool NFSClient::resolve_path_(const std::string &path, NFSFileHandle &fh, NFSFil
 
   for (const auto &component : components) {
     NFSFileHandle next_fh;
-    if (!this->nfs_lookup_(fh, component, next_fh, attr)) {
-      return false;
+    const storage::StorageError err = this->nfs_lookup_(fh, component, next_fh, attr);
+    if (err != storage::StorageError::STORAGE_ERROR_OK) {
+      return err;
     }
     fh = next_fh;
   }
 
-  return true;
+  return storage::StorageError::STORAGE_ERROR_OK;
 }
 
-bool NFSClient::resolve_parent_path_(const std::string &path, NFSFileHandle &parent_fh, std::string &filename) {
+storage::StorageError NFSClient::resolve_parent_path_(const std::string &path, NFSFileHandle &parent_fh,
+                                                      std::string &filename) {
   if (!this->mounted_) {
-    return false;
+    return storage::StorageError::STORAGE_ERROR_NOT_READY;
   }
 
   std::vector<std::string> components = this->split_path_(path);
   if (components.empty()) {
-    return false;
+    return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
   }
 
   filename = components.back();
@@ -1705,21 +1742,22 @@ bool NFSClient::resolve_parent_path_(const std::string &path, NFSFileHandle &par
 
   for (const auto &component : components) {
     NFSFileHandle next_fh;
-    if (!this->nfs_lookup_(parent_fh, component, next_fh, attr)) {
-      return false;
+    const storage::StorageError err = this->nfs_lookup_(parent_fh, component, next_fh, attr);
+    if (err != storage::StorageError::STORAGE_ERROR_OK) {
+      return err;
     }
     parent_fh = next_fh;
   }
 
-  return true;
+  return storage::StorageError::STORAGE_ERROR_OK;
 }
 
 //========================================================================
 // NFS Protocol Operations
 //========================================================================
 
-bool NFSClient::nfs_lookup_(const NFSFileHandle &dir_fh, const std::string &name, NFSFileHandle &fh,
-                            NFSFileAttr &attr) {
+storage::StorageError NFSClient::nfs_lookup_(const NFSFileHandle &dir_fh, const std::string &name, NFSFileHandle &fh,
+                                             NFSFileAttr &attr) {
   ESP_LOGVV(TAG, "NFS LOOKUP: %s", name.c_str());
 
   uint32_t xid = RPCClient::generate_xid();
@@ -1730,12 +1768,12 @@ bool NFSClient::nfs_lookup_(const NFSFileHandle &dir_fh, const std::string &name
 
   XDRBuffer response;
   if (!this->send_rpc_(request, response)) {
-    return false;
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
   }
 
   RPCAcceptStatus rpc_status{};
   if (!this->rpc_.parse_reply(response, xid, rpc_status)) {
-    return false;
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
   }
 
   uint32_t nfs_status{0};
@@ -1748,11 +1786,11 @@ bool NFSClient::nfs_lookup_(const NFSFileHandle &dir_fh, const std::string &name
     } else {
       ESP_LOGW(TAG, "LOOKUP failed: status=%" PRIu32, nfs_status);
     }
-    return false;
+    return lookup_error(nfs_status);
   }
 
   if (!fh.decode(response)) {
-    return false;
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
   }
 
   bool has_attr;
@@ -1760,10 +1798,10 @@ bool NFSClient::nfs_lookup_(const NFSFileHandle &dir_fh, const std::string &name
     attr.decode(response);
   }
 
-  return true;
+  return storage::StorageError::STORAGE_ERROR_OK;
 }
 
-bool NFSClient::nfs_getattr_(const NFSFileHandle &fh, NFSFileAttr &attr) {
+storage::StorageError NFSClient::nfs_getattr_(const NFSFileHandle &fh, NFSFileAttr &attr) {
   ESP_LOGVV(TAG, "NFS GETATTR");
 
   uint32_t xid = RPCClient::generate_xid();
@@ -1774,19 +1812,19 @@ bool NFSClient::nfs_getattr_(const NFSFileHandle &fh, NFSFileAttr &attr) {
   XDRBuffer response;
   if (!this->send_rpc_(request, response)) {
     ESP_LOGW(TAG, "GETATTR: send_rpc_ failed");
-    return false;
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
   }
 
   RPCAcceptStatus rpc_status{};
   if (!this->rpc_.parse_reply(response, xid, rpc_status)) {
     ESP_LOGW(TAG, "GETATTR: parse_reply failed");
-    return false;
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
   }
 
   uint32_t nfs_status{0};
   if (!response.decode_uint32(nfs_status)) {
     ESP_LOGW(TAG, "GETATTR failed: could not decode NFS status");
-    return false;
+    return storage::StorageError::STORAGE_ERROR_READ_ERROR;
   }
   if (nfs_status != NFS3_OK) {
     // NOENT is expected here too -- GETATTR is used to stat a path that may not exist. Verbose
@@ -1796,10 +1834,11 @@ bool NFSClient::nfs_getattr_(const NFSFileHandle &fh, NFSFileAttr &attr) {
     } else {
       ESP_LOGW(TAG, "GETATTR failed: NFS status=%" PRIu32, nfs_status);
     }
-    return false;
+    return lookup_error(nfs_status);
   }
 
-  return attr.decode(response);
+  return attr.decode(response) ? storage::StorageError::STORAGE_ERROR_OK
+                               : storage::StorageError::STORAGE_ERROR_READ_ERROR;
 }
 
 bool NFSClient::nfs_read_(const NFSFileHandle &fh, uint64_t offset, uint32_t count, std::vector<uint8_t> &data) {

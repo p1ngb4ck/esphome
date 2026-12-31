@@ -507,8 +507,9 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
   bool mount_export_(const std::string &export_path, NFSFileHandle &fh);
   bool unmount_export_(const std::string &export_path);
 
-  bool nfs_lookup_(const NFSFileHandle &dir_fh, const std::string &name, NFSFileHandle &fh, NFSFileAttr &attr);
-  bool nfs_getattr_(const NFSFileHandle &fh, NFSFileAttr &attr);
+  storage::StorageError nfs_lookup_(const NFSFileHandle &dir_fh, const std::string &name, NFSFileHandle &fh,
+                                    NFSFileAttr &attr);
+  storage::StorageError nfs_getattr_(const NFSFileHandle &fh, NFSFileAttr &attr);
   bool nfs_read_(const NFSFileHandle &fh, uint64_t offset, uint32_t count, std::vector<uint8_t> &data);
   bool nfs_write_(const NFSFileHandle &fh, uint64_t offset, const uint8_t *data, size_t length);
   bool nfs_create_(const NFSFileHandle &dir_fh, const std::string &name, uint32_t mode, NFSFileHandle &fh);
@@ -521,8 +522,9 @@ class NFSClient final : public storage::NetworkStorage, public storage::Mountabl
   bool nfs_rename_(const NFSFileHandle &old_dir_fh, const std::string &old_name, const NFSFileHandle &new_dir_fh,
                    const std::string &new_name, uint32_t *nfs_status_out = nullptr);
 
-  bool resolve_path_(const std::string &path, NFSFileHandle &fh, NFSFileAttr &attr);
-  bool resolve_parent_path_(const std::string &path, NFSFileHandle &parent_fh, std::string &filename);
+  // NOT_FOUND only when the server says so
+  storage::StorageError resolve_path_(const std::string &path, NFSFileHandle &fh, NFSFileAttr &attr);
+  storage::StorageError resolve_parent_path_(const std::string &path, NFSFileHandle &parent_fh, std::string &filename);
   std::vector<std::string> split_path_(const std::string &path);
 };
 
