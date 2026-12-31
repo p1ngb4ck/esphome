@@ -154,6 +154,10 @@ class AudioPipeline final {
   // Receives detailed info (file type, stream info, resampling info) or specific errors from the three tasks
   QueueHandle_t info_error_queue_{nullptr};
 
+#ifdef USE_STORAGE_WORKER
+  audio::AudioStorageStream storage_stream_;
+#endif
+
   // Handles reading the media file from flash or a url
   static void read_task(void *params);
   StaticTask read_task_;

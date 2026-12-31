@@ -716,6 +716,8 @@ void AviMediaPlayer::play_() {
       this->switch_canvas_();
     if (run == RUN_PAUSED && !step && this->canvas_ != nullptr)
       this->canvas_->stop_feed();
+    if (run == RUN_PAUSED && !step)
+      this->reader_->set_paused(true);
     while (run == RUN_PAUSED && !step && !this->seek_pending_.load() && !this->switch_pending_.load()) {
       if (this->repaint_.exchange(false) && this->shown_len_ != 0 && this->canvas_ != nullptr)
         this->canvas_->repaint(this->frame_, this->shown_len_, FLIP_WAIT_MS);
@@ -727,6 +729,7 @@ void AviMediaPlayer::play_() {
       return;
     if (this->switch_pending_.load())
       continue;
+    this->reader_->set_paused(false);
     if (this->seek_pending_.exchange(false)) {
       this->seek_now_();
       step = run == RUN_PAUSED;

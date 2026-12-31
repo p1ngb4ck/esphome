@@ -13,8 +13,8 @@
 
 #include <esp_http_client.h>
 
-#ifdef USE_STORAGE
-#include "esphome/components/storage/storage.h"
+#ifdef USE_STORAGE_WORKER
+#include "audio_storage_stream.h"
 #endif
 
 namespace esphome::audio {
@@ -30,8 +30,7 @@ class AudioReader {
    * @brief Class that facilitates reading a raw audio file.
    * Files can be read from flash (stored in a AudioFile struct), from an http source, or —
    * with the storage component in the build — from any mounted storage via file:// URIs
-   * (file:///sdcard/music/track.flac). Storage reads use the DATA-PLANE handle API and are
-   * therefore safe from the speaker task.
+   * (file:///sdcard/music/track.flac), read through the storage worker.
    * The file data is sent to a ring buffer sink.
    */
  public:
@@ -62,12 +61,19 @@ class AudioReader {
   /// @return AudioReaderState
   AudioReaderState read();
 
+#ifdef USE_STORAGE_WORKER
+  /// @brief Reads file:// URIs; its owner calls service() on the main loop
+  void set_storage_stream(AudioStorageStream *stream) { this->storage_stream_ = stream; }
+  /// @brief A paused file is closed once the buffers are full
+  void set_paused(bool paused) { this->paused_ = paused; }
+#endif
+
  protected:
   /// @brief Monitors the http client events to attempt determining the file type from the Content-Type header
   static esp_err_t http_event_handler(esp_http_client_event_t *evt);
 
   AudioReaderState file_read_();
-#ifdef USE_STORAGE
+#ifdef USE_STORAGE_WORKER
   AudioReaderState storage_read_();
 #endif
   AudioReaderState http_read_();
@@ -84,13 +90,11 @@ class AudioReader {
   const AudioFile *current_audio_file_{nullptr};
   AudioFileType audio_file_type_{AudioFileType::NONE};
   const uint8_t *file_current_{nullptr};
-#ifdef USE_STORAGE
-  // FILESYSTEM storages stream through a handle; NETWORK storages (NFS) are
-  // stateless by design — chunked reads by path + self-tracked offset.
-  storage::PathStorage *storage_{nullptr};
-  storage::FileHandle *storage_handle_{nullptr};  // FILESYSTEM only
-  std::string storage_path_;                      // NETWORK only (owned copy)
-  uint64_t storage_offset_{0};                    // NETWORK only
+#ifdef USE_STORAGE_WORKER
+  AudioStorageStream *storage_stream_{nullptr};
+  bool storage_source_{false};
+  bool storage_eof_{false};
+  bool paused_{false};
 #endif
 };
 }  // namespace esphome::audio

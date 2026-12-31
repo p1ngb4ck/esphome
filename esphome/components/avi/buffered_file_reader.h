@@ -88,6 +88,9 @@ class BufferedFileReader {
   bool prefill_cache();
   bool wait_data(size_t bytes);
 
+  /// Reading task: keeps the position and closes the file; false opens it there
+  void set_paused(bool paused);
+
   /// Main loop, every pass: the storage worker's stream calls are main-loop-only, so the calls the
   /// tasks ask for (open, seek, tell, close, the next fill) are made from here.
   void service();
@@ -129,6 +132,9 @@ class BufferedFileReader {
   void on_fill_done_(storage::StorageError err);
   // Wait (bounded, abortable) for any in-flight fill to finish, so a one-shot stream call can run.
   void quiesce_fill_();
+  // Main loop, holding fill_in_flight_: the next step of closing or opening
+  void file_step_(bool paused);
+  void file_step_done_();
 
   static constexpr uint32_t WAIT_SLICE_MS = 20;
   static constexpr uint32_t WAIT_CAP_MS = 5000;
@@ -194,6 +200,11 @@ class BufferedFileReader {
   void (*room_cb_)(void *){nullptr};
   void *room_arg_{nullptr};
   std::atomic<bool> room_wanted_{false};
+  enum class File : uint8_t { OPEN, CLOSED, SEEK_DUE };
+  std::atomic<File> file_{File::OPEN};
+  std::atomic<bool> paused_{false};
+  // Where the paused file is opened again
+  uint64_t pause_pos_{0};
   std::atomic<bool> draining_{false};   // set during close()/seek(): no new fill may start
   size_t fill_got_{0};                  // bytes the in-flight read_chunk reports
   std::atomic<bool> eof_{false};

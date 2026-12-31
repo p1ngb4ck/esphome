@@ -106,6 +106,9 @@ static bool task_parked(const StaticTask &task, bool finished) {
 bool AudioPipeline::teardown() {
   this->pending_url_ = false;
   this->pending_file_ = false;
+#ifdef USE_STORAGE_WORKER
+  this->storage_stream_.service();
+#endif
   if (this->event_group_ == nullptr)
     return true;
   if (this->read_task_.is_created() || this->decode_task_.is_created()) {
@@ -124,6 +127,10 @@ bool AudioPipeline::teardown() {
     if (!this->read_task_.deallocate() || !this->decode_task_.deallocate())
       return false;
   }
+#ifdef USE_STORAGE_WORKER
+  if (this->storage_stream_.is_closing())
+    return false;
+#endif
   if (this->is_playing_) {
     this->is_playing_ = false;
     this->speaker_->stop();
@@ -183,6 +190,9 @@ void AudioPipeline::resume_tasks() {
 }
 
 AudioPipelineState AudioPipeline::process_state() {
+#ifdef USE_STORAGE_WORKER
+  this->storage_stream_.service();
+#endif
   /*
    * Log items from info error queue
    */
@@ -406,6 +416,9 @@ void AudioPipeline::read_task(void *params) {
 
       std::unique_ptr<audio::AudioReader> reader =
           make_unique<audio::AudioReader>(this_pipeline->transfer_buffer_size_);
+#ifdef USE_STORAGE_WORKER
+      reader->set_storage_stream(&this_pipeline->storage_stream_);
+#endif
 
       if (event_bits & EventGroupBits::READER_COMMAND_INIT_FILE) {
         err = reader->start(this_pipeline->current_audio_file_, this_pipeline->current_audio_file_type_);
@@ -449,6 +462,9 @@ void AudioPipeline::read_task(void *params) {
           break;
         }
 
+#ifdef USE_STORAGE_WORKER
+        reader->set_paused(this_pipeline->pause_state_);
+#endif
         audio::AudioReaderState reader_state = reader->read();
 
         if (reader_state == audio::AudioReaderState::FINISHED) {

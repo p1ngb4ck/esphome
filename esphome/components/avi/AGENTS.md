@@ -6,6 +6,10 @@ AVI files and streams: demuxer / muxer (`avi_parser.*`), a read-ahead reader on 
 
 - The reader fills a PSRAM ring (`buffer_size`) through worker streams; the player never reads files on the main
   loop.
+- Pause of a local file (`BufferedFileReader::set_paused`): the position is kept once at the pause (`pause_pos_`), the file
+  closed and opened again exactly there on resume; what the ring already holds is played first. The storage worker ends a
+  stream nobody reads for 30 s; without a pause the file stays open and is never opened again. Network streams are not
+  touched.
 - Video: MJPEG frames to the display's video output (hardware JPEG). Sound: PCM / MP3 / FLAC through the audio
   decoder to the speaker; `audio_latency` shifts the sound clock to match the output's delay: plus the picture waits,
   minus the sound task holds the sound (decoder start held; PCM through a PSRAM ring of hold + 64 KB, per playback).

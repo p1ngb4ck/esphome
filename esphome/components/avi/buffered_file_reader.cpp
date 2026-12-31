@@ -53,14 +53,22 @@ bool BufferedFileReader::LookaheadRing::peek(size_t offset, uint8_t *dst, size_t
 void BufferedFileReader::fill_now_() {
   if (this->network_ || !this->open_)
     return;  // filled by push()
-  if (this->draining_.load(std::memory_order_acquire) || this->eof_.load(std::memory_order_acquire) ||
-      this->fill_err_.load(std::memory_order_acquire))
+  if (this->draining_.load(std::memory_order_acquire))
+    return;
+  bool paused = this->paused_.load(std::memory_order_acquire);
+  if (!paused && (this->eof_.load(std::memory_order_acquire) || this->fill_err_.load(std::memory_order_acquire)))
     return;
   if (this->fill_in_flight_.exchange(true))
     return;  // one already in flight
   // quiesce_fill_() may have begun since the check above: it sees this fill or this sees it.
   if (this->draining_.load()) {
     this->fill_in_flight_.store(false, std::memory_order_release);
+    return;
+  }
+  // set_paused() may have run since the first look
+  paused = this->paused_.load(std::memory_order_acquire);
+  if (paused || this->file_.load(std::memory_order_acquire) != File::OPEN) {
+    this->file_step_(paused);
     return;
   }
 
@@ -87,6 +95,79 @@ void BufferedFileReader::fill_now_() {
     this->fill_err_.store(true, std::memory_order_release);
     this->fill_in_flight_.store(false, std::memory_order_release);
   }
+}
+
+void BufferedFileReader::file_step_(bool paused) {
+  storage::StorageWorker *worker = storage::global_storage_worker;
+  const File file = this->file_.load(std::memory_order_acquire);
+  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
+  if (paused) {
+    if (file != File::CLOSED) {
+      err = worker->end_read(this->handle_, [this](storage::StorageError) {
+        this->file_.store(File::CLOSED, std::memory_order_release);
+        this->file_step_done_();
+      });
+      if (err == storage::StorageError::STORAGE_ERROR_OK)
+        return;
+      if (err != storage::StorageError::STORAGE_ERROR_NOT_READY)
+        this->file_.store(File::CLOSED, std::memory_order_release);
+    }
+    this->fill_in_flight_.store(false, std::memory_order_release);
+    if (err == storage::StorageError::STORAGE_ERROR_NOT_READY)
+      this->kick_fill_();
+    return;
+  }
+
+  auto done = [this, file](storage::StorageError e) {
+    if (e == storage::StorageError::STORAGE_ERROR_OK) {
+      this->file_.store(file == File::CLOSED ? File::SEEK_DUE : File::OPEN, std::memory_order_release);
+    } else {
+      ESP_LOGE(TAG, "'%s' not opened again: %s", this->op_path_.c_str(), storage::error_to_string(e));
+      this->fill_err_.store(true, std::memory_order_release);
+    }
+    this->file_step_done_();
+  };
+  if (file == File::CLOSED) {
+    const char *rel = nullptr;
+    storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->op_path_.c_str(), &rel);
+    err = ps == nullptr ? storage::StorageError::STORAGE_ERROR_NOT_FOUND
+                        : worker->begin_read(ps, rel, &this->handle_, done);
+  } else {
+    err = worker->seek(this->handle_, static_cast<int64_t>(this->pause_pos_), storage::SeekMode::SEEK_MODE_SET, done);
+  }
+  if (err == storage::StorageError::STORAGE_ERROR_OK)
+    return;
+  if (err == storage::StorageError::STORAGE_ERROR_NOT_READY) {
+    this->fill_in_flight_.store(false, std::memory_order_release);
+    this->kick_fill_();
+    return;
+  }
+  done(err);
+}
+
+void BufferedFileReader::file_step_done_() {
+  this->fill_in_flight_.store(false, std::memory_order_release);
+  if (this->waiting_task_ != nullptr)
+    xTaskNotifyGive(this->waiting_task_);
+  this->fill_now_();
+}
+
+void BufferedFileReader::set_paused(bool paused) {
+  if (!this->open_ || this->network_ || this->paused_.load(std::memory_order_acquire) == paused)
+    return;
+  if (paused) {
+    this->quiesce_fill_();
+    // What the ring still holds is played first
+    if (!this->fill_in_flight_.load(std::memory_order_acquire)) {
+      this->pause_pos_ = this->current_position_ + this->ring_.available();
+      this->paused_.store(true, std::memory_order_release);
+    }
+    this->draining_.store(false);
+  } else {
+    this->paused_.store(false, std::memory_order_release);
+  }
+  this->kick_fill_();
+  App.wake_loop_threadsafe();
 }
 
 void BufferedFileReader::service() {
@@ -200,6 +281,8 @@ bool BufferedFileReader::open(const char *path) {
   }
 
   this->ring_.reset();
+  this->file_.store(File::OPEN);
+  this->paused_.store(false);
   this->open_ = true;
   this->current_position_ = 0;
   this->eof_.store(false);
@@ -228,7 +311,8 @@ void BufferedFileReader::close() {
   // Clear it so this final close runs to completion synchronously while the task is still alive.
   this->abort_flag_ = nullptr;
   this->quiesce_fill_();
-  this->call_(Op::END_READ);
+  if (this->file_.load() != File::CLOSED)
+    this->call_(Op::END_READ);
 
   this->ring_.reset();
   this->open_ = false;
@@ -396,11 +480,16 @@ bool BufferedFileReader::seek(uint64_t position) {
   this->eof_.store(false);
   this->fill_err_.store(false);
 
-  this->op_offset_ = static_cast<int64_t>(position);
-  this->op_mode_ = storage::SeekMode::SEEK_MODE_SET;
-  if (this->call_(Op::SEEK) != storage::StorageError::STORAGE_ERROR_OK) {
-    ESP_LOGE(TAG, "seek failed");
-    return false;
+  // A file not open right now is opened at the new position
+  if (this->file_.load() == File::OPEN) {
+    this->op_offset_ = static_cast<int64_t>(position);
+    this->op_mode_ = storage::SeekMode::SEEK_MODE_SET;
+    if (this->call_(Op::SEEK) != storage::StorageError::STORAGE_ERROR_OK) {
+      ESP_LOGE(TAG, "seek failed");
+      return false;
+    }
+  } else {
+    this->pause_pos_ = position;
   }
   this->current_position_ = position;
   this->draining_.store(false);  // allow fills again
@@ -413,6 +502,11 @@ bool BufferedFileReader::get_size(uint64_t *size) {
     return false;
   uint64_t saved = this->current_position_;
   this->quiesce_fill_();
+  if (this->file_.load() != File::OPEN) {
+    this->draining_.store(false);
+    this->kick_fill_();
+    return false;
+  }
 
   this->op_offset_ = 0;
   this->op_mode_ = storage::SeekMode::SEEK_MODE_END;
