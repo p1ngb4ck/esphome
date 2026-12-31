@@ -2548,8 +2548,10 @@ def write_start_tree(out_dir: Path, items: list) -> None:
     packages = {norm(item["package"]): item for item in items}
     hard = {}
     soft = {}
+    after = {}
     deps = {}
     for name, item in packages.items():
+        after[name] = [text for text in map(norm, item.get("after", [])) if text in packages and text != name]
         hard[name] = [text for text in (group_text(token) for token in item.get("depends", [])) if text]
         found = []
         for entry in str(item.get("features") or "").split(";"):
@@ -2557,7 +2559,7 @@ def write_start_tree(out_dir: Path, items: list) -> None:
             if len(fields) > 3:
                 found += [text for text in (group_text(token) for token in fields[3].split(",")) if text]
         soft[name] = [text for i, text in enumerate(found) if text not in found[:i] and text not in hard[name]]
-        deps[name] = sorted({alt for text in hard[name] + soft[name] for alt in text.split("|")
+        deps[name] = sorted({alt for text in hard[name] + soft[name] + after[name] for alt in text.split("|")
                              if alt in packages and alt != name})
     users = {name: [user for user, found in deps.items() if name in found] for name in packages}
     last = len(START_GROUPS)
@@ -2584,7 +2586,8 @@ def write_start_tree(out_dir: Path, items: list) -> None:
         order.append(name)
         left.discard(name)
     text = "".join(
-        f"{name}\t{','.join(hard[name])}{';' + ','.join(soft[name]) if soft[name] else ''}\n" for name in order)
+        f"{name}\t{','.join(hard[name])}{';' + ','.join(soft[name]) if soft[name] or after[name] else ''}"
+        f"{';' + ','.join(after[name]) if after[name] else ''}\n" for name in order)
     (out_dir / "packages.tree").write_text(text, encoding="utf-8")
     print(f"component_as_lib: dependency tree of {len(order)} packages ({len(text)} bytes) -> {out_dir / 'packages.tree'}")
 

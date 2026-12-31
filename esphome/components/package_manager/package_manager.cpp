@@ -3,6 +3,7 @@
 #if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
 
 #include "ids.h"
+#include "pin_hub.h"
 #include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/components/storage/storage_worker.h"
@@ -715,6 +716,26 @@ bool PackageManager::pin_claim(Package &pkg, const char *path, const char *value
     start_refused = true;
     return this->refuse_("%s: %s not set", pkg.name, path);
   }
+  PinHub *hub = nullptr;
+  int hub_pin = -1;
+  if (pin_hub_parse(value, &hub, &hub_pin)) {
+    const char *user = hub != nullptr ? hub->holder(hub_pin) : nullptr;
+    const bool own = user != nullptr && std::strncmp(user, pkg.name, sizeof(pkg.name)) == 0;
+    if (hub != nullptr && !hub->failed() && hub->has(hub_pin) && (user == nullptr || shared || own)) {
+      if (!own)
+        hub->claim(hub_pin, pkg.name);
+      return true;
+    }
+    if (start_refused)
+      return false;
+    start_refused = true;
+    if (user != nullptr && !shared)
+      return this->refuse_("%s: %s (%s) is in use by %s", pkg.name, value, path, user);
+    return this->refuse_("%s: %s (%s): %s", pkg.name, value, path,
+                         hub == nullptr   ? "this IO expander does not run"
+                         : hub->failed() ? "this IO expander does not answer"
+                                         : "this IO expander has no such pin");
+  }
   const int pin = pin_number(value, std::strlen(value));
   if (pin < 0)
     return true;
@@ -970,21 +991,21 @@ static bool dep_is(const DepRef &dep, const char *name) {
   return len == dep.name_len && std::memcmp(dep.name, name, len) == 0;
 }
 
-template<typename F> bool PackageManager::each_dep_(const Package &pkg, F &&fn) const {
+template<typename F> bool PackageManager::each_dep_(const Package &pkg, F &&fn, bool start) const {
   if (pkg.tree_node < this->tree_lines_) {
     const TreeNode &node = this->tree_nodes_[pkg.tree_node];
     bool first = true;
-    for (uint16_t e = node.first; e < node.end; e++) {
+    for (uint16_t e = node.first; e < (start ? node.end : node.after); e++) {
       const uint16_t item = this->tree_edges_[e];
       const bool soft = e >= node.soft;
       const bool last = (item & EDGE_LAST) != 0;
-      if (soft && (item & EDGE_SELECTED) == 0) {
+      if (soft && e < node.after && (item & EDGE_SELECTED) == 0) {
         first = last;
         continue;
       }
       const TreeNode &dep = this->tree_nodes_[item & EDGE_NODE];
       DepRef ref{dep.pkg != nullptr && dep.pkg->used ? dep.pkg : nullptr, this->tree_text_ + dep.name, dep.name_len,
-                 soft, first, last};
+                 soft, first, last, e >= node.after};
       first = last;
       if (!fn(ref))
         return false;
@@ -1033,6 +1054,8 @@ bool PackageManager::core_start_(Package &pkg) {
   bool running = false;
   bool startable = false;
   if (!this->each_dep_(pkg, [&](const DepRef &ref) {
+        if (ref.after && (ref.pkg == nullptr || !this->is_core_(*ref.pkg, 0)))
+          return true;
         if (ref.first) {
           running = false;
           startable = false;
@@ -1048,7 +1071,7 @@ bool PackageManager::core_start_(Package &pkg) {
           return false;
         }
         return ref.soft;
-      })) {
+      }, true)) {
     if (!waiting) {
       pkg.start_failed = true;
       return this->refuse_("%s: a corepackage it needs is not installed", pkg.name);
@@ -1712,9 +1735,15 @@ bool PackageManager::start_(Package &pkg) {
               code = nullptr;
             }
             target->code = code;
+            const bool again = target->code_failed;
+            target->code_failed = code == nullptr;
             if (code == nullptr) {
               this->refuse_("%s: code not read from its package disk", target->name);
-              this->changed_();
+              if (again) {
+                this->changed_();
+              } else {
+                this->load();
+              }
             } else {
               this->load();
             }
@@ -1880,7 +1909,8 @@ const Package *PackageManager::needed_by_(const Package &pkg) const {
 #endif
     if (&other == &pkg || !other.module.ok())
       continue;
-    if (!this->each_dep_(other, [&pkg](const DepRef &ref) { return !dep_is(ref, pkg.name); }))
+    if (!this->each_dep_(other, [&pkg](const DepRef &ref) { return !dep_is(ref, pkg.name); }) ||
+        pin_hub_used(pkg.name, other.name))
       return &other;
     for (uint16_t j = 0; j < other.bound_count; j++) {
       if (other.bound[j] == &pkg)
@@ -1915,6 +1945,8 @@ bool PackageManager::uses_(const Package &user, const Package &target, uint8_t d
     if (user.bound[i] == &target)
       return true;
   }
+  if (pin_hub_used(target.name, user.name))
+    return true;
   return !this->each_dep_(user, [this, &target, depth](const DepRef &ref) {
     if (dep_is(ref, target.name))
       return false;
@@ -1922,16 +1954,20 @@ bool PackageManager::uses_(const Package &user, const Package &target, uint8_t d
   });
 }
 
-bool PackageManager::needs_name_(const Package &user, const char *name, uint8_t depth) {
+bool PackageManager::follows_(const Package &user, const Package &target) const {
+  return !this->each_dep_(user, [&target](const DepRef &ref) { return !ref.after || !dep_is(ref, target.name); }, true);
+}
+
+bool PackageManager::needs_name_(const Package &user, const char *name, uint8_t depth, bool start) {
   if (std::strncmp(user.name, name, sizeof(StoreEntry::name)) == 0)
     return true;
   if (depth > DEPEND_DEPTH_MAX)
     return false;
-  return !this->each_dep_(user, [this, name, depth](const DepRef &ref) {
+  return !this->each_dep_(user, [this, name, depth, start](const DepRef &ref) {
     if (dep_is(ref, name))
       return false;
-    return ref.pkg == nullptr || !this->needs_name_(*ref.pkg, name, depth + 1);
-  });
+    return ref.pkg == nullptr || !this->needs_name_(*ref.pkg, name, depth + 1, start);
+  }, start);
 }
 
 bool PackageManager::backs_store_(const char *name, uint8_t store) {
@@ -2081,14 +2117,17 @@ void PackageManager::released_(Package &pkg) {
 void PackageManager::after_stop_(Package &pkg) {
   const AfterStop after = pkg.after;
   pkg.after = AfterStop::NONE;
+  bool waits = false;
   switch (after) {
     case AfterStop::DISABLE:
       pkg.enabled = 0;
       this->write_entry_(pkg);
       break;
     case AfterStop::REMOVE:
-      if (&pkg == this->restart_target_)
+      if (&pkg == this->restart_target_) {
         this->restart_target_ = nullptr;
+        waits = true;
+      }
       ESP_LOGI(TAG, "%s removed", pkg.name);
       if (pkg.recovery & FILE_BIT) {
         storage::RamBuffer dir;
@@ -2125,7 +2164,7 @@ void PackageManager::after_stop_(Package &pkg) {
     case AfterStop::NONE:
       break;
   }
-  bool waits = this->start_wait_;
+  waits = waits || this->start_wait_;
 #ifdef USE_SAFE_MODE_SPLIT
   waits = waits && !this->going_safe_;
 #endif
@@ -2241,13 +2280,15 @@ bool PackageManager::load() {
   Package *provider = gated ? this->default_provider_() : nullptr;
   auto wanted = [this, gated, provider](const Package &p) {
     const bool startable = p.used && p.enabled && !p.start_queued && !p.module.ok() && !p.stopping && !p.code_loading &&
-                           !p.start_failed && (this->restart_target_ == nullptr || !this->uses_(p, *this->restart_target_, 0)) &&
+                           !p.start_failed && (this->restart_target_ == nullptr ||
+                            (!this->uses_(p, *this->restart_target_, 0) &&
+                             (&p == this->load_pkg_ || !this->follows_(p, *this->restart_target_)))) &&
                            (!this->on_demand(p) || p.demanded) && this->store_open(p.store);
     if (!startable || this->core_waiting_ || (p.store == 0 && this->is_core_(p, 0)))
       return false;
     return
 #ifdef USE_SAFE_MODE_SPLIT
-           (!gated || (p.store == 0 && provider != nullptr && this->needs_name_(*provider, p.name, 0))) &&
+           (!gated || (p.store == 0 && provider != nullptr && this->needs_name_(*provider, p.name, 0, true))) &&
            (!this->safe_after_load_ || &p == this->load_pkg_) &&
            (!safe_mode_active() || (!this->safe_hold_ && this->kept_in_safe_(p, 0)));
 #else
@@ -2264,26 +2305,69 @@ bool PackageManager::load() {
       return true;
     });
   }
+  bool returning = false;
+  // True when x starts in this boot without waiting for user
+  auto comes = [this, &wanted, &returning](auto &&self, const Package &x, const Package &user, uint8_t depth) -> bool {
+    if (x.after == AfterStop::RESTART) {
+      returning = true;
+      return true;
+    }
+    if (x.module.ok())
+      return true;
+    if (depth > DEPEND_DEPTH_MAX || x.start_failed || x.code_failed ||
+        (!x.code_loading && &x != this->load_pkg_ && !wanted(x)))
+      return false;
+    bool found = false;
+    return this->each_dep_(x, [&](const DepRef &ref) {
+      if (ref.pkg == &user)
+        return false;
+      found = (found && !ref.first) || (ref.pkg != nullptr && self(self, *ref.pkg, user, depth + 1));
+      return !ref.last || found || ref.soft;
+    });
+  };
   this->start_wait_ = false;
   bool progress = true;
+  bool ordered = true;
   while (progress) {
     progress = false;
+    bool held = false;
+    bool reading = false;
+    returning = false;
     for (size_t i = 0; i < this->package_count_; i++) {
       Package &p = *this->packages_[i];
       if (!wanted(p))
         continue;
       bool deps_up = true;
-      this->each_dep_(p, [&deps_up](const DepRef &ref) {
-        if (ref.pkg != nullptr && ref.pkg->ready != nullptr)
+      bool in_turn = true;
+      this->each_dep_(p, [&](const DepRef &ref) {
+        if (ref.pkg == nullptr)
+          return true;
+        if (ref.pkg->ready != nullptr) {
           deps_up = false;
+        } else if (ref.after && ordered && (!ref.pkg->module.ok() || ref.pkg->after == AfterStop::RESTART) &&
+                   &p != this->load_pkg_ && !p.prepared && comes(comes, *ref.pkg, p, 0)) {
+          in_turn = false;
+        }
         return deps_up;
-      });
+      }, true);
       if (!deps_up) {
         this->start_wait_ = true;
         continue;
       }
+      if (!in_turn) {
+        held = true;
+        continue;
+      }
       if (this->start_(p) && p.module.ok())
         progress = true;
+    }
+    for (size_t i = 0; i < this->package_count_ && !reading; i++)
+      reading = this->packages_[i]->code_loading;
+    // Nothing left that calls load() again: the order gives way
+    if (!progress && held && !reading && !returning && !this->start_wait_ && this->load_pkg_ == nullptr &&
+        this->restart_target_ == nullptr) {
+      ordered = false;
+      progress = true;
     }
   }
 #ifdef USE_SAFE_MODE_SPLIT
@@ -8482,7 +8566,8 @@ void PackageManager::tree_read_() {
   for (uint32_t at = 0; at < len;) {
     const Line line = line_at(at);
     if (line.tab > 0 && line.tab <= UINT8_MAX)
-      this->tree_nodes_[this->tree_node_count_++] = TreeNode{nullptr, line.at, static_cast<uint8_t>(line.tab), 0, 0, 0};
+      this->tree_nodes_[this->tree_node_count_++] =
+          TreeNode{nullptr, line.at, static_cast<uint8_t>(line.tab), 0, 0, 0, 0};
     at += line.len + 1;
   }
   this->tree_lines_ = this->tree_node_count_;
@@ -8496,6 +8581,7 @@ void PackageManager::tree_read_() {
     TreeNode &node = this->tree_nodes_[node_index++];
     node.first = edge;
     node.soft = UINT16_MAX;
+    node.after = UINT16_MAX;
     const char *deps = text + line.at + line.tab + 1;
     const uint32_t deps_len = line.tab < line.len ? line.len - line.tab - 1 : 0;
     uint32_t start = 0;
@@ -8509,7 +8595,7 @@ void PackageManager::tree_read_() {
         if (found < 0 && this->tree_node_count_ < this->tree_node_cap_) {
           found = this->tree_node_count_;
           this->tree_nodes_[this->tree_node_count_++] = TreeNode{
-              nullptr, static_cast<uint32_t>(deps + start - text), static_cast<uint8_t>(name_len), 0, 0, 0};
+              nullptr, static_cast<uint32_t>(deps + start - text), static_cast<uint8_t>(name_len), 0, 0, 0, 0};
         }
         if (found >= 0 && edge < this->tree_edge_cap_)
           this->tree_edges_[edge++] = static_cast<uint16_t>(found) | (c == '|' ? 0 : EDGE_LAST);
@@ -8518,11 +8604,15 @@ void PackageManager::tree_read_() {
       }
       if (c == ';' && node.soft == UINT16_MAX)
         node.soft = edge;
+      else if (c == ';' && node.after == UINT16_MAX)
+        node.after = edge;
       start = i + 1;
     }
     node.end = edge;
     if (node.soft == UINT16_MAX)
       node.soft = edge;
+    if (node.after == UINT16_MAX)
+      node.after = edge;
   }
   for (size_t i = 0; i < this->package_count_; i++)
     this->tree_bind_(*this->packages_[i]);
@@ -8564,7 +8654,7 @@ void PackageManager::tree_bind_(Package &pkg) {
   const size_t selected_len = selected != nullptr ? std::strlen(selected) : 0;
   uint16_t group = node.soft;
   bool on = false;
-  for (uint16_t e = node.soft; e < node.end; e++) {
+  for (uint16_t e = node.soft; e < node.after; e++) {
     const TreeNode &dep = this->tree_nodes_[this->tree_edges_[e] & EDGE_NODE];
     if (!on && selected != nullptr) {
       on = !each_group(selected + 1, selected_len - 1, [&](const char *known, size_t known_len, bool) {
@@ -8964,6 +9054,12 @@ static bool option_allowed(const char *kind, size_t kind_len, const char *allowe
       return false;
     return true;
   }
+  PinHub *hub = nullptr;
+  int hub_pin = -1;
+  if (is("pin") && pin_hub_parse(value, &hub, &hub_pin))
+    return allowed_len > 0 && allowed[allowed_len - 1] == PIN_HUB_MARK;
+  if (is("pin") && value[0] == PIN_HUB_MARK)
+    return false;
   if (is("pin") && allowed_len == 0) {
     const char *digits = std::strncmp(value, "GPIO", 4) == 0 ? value + 4 : value;
     return *digits != '\0' && std::strspn(digits, "0123456789") == std::strlen(digits);
@@ -9702,9 +9798,19 @@ void PackageManager::dump_options(const std::string &name, JsonObject root) {
     size_t start = 0;
     for (size_t i = 0; i <= lens[3]; i++) {
       if (i == lens[3] || fields[3][i] == ',') {
-        if (i > start && (!pin_kind || (pin_bit(pin_number(fields[3] + start, i - start)) & pins_used & ~own) == 0))
+        if (i > start && !(pin_kind && fields[3][start] == PIN_HUB_MARK) &&
+            (!pin_kind || (pin_bit(pin_number(fields[3] + start, i - start)) & pins_used & ~own) == 0))
           allowed.add(std::string(fields[3] + start, i - start));
         start = i + 1;
+      }
+    }
+    if (pin_kind && lens[3] > 0 && fields[3][lens[3] - 1] == PIN_HUB_MARK) {
+      for (const PinHub *hub = pin_hub_first(); hub != nullptr; hub = hub->next) {
+        for (int pin = 0; pin < PIN_HUB_PINS_MAX; pin++) {
+          const char *user = hub->has(pin) ? hub->holder(pin) : nullptr;
+          if (hub->has(pin) && (user == nullptr || std::strcmp(user, pkg->name) == 0))
+            allowed.add(str_sprintf("%s:%d", hub->name(), pin));
+        }
       }
     }
     if (secret) {

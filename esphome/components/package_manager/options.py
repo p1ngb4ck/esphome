@@ -44,11 +44,18 @@ def _range(validator: Any) -> list[str] | None:
     return None
 
 
+def _expander_pin(value: dict) -> bool:
+    from esphome.pins import PIN_SCHEMA_REGISTRY
+
+    return any(key in value for key in PIN_SCHEMA_REGISTRY if key != CORE.target_platform)
+
+
 def _pin_numbers(node: Any, skip: set[int], found: set[int]) -> None:
     if id(node) in skip:
         return
     if isinstance(node, dict):
-        if "number" in node and isinstance(node.get("number"), int) and "mode" in node:
+        if ("number" in node and isinstance(node.get("number"), int) and "mode" in node
+                and not _expander_pin(node)):
             found.add(node["number"])
         for value in node.values():
             _pin_numbers(value, skip, found)
@@ -231,6 +238,12 @@ def _pin_number(validator: Any) -> bool:
                          pins.internal_gpio_pin_number)
 
 
+def _any_pin(validator: Any) -> bool:
+    from esphome import pins
+
+    return validator in (pins.gpio_output_pin_schema, pins.gpio_input_pin_schema)
+
+
 def _pin_schema(validator: Any) -> bool:
     from esphome import pins
 
@@ -289,7 +302,8 @@ def _walk(schema: Any, conf: dict, prefix: str, var: str | None, pin_list: list[
                                 "enum": None, "outer": outer, "parent": parent})
             elif var is not None and (_pin_schema(validator) or _pin_number(validator)):
                 options.append({"path": path, "kind": "pin", "value": "-", "allowed": _pin_choices(validator, pin_list),
-                                "var": var, "key": name, "outer": outer, "parent": parent, "enum": None})
+                                "var": var, "key": name, "outer": outer, "parent": parent, "enum": None,
+                                "any_pin": _any_pin(validator)})
             continue
         value = conf[name]
         if isinstance(value, ID):
@@ -317,10 +331,16 @@ def _walk(schema: Any, conf: dict, prefix: str, var: str | None, pin_list: list[
             continue
         if isinstance(value, dict):
             if isinstance(value.get("number"), int) and "mode" in value:
+                if _expander_pin(value):
+                    if "io_expander" in value:
+                        options.append({"path": path, "kind": "pin", "value": f"{value['io_expander']}:{value['number']}",
+                                        "allowed": [], "var": None, "key": name, "enum": None})
+                    continue
                 pin = value["id"].id if isinstance(value.get("id"), ID) else None
                 options.append({"path": path, "kind": "pin", "value": f"GPIO{value['number']}",
                                 "allowed": _pin_choices(validator, pin_list), "var": pin, "key": "pin",
-                                "output_var": output_var, "shared": bool(value.get("allow_other_uses"))})
+                                "output_var": output_var, "shared": bool(value.get("allow_other_uses")),
+                                "any_pin": _any_pin(validator)})
                 if pin is not None and isinstance(value.get("inverted"), bool):
                     options.append({"path": f"{path}.inverted", "kind": "bool",
                                     "value": "true" if value["inverted"] else "false", "allowed": ["true", "false"],

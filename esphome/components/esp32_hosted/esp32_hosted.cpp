@@ -27,6 +27,8 @@ ESPHOME_LOG_TAG(TAG, "esp32_hosted");
 static constexpr uint32_t CONNECT_TASK_STACK = 4096;
 static constexpr UBaseType_t CONNECT_TASK_PRIORITY = 23;
 static constexpr uint32_t STOCK_SDIO_FRAME = 1536;
+// esp_hosted asserts on -1, below it skips the reset
+static constexpr int RESET_NOT_WIRED = -2;
 
 Esp32Hosted *global_esp32_hosted = nullptr;
 
@@ -53,8 +55,7 @@ int Esp32Hosted::apply_sdio_() {
     config.pin_d2.pin = this->d2_pin_;
   if (this->d3_pin_ >= 0)
     config.pin_d3.pin = this->d3_pin_;
-  if (this->reset_pin_ >= 0)
-    config.pin_reset.pin = this->reset_pin_;
+  config.pin_reset.pin = this->reset_pin_ >= 0 ? this->reset_pin_ : RESET_NOT_WIRED;
   return eh_host_sdio_set_config(&config);
 }
 #endif
@@ -78,8 +79,7 @@ int Esp32Hosted::apply_spi_() {
     config.pin_handshake.pin = this->handshake_pin_;
   if (this->data_ready_pin_ >= 0)
     config.pin_data_ready.pin = this->data_ready_pin_;
-  if (this->reset_pin_ >= 0)
-    config.pin_reset.pin = this->reset_pin_;
+  config.pin_reset.pin = this->reset_pin_ >= 0 ? this->reset_pin_ : RESET_NOT_WIRED;
   return eh_host_spi_set_config(&config);
 }
 #endif
@@ -99,8 +99,7 @@ int Esp32Hosted::apply_spi_hd_() {
   config.pin_d1.pin = this->spi_hd_lines_ >= 2 ? this->d1_pin_ : -1;
   config.pin_d2.pin = this->spi_hd_lines_ == 4 ? this->d2_pin_ : -1;
   config.pin_d3.pin = this->spi_hd_lines_ == 4 ? this->d3_pin_ : -1;
-  if (this->reset_pin_ >= 0)
-    config.pin_reset.pin = this->reset_pin_;
+  config.pin_reset.pin = this->reset_pin_ >= 0 ? this->reset_pin_ : RESET_NOT_WIRED;
   return eh_host_spi_hd_set_config(&config);
 }
 #endif

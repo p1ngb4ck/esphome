@@ -264,6 +264,7 @@ def _package_entry(value):
             {
                 cv.Required(CONF_FILE): cv.file_,
                 cv.Optional(build.CONF_DEPENDS, default=[]): cv.ensure_list(_depend),
+                cv.Optional(build.CONF_AFTER, default=[]): cv.ensure_list(_build_name),
                 cv.Optional(build.CONF_FEATURES, default={}): cv.All(
                     cv.Schema({_feature_id: FEATURE_SCHEMA}), cv.Length(max=32)
                 ),
@@ -326,6 +327,12 @@ def _validate_packages(config):
                 raise cv.Invalid(
                     f"'{name}' depends on '{dep}', which is not another package",
                     path=[CONF_PACKAGES, name, build.CONF_DEPENDS],
+                )
+        for other in entry.get(build.CONF_AFTER, []):
+            if other not in config[CONF_PACKAGES] or other == name:
+                raise cv.Invalid(
+                    f"'{name}' starts after '{other}', which is not another package",
+                    path=[CONF_PACKAGES, name, build.CONF_AFTER],
                 )
         features = entry.get(build.CONF_FEATURES, {})
         for feature, conf in features.items():
@@ -1791,4 +1798,125 @@ async def option_step_next_to_code(config, action_id, template_arg, args):
         await automation.build_automation(var.get_step_trigger(), STEP_ARGS, conf)
     if conf := config.get(CONF_ON_DONE):
         await automation.build_automation(var.get_done_trigger(), [], conf)
+    return var
+
+
+CONF_BUS = "bus"
+CONF_BUSES = "buses"
+CONF_ON_EXPANDER = "on_expander"
+CONF_ON_PIN = "on_pin"
+CONF_ROW = "row"
+
+PinHubsReadAction = package_manager_ns.class_(
+    "PinHubsReadAction", automation.Action, cg.Parented.template(PackageManager)
+)
+PinHubWiringReadAction = package_manager_ns.class_(
+    "PinHubWiringReadAction", automation.Action, cg.Parented.template(PackageManager)
+)
+PinHubWiringSaveAction = package_manager_ns.class_(
+    "PinHubWiringSaveAction", automation.Action, cg.Parented.template(PackageManager)
+)
+
+PIN_HUB_BUSES_SCHEMA = PM_ACTION_SCHEMA.extend(
+    {cv.Required(CONF_BUSES): cv.Schema({cv.string_strict: cv.string_strict})}
+)
+PIN_HUB_ROW_SCHEMA = PIN_HUB_BUSES_SCHEMA.extend({cv.Required(CONF_ROW): cv.templatable(cv.int_range(min=-1))})
+
+
+async def _pin_hub_action(action_id, template_arg, config):
+    var = await _parented(action_id, template_arg, config)
+    for bus, label in config[CONF_BUSES].items():
+        cg.add(var.add_bus(bus, label))
+    return var
+
+
+@automation.register_action(
+    "package_manager.pin_hubs_read",
+    PinHubsReadAction,
+    PIN_HUB_ROW_SCHEMA.extend(
+        {
+            cv.Required(CONF_NAME): cv.templatable(cv.string),
+            cv.Required(CONF_ON_EXPANDER): automation.validate_automation(single=True),
+            cv.Required(CONF_ON_PIN): automation.validate_automation(single=True),
+            cv.Required(CONF_ON_DONE): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def pin_hubs_read_to_code(config, action_id, template_arg, args):
+    var = await _pin_hub_action(action_id, template_arg, config)
+    cg.add(var.set_row(await cg.templatable(config[CONF_ROW], args, cg.int_)))
+    cg.add(var.set_name(await cg.templatable(config[CONF_NAME], args, cg.std_string)))
+    await automation.build_automation(
+        var.get_expander_trigger(),
+        [
+            (cg.std_string, "title"),
+            (cg.std_string, "detail"),
+            (cg.bool_, "board"),
+            (cg.bool_, "editable"),
+            (cg.bool_, "chosen"),
+        ],
+        config[CONF_ON_EXPANDER],
+    )
+    await automation.build_automation(
+        var.get_pin_trigger(),
+        [(cg.int_, "pin"), (cg.std_string, "user"), (cg.bool_, "fixed")],
+        config[CONF_ON_PIN],
+    )
+    await automation.build_automation(
+        var.get_done_trigger(),
+        [(cg.int_, "count"), (cg.std_string, "name"), (cg.std_string, "title"), (cg.bool_, "board")],
+        config[CONF_ON_DONE],
+    )
+    return var
+
+
+@automation.register_action(
+    "package_manager.pin_hub_wiring_read",
+    PinHubWiringReadAction,
+    PIN_HUB_ROW_SCHEMA.extend({cv.Required(CONF_ON_READ): automation.validate_automation(single=True)}),
+    synchronous=True,
+)
+async def pin_hub_wiring_read_to_code(config, action_id, template_arg, args):
+    var = await _pin_hub_action(action_id, template_arg, config)
+    cg.add(var.set_row(await cg.templatable(config[CONF_ROW], args, cg.int_)))
+    await automation.build_automation(
+        var.get_read_trigger(),
+        [
+            (cg.std_string, "name"),
+            (cg.std_string, "title"),
+            (cg.bool_, "spi"),
+            (cg.std_string, "buses"),
+            (cg.int_, "bus"),
+            (cg.std_string, "values"),
+            (cg.int_, "value"),
+        ],
+        config[CONF_ON_READ],
+    )
+    return var
+
+
+@automation.register_action(
+    "package_manager.pin_hub_wiring_save",
+    PinHubWiringSaveAction,
+    PIN_HUB_BUSES_SCHEMA.extend(
+        {
+            cv.Required(CONF_NAME): cv.templatable(PACKAGE_NAME),
+            cv.Required(CONF_BUS): cv.templatable(cv.string),
+            cv.Required(CONF_VALUE): cv.templatable(cv.string),
+            cv.Optional(CONF_ON_SAVED): automation.validate_automation(single=True),
+            cv.Optional(CONF_ON_ERROR): automation.validate_automation(single=True),
+        }
+    ),
+    synchronous=True,
+)
+async def pin_hub_wiring_save_to_code(config, action_id, template_arg, args):
+    var = await _pin_hub_action(action_id, template_arg, config)
+    cg.add(var.set_name(await cg.templatable(config[CONF_NAME], args, cg.std_string)))
+    cg.add(var.set_bus(await cg.templatable(config[CONF_BUS], args, cg.std_string)))
+    cg.add(var.set_value(await cg.templatable(config[CONF_VALUE], args, cg.std_string)))
+    if conf := config.get(CONF_ON_SAVED):
+        await automation.build_automation(var.get_saved_trigger(), [], conf)
+    if conf := config.get(CONF_ON_ERROR):
+        await automation.build_automation(var.get_error_trigger(), [(cg.std_string, "error")], conf)
     return var

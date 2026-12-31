@@ -251,6 +251,7 @@ struct Package : StoreEntry {
   uint8_t *code;
   bool code_loading;
   bool start_failed;
+  bool code_failed;
   bool prepared;
   bool demanded;
   bool start_queued;
@@ -277,6 +278,7 @@ struct DepRef {
   bool soft;
   bool first;
   bool last;
+  bool after{false};
 };
 
 struct TreeNode {
@@ -285,6 +287,7 @@ struct TreeNode {
   uint8_t name_len;
   uint16_t first;
   uint16_t soft;
+  uint16_t after;
   uint16_t end;
 };
 
@@ -955,7 +958,8 @@ class PackageManager : public Component,
   bool uses_(const Package &user, const Package &target, uint8_t depth);
   Package *restart_target_{nullptr};
   AfterStop restart_after_{AfterStop::RESTART};
-  bool needs_name_(const Package &user, const char *name, uint8_t depth);
+  bool needs_name_(const Package &user, const char *name, uint8_t depth, bool start = false);
+  bool follows_(const Package &user, const Package &target) const;
   bool backs_store_(const char *name, uint8_t store);
   uint8_t backed_disk_(const char *name);
   void mounts_note_(storage::Storage *storage);
@@ -982,7 +986,7 @@ class PackageManager : public Component,
   void tree_bind_(Package &pkg);
   int tree_find_(const char *name, size_t len) const;
   void tree_order_();
-  template<typename F> bool each_dep_(const Package &pkg, F &&fn) const;
+  template<typename F> bool each_dep_(const Package &pkg, F &&fn, bool start = false) const;
   bool tree_dirty_{false};
   bool order_dirty_{false};
   bool in_loop_{false};

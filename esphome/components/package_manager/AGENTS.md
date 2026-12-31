@@ -173,6 +173,26 @@ start in this boot gets it back through the metadata read that runs for every in
 (`meta_fetch_`). It stays in the record while the package is stopped. An uninstall erases `.pins` and clears the
 record, so its pins are free.
 
+### Pins of an IO expander (`pin_hub.h`)
+- An expander package (`ioexp_<chip>`, component `io_expander`) registers its chip as a `PinHub` under the package's name.
+  A pin option whose schema takes any pin (`gpio_output_pin_schema`, `gpio_input_pin_schema`) then accepts
+  `ioexp_xl9535:2` beside `GPIO2`; its allowed list ends with `*` (`PIN_HUB_MARK`). `internal_*` pins stay GPIO only.
+- `HubPin` is the pin object behind such a value; `pin_claim` claims it on the hub, never as a GPIO. Two users of one
+  expander pin are refused like two users of a GPIO; the claim goes back when the claiming package stops.
+- A document that needs its board's expander names it itself: `reset_pin: {io_expander: ioexp_xl9535, number: 2}` with a
+  hard dependency on that package. It is a fixed option, held and never offered.
+- `after: [packages]` of a package entry is start order only: the package starts after those of them that are
+  installed and will start in this boot, and needs none of them. Third part of a tree line, `name<tab>hard;soft;after`. The
+  builder adds every expander to a package with an any-pin option by itself; written by hand only for others (coprocessor
+  or Ethernet reset on an expander). A corepackage waits only for expanders that are corepackages.
+- Who really has a pin of an expander counts as its user (`pin_hub_used`): the expander is not stopped under it, and a
+  restart of the expander restarts it too. A chip that failed in setup gives out no pin.
+- A settings page for several drivers needs one of them (`depends: [ui, {any: [...]}]`): only then is the driver's
+  feature "Settings page" seen as a way back (`depends_back`), else the package build loops through ui, lvgl and the
+  display back to the driver.
+- The settings page's actions `package_manager.pin_hubs_read`, `.pin_hub_wiring_read` and `.pin_hub_wiring_save`
+  (`pin_hub_automation.h`) work on any registered hub and need no display.
+
 ### Pin option setters
 - The i2s_audio pin keys `i2s_lrclk_pin`, `i2s_bclk_pin`, `i2s_mclk_pin`, `i2s_dout_pin`, `i2s_din_pin` reach
   `set_lrclk_pin` / `set_bclk_pin` / `set_mclk_pin` / `set_dout_pin` / `set_din_pin` through `SETTER_ALIASES`
