@@ -16,7 +16,9 @@ import esphome.config_validation as cv
 from esphome.const import (
     CONF_BAUD_RATE,
     CONF_CHANNEL,
+    CONF_CHECK,
     CONF_ID,
+    CONF_ON_ERROR,
     CONF_PATH,
     CONF_PIN,
     CONF_PORT,
@@ -42,10 +44,8 @@ CONF_ON_PROGRESS = "on_progress"
 CONF_RELEASES = "releases"
 CONF_PACKAGE_MANAGER_ID = "package_manager_id"
 CONF_KIND = "kind"
-CONF_CHECK = "check"
 CONF_AUTOMATIC = "automatic"
 CONF_ON_READ = "on_read"
-CONF_ON_ERROR = "on_error"
 CONF_ON_CHANGE = "on_change"
 
 KEY_COMMAND_TARGETS = "esp32_hosted_update_command_targets"
