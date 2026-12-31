@@ -10,7 +10,7 @@
 #include <soc/cache_reg.h>
 #include <soc/soc.h>
 
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 3, 0)
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
 #if __has_include(<soc/hp_sys_clkrst_reg.h>)
 #include <soc/hp_sys_clkrst_reg.h>
 #endif

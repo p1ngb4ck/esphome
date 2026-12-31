@@ -61,10 +61,15 @@ StorageError fresult_to_storage_error(FRESULT res, bool for_rmdir, bool writing)
   }
 }
 
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+// Largest PSRAM cache line, as for the SDMMC bounce buffer
+static constexpr size_t FIL_BUF_ALIGN = 128;
+#endif
+
 // Newer ESP-IDF FatFs leaves FIL::buf to the caller; older ones own it.
 static FRESULT fatfs_open(FIL *fp, const TCHAR *path, BYTE mode) {
 #if !FF_FS_TINY && FF_USE_DYN_BUFFER
-  fp->buf = static_cast<BYTE *>(heap_caps_malloc(FF_MAX_SS, MALLOC_CAP_SPIRAM));
+  fp->buf = static_cast<BYTE *>(heap_caps_aligned_alloc(FIL_BUF_ALIGN, FF_MAX_SS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (fp->buf == nullptr)
     return FR_NOT_ENOUGH_CORE;
   const FRESULT res = f_open(fp, path, mode);
