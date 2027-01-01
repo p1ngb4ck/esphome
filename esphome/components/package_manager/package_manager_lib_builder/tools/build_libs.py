@@ -2578,10 +2578,13 @@ def write_start_tree(out_dir: Path, items: list) -> None:
     for name in packages:
         if group[name] == last:
             group[name] = START_GROUPS.index("service")
+    must = {name: {alt for text in hard[name] for alt in text.split("|") if alt != name} for name in packages}
     order = []
     left = set(packages)
     while left:
-        ready = [name for name in left if all(dep not in left for dep in deps[name])] or sorted(left)
+        # In a loop the optional dependencies give way first, the hard ones never
+        ready = next(filter(None, ([name for name in left if left.isdisjoint(waits(name))] for waits in (
+            lambda n: deps[n], lambda n: must[n].union(after[n]), lambda n: must[n]))), sorted(left))
         name = min(ready, key=lambda n: (group[n], -len(users[n]), n))
         order.append(name)
         left.discard(name)

@@ -274,7 +274,9 @@ record, so its pins are free.
 - `after: [packages]` of a package entry is start order only: the package starts after those of them that are
   installed and will start in this boot, and needs none of them. Third part of a tree line, `name<tab>hard;soft;after`. The
   builder adds every expander to a package with an any-pin option by itself; written by hand only for others (coprocessor
-  or Ethernet reset on an expander). A corepackage waits only for expanders that are corepackages.
+  or Ethernet reset on an expander). A corepackage waits only for expanders that are corepackages. `after` and optional
+  dependencies can form a loop (lvgl, expander, its settings page, ui, lvgl): in the tree's line order the optional ones give
+  way first, then `after`, a hard dependency never (`write_start_tree`).
 - Who really has a pin of an expander counts as its user (`pin_hub_used`): the expander is not stopped under it, and a
   restart of the expander restarts it too. A chip that failed in setup gives out no pin.
 - A settings page for several drivers needs one of them (`depends: [ui, {any: [...]}]`): only then is the driver's
