@@ -8,7 +8,14 @@ from esphome.const import CONF_ID, CONF_PASSWORD, CONF_PORT, CONF_PROTOCOL
 CODEOWNERS = ["@p1ngb4ck"]
 DEPENDENCIES = ["remote_desktop"]
 
+CONF_ON_CHANGE = "on_change"
+CONF_RELAY = "relay"
 CONF_REMOTE_DESKTOP_ID = "remote_desktop_id"
+
+
+def AUTO_LOAD(config=None) -> list[str]:
+    return ["json", "relay_link"] if config and config.get(CONF_RELAY) else []
+
 
 browser_ns = cg.esphome_ns.namespace("browser")
 Browser = browser_ns.class_("Browser", cg.Component)
@@ -26,6 +33,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_PASSWORD, default=""): cv.sensitive(
             cv.All(cv.string, cv.Length(max=63))
         ),
+        cv.Optional(CONF_RELAY, default=False): cv.boolean,
+        cv.Optional(CONF_ON_CHANGE): automation.validate_automation(single=True),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -46,6 +55,10 @@ async def to_code(config):
     cg.add(var.set_host(config[CONF_HOST]))
     cg.add(var.set_port(config[CONF_PORT]))
     cg.add(var.set_password(config[CONF_PASSWORD]))
+    if config[CONF_RELAY]:
+        cg.add_define("USE_BROWSER_RELAY")
+    if conf := config.get(CONF_ON_CHANGE):
+        await automation.build_automation(var.get_change_trigger(), [], conf)
 
 
 BROWSER_ACTION_SCHEMA = automation.maybe_simple_id({cv.GenerateID(): cv.use_id(Browser)})

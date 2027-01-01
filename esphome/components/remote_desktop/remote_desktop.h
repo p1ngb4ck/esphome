@@ -77,6 +77,9 @@ class RemoteDesktop : public Component {
   bool is_connecting() const { return this->state_.load() == STATE_STARTING; }
   bool failed() const { return this->failed_.load(); }
   uint32_t session() const { return this->session_; }
+  bool page_size(uint32_t *width, uint32_t *height) const {
+    return this->output_ != nullptr && this->output_->page_size(width, height, this);
+  }
 
   void set_allowed_protocols(const uint8_t *mask) { this->allowed_ = mask; }
   void set_connections(uint8_t count) { this->saved_count_ = count; }
