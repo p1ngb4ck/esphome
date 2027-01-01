@@ -63,9 +63,11 @@ No option was removed. What behaves differently when you update:
   of the automation runs when they are done.
 - The `esp32_hosted` update loads and checks all files before WiFi stops.
 - A paused audio or video file on a storage is closed and goes on at the exact position.
+- `stream_receiver` in full screen shows whole pictures straight from the JPEG decoder; LVGL is paused meanwhile.
 
 New: 13 MIPI DSI display models, the `hi8561` touch driver, the `i2c_device` output, IO expanders as pin sources for
-packages, `esp32_hosted` updates with a choice of stock or Bluetooth offload firmware, and a firmware that updates itself.
+packages, `esp32_hosted` updates with a choice of stock or Bluetooth offload firmware, a firmware that updates itself, and
+the `browser` on the Media Relay's host (`relay: true`).
 All of this is checked by configuration runs and reviews; not every change has been tried on a device yet.
 
 ## Topics
