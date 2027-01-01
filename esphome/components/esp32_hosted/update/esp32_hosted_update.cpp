@@ -1974,11 +1974,13 @@ void Esp32HostedUpdate::update_resume_(bool ok) {
     this->staged_next_();
     return;
   }
-  if (this->stops_everything_()) {
+  // Wi-Fi is still paused, only a restart starts it again
+  const bool wifi_lost = this->wifi_after_flash_ && !back && this->relinked_;
+  if (this->stops_everything_() && !wifi_lost) {
     this->leave_safe_();
     return;
   }
-  if (returned || (!ok && !this->relinked_))
+  if (!wifi_lost && (returned || (!ok && !this->relinked_)))
     return;
 
   // Give the state publish time to reach the API clients, then restart the host
