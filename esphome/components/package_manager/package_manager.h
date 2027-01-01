@@ -2212,8 +2212,8 @@ template<typename... Ts> class OptionRowsAction : public Action<Ts...>, public P
           choices += (i++ == 0 ? "" : "\n") + item;
         }
         // The list can lack the GPIO in use
-        if (type == "pin" && !found && i > 0 && !value.empty() && value != "?")
-          choices = value + "\n" + choices;
+        if (type == "pin" && !found && !value.empty() && value != "?")
+          choices = value + (i == 0 ? "" : "\n") + choices;
       }
       this->rows_[at]->trigger(index, kind, title, title == "Enabled", path.substr(start), editable,
                                option_pretty(block), block_new, value, text,
