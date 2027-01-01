@@ -205,12 +205,15 @@ class HostedCommands final : public CommandProvider {
           break;
         }
         const update::UpdateInfo &info = this->target_->update_info;
+        // The minimal firmware can carry the same version text as the main one
+        const bool minimal =
+            global_esp32_hosted != nullptr && global_esp32_hosted->get_firmware() == CoprocessorFirmware::MINIMAL;
         char answer[192];
         const int written = snprintf(answer, sizeof(answer),
                                      "{\"installing\":%s,\"progress\":%.0f,\"current\":\"%s\",\"latest\":\"%s\"}",
                                      this->target_->state == update::UPDATE_STATE_INSTALLING ? "true" : "false",
-                                     info.has_progress ? info.progress : 0.0f, info.current_version.c_str(),
-                                     info.latest_version.c_str());
+                                     info.has_progress ? info.progress : 0.0f,
+                                     minimal ? "" : info.current_version.c_str(), info.latest_version.c_str());
         if (written <= 0 || static_cast<size_t>(written) >= sizeof(answer)) {
           error = "answer too long";
           break;
