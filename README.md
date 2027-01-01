@@ -49,6 +49,25 @@ them into a stock ESPHome. Use an ESPHome version close to the `dev` the topic r
 Each topic's README starts with the most important steps; its `CONFIGURATION.md` lists every option of every
 component with examples for each variant.
 
+## What changed on 2027-01-01
+
+No option was removed. What behaves differently when you update:
+
+- A build that writes its own firmware (`update: platform: package_manager` with the
+  [options it needs](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md#update-of-the-firmware))
+  takes an update file over OTA, from the web page and from a storage; a plain app image is refused there. Every other
+  build takes images as before.
+- The echo cancellation of `resampler` runs in the mode `fd_low_cost` unless the configuration names one, and every mode
+  but `voip_*` takes a `filter_length` of 2, 4 or 8 only.
+- `preferences.export`, `preferences.import` and `store_yaml.export_to_storage` work in the background: the next action
+  of the automation runs when they are done.
+- The `esp32_hosted` update loads and checks all files before WiFi stops.
+- A paused audio or video file on a storage is closed and goes on at the exact position.
+
+New: 13 MIPI DSI display models, the `hi8561` touch driver, the `i2c_device` output, IO expanders as pin sources for
+packages, `esp32_hosted` updates with a choice of stock or Bluetooth offload firmware, and a firmware that updates itself.
+All of this is checked by configuration runs and reviews; not every change has been tried on a device yet.
+
 ## Topics
 
 | Topic | What | Docs |

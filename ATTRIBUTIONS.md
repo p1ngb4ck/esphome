@@ -56,7 +56,12 @@ The cores in `esphome/components/emulator/emu` keep their own licence files; tha
   widget (MIT) of the web server's advanced file browser.
 - [Zstandard](https://github.com/facebook/zstd) (Meta Platforms, BSD) - the decoder `store_yaml` uses.
 - [Espressif](https://github.com/espressif) - ESP-IDF, the OV02C10 driver and esp_ipa of esp-video-components
-  (Apache-2.0), esp-sr's echo cancellation, esp_h264, esp_new_jpeg and ESP-Hosted.
+  (Apache-2.0), the EK79007 values of esp-iot-solution (Apache-2.0), esp-sr's echo cancellation, esp_h264, esp_new_jpeg and ESP-Hosted.
+- Yasir K. Qureshi ([embenix](https://github.com/embenix)) and the contributors of
+  [ESP32-P4-DSI-Support-Hub](https://github.com/embenix/ESP32-P4-DSI-Support-Hub) (MIT) - timings and init sequences of six
+  `mipi_dsi` displays ([credits](esphome/components/mipi_dsi/models/CREDITS.md)).
+- [LilyGO](https://github.com/Xinyuan-LilyGO) - LilyGoLib (Apache-2.0), the values of the T-Display-P4 TFT in `mipi_dsi`
+  and the register protocol of the `hi8561` touch driver.
 - Silead - the GSL3680 firmware and driver notice, kept in `gsl3680`'s files (GPL).
 - [usb_modeswitch](https://www.draisberghof.de/usb_modeswitch/) (Josua Dietze) and BlueZ's `hid2hci` - the mode
   switch methods of `usb_host`'s `mode_switch` follow them.
