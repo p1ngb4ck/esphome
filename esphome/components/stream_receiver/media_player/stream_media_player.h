@@ -71,6 +71,7 @@ class StreamMediaPlayer : public Component, public media_player::MediaPlayer {
   bool shows_page_stream_fullscreen() const {
     return this->connected_.load() && !this->avi_streaming_.load() && !this->in_canvas();
   }
+  void set_lvgl(lvgl::LvglComponent *lvgl) { this->lvgl_ = lvgl; }
 
   media_player::MediaPlayerTraits get_traits() override;
 
@@ -117,6 +118,34 @@ class StreamMediaPlayer : public Component, public media_player::MediaPlayer {
   bool holds_() const {
     return this->canvas_ != nullptr && this->output_ != nullptr && this->output_->held(this) == this->canvas_;
   }
+  enum Direct : uint8_t { DIRECT_OFF, DIRECT_ASKED, DIRECT_ON };
+  bool direct_possible_() const;
+  bool direct_picture_(const Frame &frame);
+  void direct_start_();
+  void direct_end_();
+  bool shown_() const { return this->direct_.load() == DIRECT_ON || this->holds_(); }
+  static constexpr uint8_t INPUT_MAX = 13;
+  static constexpr uint8_t INPUT_QUEUE = 32;
+  struct Input {
+    uint8_t length;
+    uint8_t data[INPUT_MAX];
+  };
+  bool post_input_(const uint8_t *message, uint8_t length);
+  void stats_step_(int client);
+  uint32_t stats_due_ms_() const;
+#ifdef USE_LVGL_HID
+  class InputTaker : public lvgl::LvglComponent::PausedInput {
+   public:
+    explicit InputTaker(StreamMediaPlayer *parent) : parent_(parent) {}
+    bool paused_key(uint16_t page, uint16_t usage, uint8_t mods, bool pressed, int action, uint32_t codepoint,
+                    bool level3, uint32_t source) override;
+    bool paused_text(uint32_t codepoint) override;
+    bool paused_pointer(int16_t dx, int16_t dy, int16_t wheel, uint8_t buttons) override;
+
+   protected:
+    StreamMediaPlayer *parent_;
+  };
+#endif
 #ifdef USE_SPEAKER
   void play_sound_(const uint8_t *data, size_t len);
   void emit_sound_(const uint8_t *src, size_t frames);
@@ -193,6 +222,33 @@ class StreamMediaPlayer : public Component, public media_player::MediaPlayer {
   Touch touch_slots_[8]{};
   Touch last_touch_{};
   bool last_touch_valid_{false};
+#endif
+  lvgl::LvglComponent *lvgl_{nullptr};
+  std::atomic<uint8_t> direct_{DIRECT_OFF};
+  std::atomic<bool> rects_{false};
+  std::atomic<bool> resend_{false};
+  std::atomic<bool> missed_{false};
+  jpeg_decoder_handle_t decoder_{nullptr};
+  display::ScanoutJpeg scanout_;
+  QueueHandle_t input_q_{nullptr};
+  StaticQueue_t input_store_{};
+  uint8_t *input_slots_{nullptr};
+  std::atomic<bool> input_wanted_{false};
+  struct Stats {
+    std::atomic<uint32_t> bytes{0};
+    std::atomic<uint32_t> rects{0};
+    std::atomic<uint32_t> skipped{0};
+    std::atomic<uint32_t> wait_us{0};
+    std::atomic<uint32_t> drawn{0};
+    std::atomic<uint32_t> draw_us{0};
+    std::atomic<uint32_t> sound_bytes{0};
+  } stats_;
+  bool stats_wanted_{false};
+  bool stats_running_{false};
+  uint32_t stats_at_{0};
+#ifdef USE_LVGL_HID
+  InputTaker input_taker_{this};
+  lvgl::LvglComponent::PausedInput *previous_input_{nullptr};
 #endif
 };
 

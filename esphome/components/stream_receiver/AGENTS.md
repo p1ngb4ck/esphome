@@ -26,7 +26,7 @@ an `avi` player.
 - `stream_format()` (the size and rotation of a stream request) gives in full screen the display's native size with the
   height rounded down to whole 16 rows: the JPEG decoder writes whole blocks into the frame buffer. The relay encodes
   the whole picture to that size; the video output centres it, the rows left over stay black. The canvas size and
-  the page size ('V') are not rounded.
+  the size of the page mode ('V') are not rounded.
 - No software rotation (LVGL rotation 0 or the display's hardware rotation): a picture that fits the screen fits the
   canvas as it is; the pixel rate limit applies only to LVGL's software rotation.
 - The channel list is the relay link's (`relay_link.channels.*` actions), not this component's.

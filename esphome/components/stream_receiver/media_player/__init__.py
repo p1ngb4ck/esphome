@@ -127,6 +127,7 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_max_frame_size(config[CONF_MAX_FRAME_SIZE]))
     cg.add(var.set_codecs(config[CONF_CODECS]))
     await video_output_to_code(var, config)
+    cg.add(var.set_lvgl(await cg.get_variable(config[CONF_LVGL_ID])))
     if config[CONF_RESAMPLERS]:
         cg.add_define("USE_STREAM_RESAMPLER")
     if config[CONF_AVI]:

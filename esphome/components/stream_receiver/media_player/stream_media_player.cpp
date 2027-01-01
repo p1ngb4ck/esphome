@@ -6,6 +6,9 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
+#ifdef USE_LVGL_HID
+#include "esphome/components/lvgl/key_bindings.h"
+#endif
 #ifdef USE_STREAM_RESAMPLER
 #include "esphome/components/resampler/speaker/resampler_speaker.h"
 #endif
@@ -24,6 +27,7 @@
 #endif
 
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_vfs_eventfd.h"
 
 #include <lwip/sockets.h>
@@ -33,6 +37,7 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cstring>
+#include <iterator>
 
 namespace esphome::stream_receiver {
 
@@ -40,7 +45,12 @@ static const char *const TAG = "stream_receiver";
 
 static constexpr uint8_t UDISP_TYPE_JPG = 3;
 static constexpr uint8_t UDISP_TYPE_PCM = 0x10;
+static constexpr uint8_t UDISP_TYPE_STATS = 0x20;
+static constexpr uint8_t UDISP_TYPE_INPUT = 0x21;
 static constexpr uint8_t UDISP_TYPE_ECHO = 0x22;
+static constexpr uint32_t STATS_MS = 1000;
+static constexpr uint32_t DIRECT_WAIT_MS = 250;
+static constexpr uint8_t DIRECT_TRIES = 3;
 static constexpr uint32_t ECHO_PENDING = 1u << 16;
 static constexpr uint32_t SOUND_DEFAULT_RATE = 48000;
 static constexpr uint32_t SOUND_BLOCK_MS = 10;
@@ -98,6 +108,9 @@ void StreamMediaPlayer::setup() {
     });
   }
 #endif
+  this->input_slots_ = psram_piece(INPUT_QUEUE * sizeof(Input));
+  if (this->input_slots_ != nullptr)
+    this->input_q_ = xQueueCreateStatic(INPUT_QUEUE, sizeof(Input), this->input_slots_, &this->input_store_);
   if (xTaskCreatePinnedToCoreWithCaps(&StreamMediaPlayer::draw_entry_, "stream_draw", 4096, this, 2, &this->draw_task_,
                                       0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS ||
       xTaskCreatePinnedToCoreWithCaps(&StreamMediaPlayer::net_entry_, "stream_net", 4096, this, 4, &this->net_task_,
@@ -155,10 +168,13 @@ void StreamMediaPlayer::loop() {
   const bool closing = this->close_page_.load() || this->reopen_.load();
   if (closing && !this->draw_busy_.load() && uxQueueMessagesWaiting(this->filled_q_) == 0) {
     this->close_page_.store(false);
+    this->direct_end_();
     if (this->holds_())
       this->canvas_->close();
     this->reopen_.store(false);
   }
+  if (this->direct_.load() == DIRECT_ASKED && this->connected_.load() && !this->reopen_.load())
+    this->direct_start_();
   if (this->state_changed_.exchange(false)) {
     bool playing = this->connected_.load();
 #ifdef USE_STREAM_AVI
@@ -167,7 +183,7 @@ void StreamMediaPlayer::loop() {
     this->state = playing ? media_player::MEDIA_PLAYER_STATE_PLAYING : media_player::MEDIA_PLAYER_STATE_IDLE;
     this->publish_state();
   }
-  const bool held = this->holds_();
+  const bool held = this->shown_();
   if (!this->connected_.load() && !this->close_page_.load() && !held)
     this->disable_loop();
 }
@@ -204,6 +220,7 @@ bool StreamMediaPlayer::teardown() {
     vTaskDeleteWithCaps(this->draw_task_);
     this->draw_task_ = nullptr;
   }
+  this->direct_end_();
   if (this->holds_()) {
     this->canvas_->close();
     if (this->holds_())
@@ -215,6 +232,12 @@ bool StreamMediaPlayer::teardown() {
     this->touch_q_ = nullptr;
   }
 #endif
+  if (this->input_q_ != nullptr) {
+    vQueueDelete(this->input_q_);
+    this->input_q_ = nullptr;
+  }
+  heap_caps_free(this->input_slots_);
+  this->input_slots_ = nullptr;
   if (this->empty_q_ != nullptr) {
     vQueueDelete(this->empty_q_);
     this->empty_q_ = nullptr;
@@ -327,7 +350,81 @@ bool StreamMediaPlayer::page_target_(uint32_t *width, uint32_t *height) const {
     *height = size >> 16;
     return size != 0;
   }
-  return this->output_ != nullptr && this->output_->native_size(width, height);
+  if (this->output_ == nullptr || !this->output_->native_size(width, height))
+    return false;
+  if (this->direct_possible_())
+    *height &= ~(JPEG_BLOCK_ROWS - 1);
+  return true;
+}
+
+bool StreamMediaPlayer::direct_possible_() const {
+  display::Display *display = this->output_ != nullptr ? this->output_->display() : nullptr;
+  void *fbs[2]{};
+  display::ColorBitness bitness{};
+  return display != nullptr && this->lvgl_ != nullptr && !this->in_canvas() && !this->rects_.load() &&
+         display->get_scanout_buffers(fbs, 2, &bitness) == 2;
+}
+
+void StreamMediaPlayer::direct_start_() {
+  if (this->lvgl_->is_paused() || !this->output_->page_allowed())
+    return;
+  jpeg_decode_engine_cfg_t eng{};
+  eng.timeout_ms = 200;
+  if (this->decoder_ == nullptr && jpeg_new_decoder_engine(&eng, &this->decoder_) != ESP_OK) {
+    this->decoder_ = nullptr;
+    ESP_LOGE(TAG, "No JPEG decoder");
+    this->direct_.store(DIRECT_OFF);
+    this->rects_.store(true);
+    this->resend_.store(true);
+    this->wake_();
+    return;
+  }
+  this->scanout_.reset();
+  this->lvgl_->set_paused(true, false);
+#ifdef USE_LVGL_HID
+  this->previous_input_ = this->lvgl_->get_paused_input();
+  this->lvgl_->set_paused_input(&this->input_taker_);
+#endif
+  this->direct_.store(DIRECT_ON);
+  (this->missed_.exchange(false) ? this->resend_ : this->status_pending_).store(true);
+  this->wake_();
+  xTaskNotifyGive(this->draw_task_);
+}
+
+void StreamMediaPlayer::direct_end_() {
+  const bool on = this->direct_.exchange(DIRECT_OFF) == DIRECT_ON;
+  if (this->decoder_ != nullptr && !this->draw_busy_.load()) {
+    jpeg_del_decoder_engine(this->decoder_);
+    this->decoder_ = nullptr;
+  }
+  if (!on)
+    return;
+#ifdef USE_LVGL_HID
+  if (this->lvgl_->get_paused_input() == &this->input_taker_)
+    this->lvgl_->set_paused_input(this->previous_input_);
+  this->previous_input_ = nullptr;
+#endif
+  (this->connected_.load() ? this->resend_ : this->status_pending_).store(true);
+  this->wake_();
+  this->lvgl_->set_paused(false, false);
+}
+
+bool StreamMediaPlayer::direct_picture_(const Frame &frame) {
+  if (this->direct_.load() != DIRECT_ON) {
+    ulTaskNotifyTake(pdTRUE, 0);
+    this->direct_.store(DIRECT_ASKED);
+    this->enable_loop_soon_any_context();
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(DIRECT_WAIT_MS));
+    if (this->direct_.load() != DIRECT_ON) {
+      this->missed_.store(true);
+      return false;
+    }
+  }
+  for (uint8_t i = 0; i != DIRECT_TRIES; i++) {
+    if (this->scanout_.present(this->output_->display(), this->decoder_, frame.data, frame.received, DIRECT_WAIT_MS))
+      return true;
+  }
+  return false;
 }
 
 bool StreamMediaPlayer::stream_format(uint32_t *width, uint32_t *height, uint8_t *turns) const {
@@ -520,6 +617,14 @@ void StreamMediaPlayer::serve_(int client) {
   this->echo_.store(0);
   this->seek_pending_.store(false);
   this->replay_asked_ = false;
+  this->rects_.store(false);
+  this->resend_.store(false);
+  this->missed_.store(false);
+  this->input_wanted_.store(false);
+  if (this->input_q_ != nullptr)
+    xQueueReset(this->input_q_);
+  this->stats_wanted_ = false;
+  this->stats_running_ = false;
   uint32_t width = 0;
   uint32_t height = 0;
   const bool target = this->page_target_(&width, &height);
@@ -580,7 +685,7 @@ void StreamMediaPlayer::serve_(int client) {
     uint32_t due = RECV_TIMEOUT_MS - std::min<uint32_t>(now - last_recv, RECV_TIMEOUT_MS);
     if (wifi_held)
       due = std::min<uint32_t>(due, ROAM_QUIET_MS - std::min<uint32_t>(now - last_stream, ROAM_QUIET_MS));
-    return due + 1;
+    return std::min(due, this->stats_due_ms_()) + 1;
   };
   while (!this->drop_.load() && !superseded) {
 #ifdef USE_STREAM_AVI
@@ -674,6 +779,7 @@ void StreamMediaPlayer::serve_(int client) {
       break;
     }
     last_recv = millis();
+    this->stats_.bytes.fetch_add(static_cast<uint32_t>(received));
     if (received > HEARTBEAT_BYTES) {
       last_stream = last_recv;
       this->hold_wifi_(wifi_held, true);
@@ -721,6 +827,7 @@ void StreamMediaPlayer::feed_(const uint8_t *data, size_t len) {
     if (this->sound_left_ > 0) {
       const size_t take = std::min<size_t>(this->sound_left_, len);
       this->play_sound_(data, take);
+      this->stats_.sound_bytes.fetch_add(static_cast<uint32_t>(take));
       this->sound_left_ -= take;
       data += take;
       len -= take;
@@ -736,6 +843,7 @@ void StreamMediaPlayer::feed_(const uint8_t *data, size_t len) {
       len -= take;
       if (frame->received == frame->total) {
         xQueueSend(this->filled_q_, &frame, portMAX_DELAY);
+        this->stats_.rects.fetch_add(1);
         this->current_ = nullptr;
       }
       continue;
@@ -766,6 +874,10 @@ void StreamMediaPlayer::feed_(const uint8_t *data, size_t len) {
       this->echo_.store(ECHO_PENDING | x);
       this->wake_();
     }
+    if (type == UDISP_TYPE_STATS)
+      this->stats_wanted_ = x != 0;
+    if (type == UDISP_TYPE_INPUT)
+      this->input_wanted_.store(x != 0);
     if (type != UDISP_TYPE_JPG) {
       this->skip_ = total;
       continue;
@@ -780,6 +892,7 @@ void StreamMediaPlayer::feed_(const uint8_t *data, size_t len) {
                  "%zu bytes",
                  w, h, x, y, total, this->page_w_, this->page_h_, this->max_frame_bytes_);
       }
+      this->stats_.skipped.fetch_add(1);
       this->skip_ = total;
       continue;
     }
@@ -798,9 +911,13 @@ void StreamMediaPlayer::feed_(const uint8_t *data, size_t len) {
         }
       }
     }
-    if (!got)
-      got = xQueueReceive(this->empty_q_, &frame, pdMS_TO_TICKS(FRAME_WAIT_MS)) == pdTRUE;
     if (!got) {
+      const int64_t waits = esp_timer_get_time();
+      got = xQueueReceive(this->empty_q_, &frame, pdMS_TO_TICKS(FRAME_WAIT_MS)) == pdTRUE;
+      this->stats_.wait_us.fetch_add(static_cast<uint32_t>(esp_timer_get_time() - waits));
+    }
+    if (!got) {
+      this->stats_.skipped.fetch_add(1);
       this->skip_ = total;
       continue;
     }
@@ -815,6 +932,13 @@ void StreamMediaPlayer::feed_(const uint8_t *data, size_t len) {
 }
 
 void StreamMediaPlayer::send_pending_(int client) {
+  this->stats_step_(client);
+  if (this->input_q_ != nullptr) {
+    Input input;
+    while (xQueuePeek(this->input_q_, &input, 0) == pdTRUE &&
+           ::send(client, input.data, input.length, MSG_DONTWAIT) == static_cast<int>(input.length))
+      xQueueReceive(this->input_q_, &input, 0);
+  }
   const uint32_t echo = this->echo_.exchange(0);
   if ((echo & ECHO_PENDING) != 0) {
     const uint8_t message[3] = {'R', static_cast<uint8_t>(echo & 0xFF), static_cast<uint8_t>((echo >> 8) & 0xFF)};
@@ -886,8 +1010,14 @@ void StreamMediaPlayer::send_pending_(int client) {
       this->sound_pending_.store(true);
   }
 #endif
+  // Hidden and shown again: the sender starts with a whole picture.
+  if (this->resend_.exchange(false)) {
+    const uint8_t message[] = {'S', 0, 'S', 1};
+    if (::send(client, message, sizeof(message), MSG_DONTWAIT) != static_cast<int>(sizeof(message)))
+      this->resend_.store(true);
+  }
   if (this->status_pending_.exchange(false)) {
-    const bool shown = this->holds_();
+    const bool shown = this->shown_();
     const uint8_t message[2] = {'S', static_cast<uint8_t>(shown ? 1 : 0)};
     if (::send(client, message, sizeof(message), MSG_DONTWAIT) != static_cast<int>(sizeof(message)))
       this->status_pending_.store(true);
@@ -915,6 +1045,98 @@ void StreamMediaPlayer::send_pending_(int client) {
 #endif
 }
 
+uint32_t StreamMediaPlayer::stats_due_ms_() const {
+  if (!this->stats_running_)
+    return UINT32_MAX - 1;
+  const uint32_t elapsed = millis() - this->stats_at_;
+  return elapsed >= STATS_MS ? 0 : STATS_MS - elapsed;
+}
+
+void StreamMediaPlayer::stats_step_(int client) {
+  std::atomic<uint32_t> *const counters[] = {&this->stats_.bytes,   &this->stats_.rects, &this->stats_.skipped,
+                                             &this->stats_.wait_us, &this->stats_.drawn, &this->stats_.draw_us,
+                                             &this->stats_.sound_bytes};
+  const uint32_t now = millis();
+  if (this->stats_wanted_ != this->stats_running_) {
+    this->stats_running_ = this->stats_wanted_;
+    this->stats_at_ = now;
+    for (auto *counter : counters)
+      counter->store(0);
+    return;
+  }
+  if (!this->stats_running_ || now - this->stats_at_ < STATS_MS)
+    return;
+  constexpr size_t count = 1 + std::size(counters);
+  uint8_t message[2 + count * 4];
+  size_t at = 0;
+  auto put = [&](uint32_t value) {
+    for (int shift = 0; shift < 32; shift += 8)
+      message[at++] = static_cast<uint8_t>(value >> shift);
+  };
+  message[at++] = 'M';
+  message[at++] = static_cast<uint8_t>(count);
+  put(now - this->stats_at_);
+  for (auto *counter : counters) {
+    const uint32_t value = counter->exchange(0);
+    put(counter == &this->stats_.wait_us || counter == &this->stats_.draw_us ? value / 1000 : value);
+  }
+  this->stats_at_ = now;
+  ::send(client, message, at, MSG_DONTWAIT);
+}
+
+bool StreamMediaPlayer::post_input_(const uint8_t *message, uint8_t length) {
+  if (this->input_q_ == nullptr || !this->input_wanted_.load() || this->direct_.load() != DIRECT_ON)
+    return false;
+  Input input{};
+  input.length = length;
+  std::memcpy(input.data, message, length);
+  if (xQueueSend(this->input_q_, &input, 0) != pdTRUE) {
+    Input oldest;
+    xQueueReceive(this->input_q_, &oldest, 0);
+    xQueueSend(this->input_q_, &input, 0);
+  }
+  this->wake_();
+  return true;
+}
+
+#ifdef USE_LVGL_HID
+bool StreamMediaPlayer::InputTaker::paused_key(uint16_t page, uint16_t usage, uint8_t mods, bool pressed, int action,
+                                               uint32_t codepoint, bool level3, uint32_t source) {
+  const auto kind = static_cast<uint8_t>(action < 0 ? 0xFF : action < lvgl::KeyBindings::BUILTIN_COUNT ? action : 0xFE);
+  const uint8_t message[INPUT_MAX] = {'K',
+                                      kind,
+                                      static_cast<uint8_t>(page),
+                                      static_cast<uint8_t>(page >> 8),
+                                      static_cast<uint8_t>(usage),
+                                      static_cast<uint8_t>(usage >> 8),
+                                      mods,
+                                      static_cast<uint8_t>(pressed ? 1 : 0),
+                                      static_cast<uint8_t>(codepoint),
+                                      static_cast<uint8_t>(codepoint >> 8),
+                                      static_cast<uint8_t>(codepoint >> 16),
+                                      static_cast<uint8_t>(codepoint >> 24),
+                                      static_cast<uint8_t>(level3 ? 1 : 0)};
+  return this->parent_->post_input_(message, sizeof(message));
+}
+
+bool StreamMediaPlayer::InputTaker::paused_text(uint32_t codepoint) {
+  const uint8_t message[] = {'X', static_cast<uint8_t>(codepoint), static_cast<uint8_t>(codepoint >> 8),
+                             static_cast<uint8_t>(codepoint >> 16), static_cast<uint8_t>(codepoint >> 24)};
+  return this->parent_->post_input_(message, sizeof(message));
+}
+
+bool StreamMediaPlayer::InputTaker::paused_pointer(int16_t dx, int16_t dy, int16_t wheel, uint8_t buttons) {
+  const uint8_t message[] = {'P',
+                             static_cast<uint8_t>(dx),
+                             static_cast<uint8_t>(dx >> 8),
+                             static_cast<uint8_t>(dy),
+                             static_cast<uint8_t>(dy >> 8),
+                             static_cast<uint8_t>(std::clamp<int16_t>(wheel, -127, 127)),
+                             buttons};
+  return this->parent_->post_input_(message, sizeof(message));
+}
+#endif
+
 void StreamMediaPlayer::draw_entry_(void *arg) { static_cast<StreamMediaPlayer *>(arg)->draw_loop_(); }
 
 void StreamMediaPlayer::draw_loop_() {
@@ -933,7 +1155,17 @@ void StreamMediaPlayer::draw_loop_() {
       this->enable_loop_soon_any_context();
       continue;
     }
-    if (this->connected_.load() && this->output_ != nullptr && !this->holds_()) {
+    const int64_t started = esp_timer_get_time();
+    const bool whole = frame->x == 0 && frame->y == 0 && frame->w == this->page_w_ && frame->h == this->page_h_;
+    bool drawn = false;
+    if (whole && this->connected_.load() && !this->holds_() && this->direct_possible_()) {
+      drawn = this->direct_picture_(*frame);
+    } else if (this->direct_.load() != DIRECT_OFF) {
+      if (!whole)
+        this->rects_.store(true);
+      this->reopen_.store(true);
+      this->enable_loop_soon_any_context();
+    } else if (this->connected_.load() && this->output_ != nullptr && !this->holds_()) {
       display::VideoCanvas *canvas = this->open_target_();
       if (canvas != nullptr) {
         this->canvas_ = canvas;
@@ -947,7 +1179,11 @@ void StreamMediaPlayer::draw_loop_() {
       }
     }
     if (this->holds_())
-      this->canvas_->page_rect(frame->data, frame->received, frame->x, frame->y, frame->w, frame->h);
+      drawn = this->canvas_->page_rect(frame->data, frame->received, frame->x, frame->y, frame->w, frame->h);
+    if (drawn) {
+      this->stats_.drawn.fetch_add(1);
+      this->stats_.draw_us.fetch_add(static_cast<uint32_t>(esp_timer_get_time() - started));
+    }
     xQueueSend(this->empty_q_, &frame, 0);
     this->draw_busy_.store(false);
     this->wake_();
@@ -1054,16 +1290,18 @@ void StreamMediaPlayer::touch_input(hid::HIDInput *input) {
 }
 
 void StreamMediaPlayer::on_touch(const hid::TouchContact *contacts, uint8_t count) {
-  if (this->touch_q_ == nullptr || !this->connected_.load() || !this->holds_())
+  if (this->touch_q_ == nullptr || !this->connected_.load() || !this->shown_())
     return;
+  const bool direct = this->direct_.load() == DIRECT_ON;
+  const int32_t top = direct ? (this->output_->display()->get_native_height() - this->page_h_) / 2 : 0;
   Touch event{};
   for (uint8_t i = 0; i < count; i++) {
     const hid::TouchContact &point = contacts[i];
     if (event.count >= TOUCH_MAX)
       break;
     int32_t x = point.x;
-    int32_t y = point.y;
-    if (!this->canvas_->canvas_point(&x, &y))
+    int32_t y = static_cast<int32_t>(point.y) - top;
+    if (direct ? y < 0 || x >= this->page_w_ || y >= this->page_h_ : !this->canvas_->canvas_point(&x, &y))
       continue;
     event.id[event.count] = point.id;
     event.x[event.count] = static_cast<uint16_t>(x);

@@ -195,6 +195,8 @@ class VideoOutput {
   uint8_t turns() const;
 #endif
   VideoCanvas *held(const Component *owner) const;
+  Display *display() const { return this->count_ != 0 ? this->canvases_[0]->display() : nullptr; }
+  bool page_allowed() const;
   bool fits(uint32_t width, uint32_t height, uint32_t fps, bool rows, const Component *owner) const;
   bool fits_screen(uint32_t width, uint32_t height, uint32_t fps, bool rows) const;
   void loop();

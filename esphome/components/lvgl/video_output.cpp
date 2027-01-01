@@ -858,6 +858,18 @@ VideoCanvas *VideoOutput::acquire_(bool *combined) {
   return free;
 }
 
+bool VideoOutput::page_allowed() const {
+  bool allowed = true;
+  portENTER_CRITICAL(&this->lock_);
+  for (uint8_t i = 0; i != this->count_; i++) {
+    const VideoCanvas *canvas = this->canvases_[i];
+    if (!canvas->embedded() && !canvas->idle())
+      allowed = allowed && canvas->within_half();
+  }
+  portEXIT_CRITICAL(&this->lock_);
+  return allowed;
+}
+
 bool VideoOutput::others_claimed_(const VideoCanvas *self) const {
   bool other = false;
   portENTER_CRITICAL(&this->lock_);
