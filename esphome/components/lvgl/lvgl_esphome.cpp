@@ -1682,13 +1682,15 @@ LVTouchListener::LVTouchListener(uint16_t long_press_time, uint16_t long_press_r
 }
 
 void LVTouchListener::update(const touchscreen::TouchPoints_t &tpoints) {
-  this->touch_pressed_ = !this->parent_->is_paused() && !tpoints.empty();
+  this->began_paused_ = !tpoints.empty() && (this->began_paused_ || this->parent_->is_paused());
+  this->touch_pressed_ = !tpoints.empty() && !this->began_paused_;
   if (this->touch_pressed_)
     this->touch_point_ = tpoints[0];
 }
 
 void LVTouchListener::release() {
   this->touch_pressed_ = false;
+  this->began_paused_ = false;
   this->parent_->maybe_wakeup();
 #ifdef USE_LVGL_HID
   this->parent_->fire_paused_enter();
@@ -2502,12 +2504,14 @@ LVHIDTouchListener::LVHIDTouchListener(hid::HIDInput *input, uint16_t long_press
   });
   input->add_on_touch_callback([this](const hid::TouchContact *contacts, uint8_t count) {
     if (count != 0) {
-      this->pressed_ = !this->parent_->is_paused();
+      this->began_paused_ = this->began_paused_ || this->parent_->is_paused();
+      this->pressed_ = !this->began_paused_;
       this->x_ = contacts[0].x;
       this->y_ = contacts[0].y;
       return;
     }
     this->pressed_ = false;
+    this->began_paused_ = false;
     this->parent_->maybe_wakeup();
     this->parent_->fire_paused_enter();
   });

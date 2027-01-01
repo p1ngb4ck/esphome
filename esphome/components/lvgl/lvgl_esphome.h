@@ -710,6 +710,7 @@ class LVTouchListener final : public touchscreen::TouchListener, public Parented
   lv_indev_t *drv_{};
   touchscreen::TouchPoint touch_point_{};
   bool touch_pressed_{};
+  bool began_paused_{false};
 };
 #endif  // USE_LVGL_TOUCHSCREEN
 
@@ -884,6 +885,7 @@ class LVHIDTouchListener final : public Parented<LvglComponent> {
   uint16_t x_{0};
   uint16_t y_{0};
   bool pressed_{false};
+  bool began_paused_{false};
 };
 
 // A HID mouse as an LVGL pointer with a cursor: motion moves it, the left button presses,
