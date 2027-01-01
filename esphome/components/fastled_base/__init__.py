@@ -1,0 +1,67 @@
+import esphome.codegen as cg
+from esphome.components import light
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_MAX_REFRESH_RATE,
+    CONF_NUM_LEDS,
+    CONF_OUTPUT_ID,
+    CONF_RGB_ORDER,
+)
+from esphome.core import CORE
+from esphome.cpp_generator import MockObj
+from esphome.types import ConfigType
+
+CODEOWNERS = ["@OttoWinter"]
+DOMAIN = "fastled_base"
+fastled_base_ns = cg.esphome_ns.namespace("fastled_base")
+FastLEDLightOutput = fastled_base_ns.class_(
+    "FastLEDLightOutput", light.AddressableLight
+)
+
+RGB_ORDERS = [
+    "RGB",
+    "RBG",
+    "GRB",
+    "GBR",
+    "BRG",
+    "BGR",
+]
+
+BASE_SCHEMA = (
+    light.light_schema(FastLEDLightOutput, light.LightType.ADDRESSABLE)
+    .extend(
+        {
+            cv.Required(CONF_NUM_LEDS): cv.int_range(min=1, max=65535),
+            cv.Optional(CONF_RGB_ORDER): cv.one_of(*RGB_ORDERS, upper=True),
+            cv.Optional(CONF_MAX_REFRESH_RATE): cv.positive_time_period_microseconds,
+        }
+    )
+    .extend(cv.COMPONENT_SCHEMA)
+)
+
+
+async def new_fastled_light(config: ConfigType) -> MockObj:
+    var = await cg.new_component(config, id_key=CONF_OUTPUT_ID)
+
+    cg.add_optional(var.set_max_refresh_rate, config.get(CONF_MAX_REFRESH_RATE))
+    buffer = light.static_led_buffer(config[CONF_OUTPUT_ID], config[CONF_NUM_LEDS], 3)
+    cg.add(var.set_buffer(buffer, config[CONF_NUM_LEDS]))
+
+    if CORE.is_esp32:
+        from esphome.components.esp32 import add_idf_component
+
+        add_idf_component(
+            name="fastled/FastLED",
+            repo="https://github.com/FastLED/FastLED.git",
+            ref="5e831b8203bc9237394f7f5b01b1a2ca40740e81",
+        )
+        cg.add_library("SPI", None)
+        # FastLED's RMT5 driver hard-codes intr_priority=3, which conflicts with
+        # esphome's RMT channels (remote_transmitter etc., priority 0): the IDF
+        # driver rejects FastLED's channel and show() then hangs ~3s with no
+        # output. Override to 0 so it shares the interrupt. See #17063.
+        cg.add_build_flag("-DFL_RMT5_INTERRUPT_LEVEL=0")
+    else:
+        cg.add_library("fastled/FastLED", "3.10.10")
+    await light.register_light(var, config)
+    return var

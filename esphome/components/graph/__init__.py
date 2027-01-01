@@ -1,0 +1,208 @@
+import esphome.codegen as cg
+from esphome.components import color, sensor
+from esphome.components.font import Font
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_BORDER,
+    CONF_COLOR,
+    CONF_CONTINUOUS,
+    CONF_DIRECTION,
+    CONF_DURATION,
+    CONF_HEIGHT,
+    CONF_ID,
+    CONF_LEGEND,
+    CONF_LINE_THICKNESS,
+    CONF_LINE_TYPE,
+    CONF_MAX_RANGE,
+    CONF_MAX_VALUE,
+    CONF_MIN_RANGE,
+    CONF_MIN_VALUE,
+    CONF_NAME,
+    CONF_NAME_FONT,
+    CONF_SENSOR,
+    CONF_SHOW_LINES,
+    CONF_SHOW_UNITS,
+    CONF_SHOW_VALUES,
+    CONF_TRACES,
+    CONF_VALUE_FONT,
+    CONF_WIDTH,
+    CONF_X_GRID,
+    CONF_Y_GRID,
+)
+from esphome.types import ConfigType
+
+CODEOWNERS = ["@synco"]
+DOMAIN = "graph"
+
+DEPENDENCIES = ["display", "sensor"]
+MULTI_CONF = True
+
+graph_ns = cg.esphome_ns.namespace("graph")
+Graph_ = graph_ns.class_("Graph", cg.Component)
+GraphTrace = graph_ns.class_("GraphTrace")
+GraphLegend = graph_ns.class_("GraphLegend")
+
+LineType = graph_ns.enum("LineType")
+LINE_TYPE = LineType.options("SOLID", "DOTTED", "DASHED", prefix="LINE_TYPE_")
+
+DirectionType = graph_ns.enum("DirectionType")
+DIRECTION_TYPE = DirectionType.options(
+    "AUTO", "HORIZONTAL", "VERTICAL", prefix="DIRECTION_TYPE_"
+)
+
+ValuePositionType = graph_ns.enum("ValuePositionType")
+VALUE_POSITION_TYPE = ValuePositionType.options(
+    "NONE", "AUTO", "BESIDE", "BELOW", prefix="VALUE_POSITION_TYPE_"
+)
+
+GRAPH_TRACE_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.declare_id(GraphTrace),
+        cv.Required(CONF_SENSOR): cv.use_id(sensor.Sensor),
+        cv.Optional(CONF_NAME): cv.string,
+        cv.Optional(CONF_LINE_THICKNESS): cv.positive_int,
+        cv.Optional(CONF_LINE_TYPE): cv.enum(LINE_TYPE, upper=True),
+        cv.Optional(CONF_COLOR): cv.use_id(color.ColorStruct),
+        cv.Optional(CONF_CONTINUOUS): cv.boolean,
+    }
+)
+
+GRAPH_LEGEND_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(CONF_ID): cv.declare_id(GraphLegend),
+        cv.Required(CONF_NAME_FONT): cv.use_id(Font),
+        cv.Optional(CONF_VALUE_FONT): cv.use_id(Font),
+        cv.Optional(CONF_WIDTH): cv.positive_not_null_int,
+        cv.Optional(CONF_HEIGHT): cv.positive_not_null_int,
+        cv.Optional(CONF_BORDER): cv.boolean,
+        cv.Optional(CONF_SHOW_LINES): cv.boolean,
+        cv.Optional(CONF_SHOW_VALUES): cv.enum(VALUE_POSITION_TYPE, upper=True),
+        cv.Optional(CONF_SHOW_UNITS): cv.boolean,
+        cv.Optional(CONF_DIRECTION): cv.enum(DIRECTION_TYPE, upper=True),
+    }
+)
+
+
+GRAPH_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_ID): cv.declare_id(Graph_),
+        cv.Required(CONF_DURATION): cv.positive_time_period_seconds,
+        cv.Required(CONF_WIDTH): cv.positive_not_null_int,
+        cv.Required(CONF_HEIGHT): cv.positive_not_null_int,
+        cv.Optional(CONF_X_GRID): cv.positive_time_period_seconds,
+        cv.Optional(CONF_Y_GRID): cv.float_range(min=0, min_included=False),
+        cv.Optional(CONF_BORDER): cv.boolean,
+        # Single trace options in base
+        cv.Optional(CONF_SENSOR): cv.use_id(sensor.Sensor),
+        cv.Optional(CONF_LINE_THICKNESS): cv.positive_int,
+        cv.Optional(CONF_LINE_TYPE): cv.enum(LINE_TYPE, upper=True),
+        cv.Optional(CONF_COLOR): cv.use_id(color.ColorStruct),
+        # Axis specific options (Future feature may be to add second Y-axis)
+        cv.Optional(CONF_MIN_VALUE): cv.float_,
+        cv.Optional(CONF_MAX_VALUE): cv.float_,
+        cv.Optional(CONF_MIN_RANGE): cv.float_range(min=0, min_included=False),
+        cv.Optional(CONF_MAX_RANGE): cv.float_range(min=0, min_included=False),
+        cv.Optional(CONF_TRACES): cv.ensure_list(GRAPH_TRACE_SCHEMA),
+        cv.Optional(CONF_LEGEND): GRAPH_LEGEND_SCHEMA,
+    }
+)
+
+
+def _relocate_fields_to_subfolder(
+    config: ConfigType, subfolder: str, subschema: cv.Schema
+) -> ConfigType:
+    fields = [k.schema for k in subschema.schema]
+    fields.remove(CONF_ID)
+    if subfolder in config:
+        # Ensure no ambiguous fields in base of config
+        for f in fields:
+            if f in config:
+                raise cv.Invalid(
+                    "You cannot use the '"
+                    + str(f)
+                    + "' field when already using 'traces:'. "
+                    "Please move it into 'traces:' entry."
+                )
+    else:
+        # Copy over all fields to subfolder:
+        trace = {}
+        for f in fields:
+            if f in config:
+                trace[f] = config.pop(f)
+        config[subfolder] = cv.ensure_list(subschema)(trace)
+    return config
+
+
+def _relocate_trace(config: ConfigType) -> ConfigType:
+    return _relocate_fields_to_subfolder(config, CONF_TRACES, GRAPH_TRACE_SCHEMA)
+
+
+CONFIG_SCHEMA = cv.All(
+    GRAPH_SCHEMA,
+    _relocate_trace,
+)
+
+
+_add_trace = cg.slot_list("GRAPH_TRACE_COUNT", "add_trace", DOMAIN)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = cg.new_Pvariable(config[CONF_ID])
+    cg.add(var.set_duration(config[CONF_DURATION]))
+    cg.add(var.set_width(config[CONF_WIDTH]))
+    cg.add(var.set_height(config[CONF_HEIGHT]))
+    await cg.register_component(var, config)
+
+    # Graph options
+    cg.add_optional(var.set_grid_x, config.get(CONF_X_GRID))
+    cg.add_optional(var.set_grid_y, config.get(CONF_Y_GRID))
+    cg.add_optional(var.set_border, config.get(CONF_BORDER))
+    # Axis related options
+    cg.add_optional(var.set_min_value, config.get(CONF_MIN_VALUE))
+    cg.add_optional(var.set_max_value, config.get(CONF_MAX_VALUE))
+    cg.add_optional(var.set_min_range, config.get(CONF_MIN_RANGE))
+    cg.add_optional(var.set_max_range, config.get(CONF_MAX_RANGE))
+    # Trace options
+    for trace in config[CONF_TRACES]:
+        tr = cg.new_Pvariable(trace[CONF_ID], GraphTrace())
+        cg.add(
+            tr.set_samples(
+                cg.static_buffer(trace[CONF_ID], cg.float_, config[CONF_WIDTH])
+            )
+        )
+        await cg.add_variable(tr.set_source_sensor, trace[CONF_SENSOR])
+        if CONF_NAME in trace:
+            cg.add(tr.set_name(trace[CONF_NAME]))
+        else:
+            cg.add(tr.set_name(trace[CONF_SENSOR].id))
+        if CONF_LINE_THICKNESS in trace:
+            cg.add(tr.set_line_thickness(trace[CONF_LINE_THICKNESS]))
+        if CONF_LINE_TYPE in trace:
+            cg.add(tr.set_line_type(trace[CONF_LINE_TYPE]))
+        await cg.add_variable(tr.set_line_color, trace.get(CONF_COLOR))
+        if CONF_CONTINUOUS in trace:
+            cg.add(tr.set_continuous(trace[CONF_CONTINUOUS]))
+        cg.add(_add_trace(var, tr))
+    # Add legend
+    if CONF_LEGEND in config:
+        lgd = config[CONF_LEGEND]
+        legend = cg.new_Pvariable(lgd[CONF_ID], GraphLegend())
+        await cg.add_variable(legend.set_name_font, lgd.get(CONF_NAME_FONT))
+        await cg.add_variable(legend.set_value_font, lgd.get(CONF_VALUE_FONT))
+        if CONF_WIDTH in lgd:
+            cg.add(legend.set_width(lgd[CONF_WIDTH]))
+        if CONF_HEIGHT in lgd:
+            cg.add(legend.set_height(lgd[CONF_HEIGHT]))
+        if CONF_BORDER in lgd:
+            cg.add(legend.set_border(lgd[CONF_BORDER]))
+        if CONF_SHOW_LINES in lgd:
+            cg.add(legend.set_lines(lgd[CONF_SHOW_LINES]))
+        if CONF_SHOW_VALUES in lgd:
+            cg.add(legend.set_values(lgd[CONF_SHOW_VALUES]))
+        if CONF_SHOW_UNITS in lgd:
+            cg.add(legend.set_units(lgd[CONF_SHOW_UNITS]))
+        if CONF_DIRECTION in lgd:
+            cg.add(legend.set_direction(lgd[CONF_DIRECTION]))
+        cg.add(var.add_legend(legend))
+
+    cg.add_define("USE_GRAPH")

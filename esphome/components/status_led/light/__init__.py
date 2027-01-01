@@ -1,0 +1,32 @@
+from esphome import pins
+import esphome.codegen as cg
+from esphome.components import light, output
+import esphome.config_validation as cv
+from esphome.const import CONF_OUTPUT, CONF_OUTPUT_ID, CONF_PIN
+from esphome.types import ConfigType
+
+from .. import status_led_ns
+
+AUTO_LOAD = ["output"]
+
+StatusLEDLightOutput = status_led_ns.class_(
+    "StatusLEDLightOutput", light.LightOutput, cg.Component
+)
+
+CONFIG_SCHEMA = cv.All(
+    light.light_schema(StatusLEDLightOutput, light.LightType.BINARY).extend(
+        {
+            cv.Optional(CONF_PIN): pins.gpio_output_pin_schema,
+            cv.Optional(CONF_OUTPUT): cv.use_id(output.BinaryOutput),
+        }
+    ),
+    cv.has_at_least_one_key(CONF_PIN, CONF_OUTPUT),
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = cg.new_Pvariable(config[CONF_OUTPUT_ID])
+    await cg.add_pin(var.set_pin, config.get(CONF_PIN))
+    await cg.add_variable(var.set_output, config.get(CONF_OUTPUT))
+    await cg.register_component(var, config)
+    await light.register_light(var, config)

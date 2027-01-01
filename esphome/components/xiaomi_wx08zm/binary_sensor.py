@@ -1,0 +1,46 @@
+import esphome.codegen as cg
+from esphome.components import binary_sensor, ble_device_base, sensor, xiaomi_ble
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_BATTERY_LEVEL,
+    CONF_MAC_ADDRESS,
+    CONF_TABLET,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+    ICON_BUG,
+)
+from esphome.types import ConfigType
+
+AUTO_LOAD = ["ble_device_base", "xiaomi_ble", "sensor"]
+
+xiaomi_wx08zm_ns = cg.esphome_ns.namespace("xiaomi_wx08zm")
+XiaomiWX08ZM = xiaomi_wx08zm_ns.class_(
+    "XiaomiWX08ZM",
+    binary_sensor.BinarySensor,
+    xiaomi_ble.XiaomiDevice,
+)
+
+CONFIG_SCHEMA = cv.All(
+    ble_device_base.rename_legacy_hub_id("xiaomi_wx08zm"),
+    binary_sensor.binary_sensor_schema(XiaomiWX08ZM)
+    .extend(
+        {
+            cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
+            cv.Optional(CONF_TABLET): sensor.sensor_schema(
+                kind=sensor.PERCENT, icon=ICON_BUG
+            ),
+            cv.Optional(CONF_BATTERY_LEVEL): sensor.sensor_schema(
+                kind=sensor.BATTERY, entity_category=ENTITY_CATEGORY_DIAGNOSTIC
+            ),
+        }
+    )
+    .extend(ble_device_base.BLE_DEVICE_SCHEMA),
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await binary_sensor.new_binary_sensor(config)
+    await ble_device_base.register_ble_device(var, config)
+
+    xiaomi_ble.setup_xiaomi_device(var, config)
+
+    await sensor.sub_sensors(config, hub=var).each(CONF_TABLET, CONF_BATTERY_LEVEL)

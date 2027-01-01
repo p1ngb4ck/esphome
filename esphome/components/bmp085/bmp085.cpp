@@ -1,0 +1,125 @@
+#include "bmp085.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
+
+namespace esphome::bmp085 {
+
+ESPHOME_LOG_TAG(TAG, "bmp085.sensor");
+
+static constexpr uint32_t TEMPERATURE_TIMEOUT_ID = 0;
+static constexpr uint32_t PRESSURE_TIMEOUT_ID = 1;
+
+static const uint8_t BMP085_ADDRESS = 0x77;
+static const uint8_t BMP085_REGISTER_AC1_H = 0xAA;
+static const uint8_t BMP085_REGISTER_CONTROL = 0xF4;
+static const uint8_t BMP085_REGISTER_DATA_MSB = 0xF6;
+static const uint8_t BMP085_CONTROL_MODE_TEMPERATURE = 0x2E;
+static const uint8_t BMP085_CONTROL_MODE_PRESSURE_3 = 0xF4;
+
+void BMP085Component::update() {
+  if (!this->set_mode_(BMP085_CONTROL_MODE_TEMPERATURE))
+    return;
+
+  this->set_timeout(TEMPERATURE_TIMEOUT_ID, 5, [this]() { this->read_temperature_(); });
+}
+void BMP085Component::setup() {
+  uint8_t data[22];
+  if (!this->setup_check(this->read_bytes(BMP085_REGISTER_AC1_H, data, 22)))
+    return;
+
+  // Load calibration
+  this->calibration_.ac1 = encode_uint16(data[0], data[1]);
+  this->calibration_.ac2 = encode_uint16(data[2], data[3]);
+  this->calibration_.ac3 = encode_uint16(data[4], data[5]);
+  this->calibration_.ac4 = encode_uint16(data[6], data[7]);
+  this->calibration_.ac5 = encode_uint16(data[8], data[9]);
+  this->calibration_.ac6 = encode_uint16(data[10], data[11]);
+  this->calibration_.b1 = encode_uint16(data[12], data[13]);
+  this->calibration_.b2 = encode_uint16(data[14], data[15]);
+  this->calibration_.mb = encode_uint16(data[16], data[17]);
+  this->calibration_.mc = encode_uint16(data[18], data[19]);
+  this->calibration_.md = encode_uint16(data[20], data[21]);
+}
+void BMP085Component::dump_config() {
+  ESP_LOGCONFIG(TAG, "BMP085:");
+  LOG_I2C_DEVICE(this);
+  LOG_UPDATE_INTERVAL(this);
+
+  LOG_SENSOR("  ", "Temperature", this->temperature_sensor_);
+  LOG_SENSOR("  ", "Pressure", this->pressure_sensor_);
+}
+
+void BMP085Component::read_temperature_() {
+  uint8_t buffer[2];
+  // 0xF6
+  if (!this->status_comm_check(this->read_bytes(BMP085_REGISTER_DATA_MSB, buffer, 2)))
+    return;
+
+  int32_t ut = encode_uint16(buffer[0], buffer[1]);
+  if (ut == 0) {
+    ESP_LOGW(TAG, "Invalid temperature!");
+    this->status_set_warning();
+    return;
+  }
+
+  double c5 = (pow(2, -15) / 160) * this->calibration_.ac5;
+  double c6 = this->calibration_.ac6;
+  double mc = (2048.0 / 25600.0) * this->calibration_.mc;
+  double md = this->calibration_.md / 160.0;
+
+  double a = c5 * (ut - c6);
+  float temp = a + (mc / (a + md));
+
+  this->calibration_.temp = temp;
+  ESP_LOGD(TAG, "Got Temperature=%.1f °C", temp);
+  PUBLISH_STATE(this->temperature_sensor_, temp);
+  this->status_clear_warning();
+
+  if (!this->status_comm_check(this->set_mode_(BMP085_CONTROL_MODE_PRESSURE_3)))
+    return;
+
+  this->set_timeout(PRESSURE_TIMEOUT_ID, 26, [this]() { this->read_pressure_(); });
+}
+void BMP085Component::read_pressure_() {
+  uint8_t buffer[3];
+  if (!this->status_comm_check(this->read_bytes(BMP085_REGISTER_DATA_MSB, buffer, 3)))
+    return;
+
+  uint32_t value = encode_uint24(buffer[0], buffer[1], buffer[2]);
+  if ((value >> 5) == 0) {
+    ESP_LOGW(TAG, "Invalid pressure!");
+    this->status_set_warning();
+    return;
+  }
+
+  double c3 = 160.0 * pow(2.0, -15.0) * this->calibration_.ac3;
+  double c4 = pow(10.0, -3) * pow(2.0, -15.0) * this->calibration_.ac4;
+  double b1 = pow(160.0, 2.0) * pow(2.0, -30.0) * this->calibration_.b1;
+  double x0 = this->calibration_.ac1;
+  double x1 = 160.0 * pow(2.0, -13.0) * this->calibration_.ac2;
+  double x2 = pow(160.0, 2.0) * pow(2.0, -25.0) * this->calibration_.b2;
+  double y0 = c4 * pow(2.0, 15.0);
+  double y1 = c4 * c3;
+  double y2 = c4 * b1;
+  double p0 = (3791.0 - 8.0) / 1600.0;
+  double p1 = 1.0 - 7357.0 * pow(2, -20);
+  double p2 = 3038.0 * 100.0 * pow(2, -36);
+
+  double p = value / 256.0;
+  double s = this->calibration_.temp - 25.0;
+  double x = (x2 * s * s) + (x1 * s) + x0;
+  double y = (y2 * s * s) + (y1 * s) + y0;
+  double z = (p - x) / y;
+  float pressure = (p2 * z * z) + (p1 * z) + p0;
+
+  ESP_LOGD(TAG, "Got Pressure=%.1f hPa", pressure);
+
+  PUBLISH_STATE(this->pressure_sensor_, pressure);
+  this->status_clear_warning();
+}
+bool BMP085Component::set_mode_(uint8_t mode) {
+  ESP_LOGV(TAG, "Setting mode to 0x%02X", mode);
+  return this->write_byte(BMP085_REGISTER_CONTROL, mode);
+}
+
+}  // namespace esphome::bmp085

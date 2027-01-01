@@ -1,0 +1,596 @@
+import logging
+from typing import Any
+
+from esphome import automation, pins
+import esphome.codegen as cg
+from esphome.components import i2c
+from esphome.components.const import (
+    CONF_FRAME_BUFFER_COUNT,
+    CONF_IDLE_FRAMERATE,
+    CONF_JPEG_QUALITY,
+    CONF_PIXEL_FORMAT,
+    CONF_WINDOW,
+)
+from esphome.components.esp32 import add_idf_component, add_idf_sdkconfig_option
+from esphome.components.psram import DOMAIN as psram_domain
+from esphome.config_helpers import filter_source_files_from_defines
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_BRIGHTNESS,
+    CONF_CONTRAST,
+    CONF_DATA_PINS,
+    CONF_FREQUENCY,
+    CONF_HEIGHT,
+    CONF_I2C,
+    CONF_I2C_ID,
+    CONF_ID,
+    CONF_OFFSET_X,
+    CONF_OFFSET_Y,
+    CONF_PIN,
+    CONF_RESET_PIN,
+    CONF_RESOLUTION,
+    CONF_SCL,
+    CONF_SDA,
+    CONF_TRIGGER_ID,
+    CONF_VSYNC_PIN,
+    CONF_WIDTH,
+)
+from esphome.core import CORE, ID
+from esphome.core.entity_helpers import setup_entity
+from esphome.cpp_generator import MockObj
+import esphome.final_validate as fv
+from esphome.types import ConfigType, TemplateArgsType
+
+_LOGGER = logging.getLogger(__name__)
+
+AUTO_LOAD = ["camera"]
+DEPENDENCIES = ["esp32"]
+DOMAIN = "esp32_camera"
+
+esp32_camera_ns = cg.esphome_ns.namespace("esp32_camera")
+ESP32Camera = esp32_camera_ns.class_("ESP32Camera", cg.Component, cg.EntityBase)
+ESP32CameraImageData = esp32_camera_ns.struct("CameraImageData")
+# Triggers
+ESP32CameraImageTrigger = esp32_camera_ns.class_(
+    "ESP32CameraImageTrigger", automation.Trigger.template()
+)
+ESP32CameraStreamStartTrigger = esp32_camera_ns.class_(
+    "ESP32CameraStreamStartTrigger",
+    automation.Trigger.template(),
+)
+ESP32CameraStreamStopTrigger = esp32_camera_ns.class_(
+    "ESP32CameraStreamStopTrigger",
+    automation.Trigger.template(),
+)
+ESP32CameraFrameSize = esp32_camera_ns.enum("ESP32CameraFrameSize")
+FRAME_SIZES = {
+    "160X120": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_160X120,
+    "QQVGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_160X120,
+    "176X144": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_176X144,
+    "QCIF": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_176X144,
+    "240X176": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_240X176,
+    "HQVGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_240X176,
+    "320X240": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_320X240,
+    "QVGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_320X240,
+    "400X296": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_400X296,
+    "CIF": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_400X296,
+    "640X480": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_640X480,
+    "VGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_640X480,
+    "800X600": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_800X600,
+    "SVGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_800X600,
+    "1024X768": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1024X768,
+    "XGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1024X768,
+    "1280X1024": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1280X1024,
+    "SXGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1280X1024,
+    "1600X1200": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1600X1200,
+    "UXGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1600X1200,
+    "1920X1080": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1920X1080,
+    "FHD": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1920X1080,
+    "720X1280": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_720X1280,
+    "PHD": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_720X1280,
+    "864X1536": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_864X1536,
+    "P3MP": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_864X1536,
+    "2048X1536": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2048X1536,
+    "QXGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2048X1536,
+    "2560X1440": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2560X1440,
+    "QHD": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2560X1440,
+    "2560X1600": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2560X1600,
+    "WQXGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2560X1600,
+    "1080X1920": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1080X1920,
+    "PFHD": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1080X1920,
+    "2560X1920": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2560X1920,
+    "QSXGA": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2560X1920,
+    "1280X720": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1280X720,
+    "HD": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_1280X720,
+    "2592X1944": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2592X1944,
+    "5MP": ESP32CameraFrameSize.ESP32_CAMERA_SIZE_2592X1944,
+}
+ESP32CameraPixelFormat = esp32_camera_ns.enum("ESP32CameraPixelFormat")
+PIXEL_FORMATS = ESP32CameraPixelFormat.options(
+    "RGB565",
+    "YUV422",
+    "YUV420",
+    "GRAYSCALE",
+    "JPEG",
+    "RGB888",
+    "RAW",
+    "RGB444",
+    "RGB555",
+    prefix="ESP32_PIXEL_FORMAT_",
+)
+ESP32GainControlMode = esp32_camera_ns.enum("ESP32GainControlMode")
+ENUM_GAIN_CONTROL_MODE = {
+    "MANUAL": ESP32GainControlMode.ESP32_GC_MODE_MANU,
+    "AUTO": ESP32GainControlMode.ESP32_GC_MODE_AUTO,
+}
+ESP32AgcGainCeiling = esp32_camera_ns.enum("ESP32AgcGainCeiling")
+ENUM_GAIN_CEILING = ESP32AgcGainCeiling.options(
+    "2X", "4X", "8X", "16X", "32X", "64X", "128X", prefix="ESP32_GAINCEILING_"
+)
+ESP32WhiteBalanceMode = esp32_camera_ns.enum("ESP32WhiteBalanceMode")
+ENUM_WB_MODE = ESP32WhiteBalanceMode.options(
+    "AUTO", "SUNNY", "CLOUDY", "OFFICE", "HOME", prefix="ESP32_WB_MODE_"
+)
+ESP32SpecialEffect = esp32_camera_ns.enum("ESP32SpecialEffect")
+ESP32SensorOption = esp32_camera_ns.enum("ESP32SensorOption")
+ENUM_SPECIAL_EFFECT = ESP32SpecialEffect.options(
+    "NONE",
+    "NEGATIVE",
+    "GRAYSCALE",
+    "RED_TINT",
+    "GREEN_TINT",
+    "BLUE_TINT",
+    "SEPIA",
+    prefix="ESP32_SPECIAL_EFFECT_",
+)
+
+camera_fb_location_t = cg.global_ns.enum("camera_fb_location_t")
+ENUM_FB_LOCATION = {
+    "PSRAM": cg.global_ns.CAMERA_FB_IN_PSRAM,
+    "DRAM": cg.global_ns.CAMERA_FB_IN_DRAM,
+}
+
+# pin assignment
+CONF_HREF_PIN = "href_pin"
+CONF_PIXEL_CLOCK_PIN = "pixel_clock_pin"
+CONF_EXTERNAL_CLOCK = "external_clock"
+CONF_I2C_PINS = "i2c_pins"
+CONF_POWER_DOWN_PIN = "power_down_pin"
+# image
+CONF_VERTICAL_FLIP = "vertical_flip"
+CONF_HORIZONTAL_MIRROR = "horizontal_mirror"
+CONF_SATURATION = "saturation"
+CONF_SPECIAL_EFFECT = "special_effect"
+# exposure
+CONF_AEC_MODE = "aec_mode"
+CONF_AEC2 = "aec2"
+CONF_AE_LEVEL = "ae_level"
+CONF_AEC_VALUE = "aec_value"
+# gains
+CONF_AGC_MODE = "agc_mode"
+CONF_AGC_VALUE = "agc_value"
+CONF_AGC_GAIN_CEILING = "agc_gain_ceiling"
+# white balance
+CONF_WB_MODE = "wb_mode"
+CONF_AWB = "awb"
+CONF_AWB_GAIN = "awb_gain"
+# image processing
+CONF_SHARPNESS = "sharpness"
+CONF_DENOISE = "denoise"
+CONF_LENC = "lenc"
+CONF_BPC = "bpc"
+CONF_WPC = "wpc"
+CONF_DCW = "dcw"
+CONF_RAW_GAMMA = "raw_gamma"
+# test pattern
+CONF_TEST_PATTERN = "test_pattern"
+# framerates
+CONF_MAX_FRAMERATE = "max_framerate"
+# frame buffer
+CONF_FRAME_BUFFER_LOCATION = "frame_buffer_location"
+
+# single image capture
+CONF_CAPTURE_DELAY = "capture_delay"
+CONF_ON_CAPTURE_START = "on_capture_start"
+CONF_ON_CAPTURE_END = "on_capture_end"
+
+# stream trigger
+CONF_ON_STREAM_START = "on_stream_start"
+CONF_ON_STREAM_STOP = "on_stream_stop"
+CONF_ON_IMAGE = "on_image"
+
+camera_range_param = cv.int_range(min=-2, max=2)
+
+_WINDOW_VALIDATORS = {
+    CONF_OFFSET_X: cv.int_range(min=0),
+    CONF_OFFSET_Y: cv.int_range(min=0),
+    CONF_WIDTH: cv.int_range(min=1),
+    CONF_HEIGHT: cv.int_range(min=1),
+}
+WINDOW_SCHEMA = cv.Schema(
+    {cv.Required(key): validator for key, validator in _WINDOW_VALIDATORS.items()}
+)
+
+
+def validate_fb_location_(value: Any) -> MockObj:
+    value = cv.string_strict(value)
+    validator = cv.enum(ENUM_FB_LOCATION, upper=True)
+    if value.lower() == psram_domain:
+        validator = cv.All(validator, cv.requires_component(psram_domain))
+    return validator(value)
+
+
+def validate_awb_wb_mode(config: ConfigType) -> ConfigType:
+    # A preset white balance turns the automatic one off, so both cannot be requested
+    if config.get(CONF_AWB) and config[CONF_WB_MODE] != "AUTO":
+        raise cv.Invalid(
+            f"'{CONF_AWB}: true' cannot be combined with a '{CONF_WB_MODE}' preset, "
+            f"use '{CONF_WB_MODE}: AUTO' or turn '{CONF_AWB}' off",
+            path=[CONF_AWB],
+        )
+    return config
+
+
+def validate_jpeg_quality(config: ConfigType) -> ConfigType:
+    quality = config.get(CONF_JPEG_QUALITY)
+    pixel_format = config.get(CONF_PIXEL_FORMAT, "JPEG")
+
+    if quality == 0:
+        # Set default JPEG quality if not specified for backwards compatibility
+        if pixel_format == "JPEG":
+            config[CONF_JPEG_QUALITY] = 10
+        # For pixel formats other than JPEG, the valid 0 means no conversion
+    elif quality < 6 or quality > 63:
+        raise cv.Invalid(f"jpeg_quality must be between 6 and 63, got {quality}")
+
+    return config
+
+
+CONFIG_SCHEMA = cv.All(
+    cv.ENTITY_BASE_SCHEMA.extend(
+        {
+            cv.GenerateID(): cv.declare_id(ESP32Camera),
+            # pin assignment
+            cv.Required(CONF_DATA_PINS): cv.All(
+                [pins.internal_gpio_input_pin_number], cv.Length(min=8, max=8)
+            ),
+            cv.Required(CONF_VSYNC_PIN): pins.internal_gpio_input_pin_number,
+            cv.Required(CONF_HREF_PIN): pins.internal_gpio_input_pin_number,
+            cv.Required(CONF_PIXEL_CLOCK_PIN): pins.internal_gpio_input_pin_number,
+            cv.Required(CONF_EXTERNAL_CLOCK): cv.Schema(
+                {
+                    cv.Required(CONF_PIN): pins.internal_gpio_input_pin_number,
+                    cv.Optional(CONF_FREQUENCY, default="20MHz"): cv.All(
+                        cv.frequency, cv.float_range(min=8e6, max=20e6)
+                    ),
+                }
+            ),
+            cv.Optional(CONF_I2C_PINS): cv.Schema(
+                {
+                    cv.Required(CONF_SDA): pins.internal_gpio_output_pin_number,
+                    cv.Required(CONF_SCL): pins.internal_gpio_output_pin_number,
+                }
+            ),
+            cv.Optional(CONF_I2C_ID): cv.Any(
+                cv.use_id(i2c.InternalI2CBus),
+                msg="I2C bus must be an internal ESP32 I2C bus",
+            ),
+            cv.Optional(CONF_RESET_PIN): pins.internal_gpio_output_pin_number,
+            cv.Optional(CONF_POWER_DOWN_PIN): pins.internal_gpio_output_pin_number,
+            # image
+            cv.Optional(CONF_RESOLUTION, default="640X480"): cv.enum(
+                FRAME_SIZES, upper=True
+            ),
+            cv.Optional(CONF_PIXEL_FORMAT, default="JPEG"): cv.enum(
+                PIXEL_FORMATS, upper=True
+            ),
+            cv.Optional(CONF_JPEG_QUALITY, default=0): cv.Any(
+                cv.one_of(0), cv.int_range(min=6, max=63)
+            ),
+            cv.Optional(CONF_CONTRAST, default=0): camera_range_param,
+            cv.Optional(CONF_BRIGHTNESS, default=0): camera_range_param,
+            cv.Optional(CONF_SATURATION, default=0): camera_range_param,
+            cv.Optional(CONF_VERTICAL_FLIP, default=True): cv.boolean,
+            cv.Optional(CONF_HORIZONTAL_MIRROR, default=True): cv.boolean,
+            cv.Optional(CONF_SPECIAL_EFFECT, default="NONE"): cv.enum(
+                ENUM_SPECIAL_EFFECT, upper=True
+            ),
+            # exposure
+            cv.Optional(CONF_AGC_MODE, default="AUTO"): cv.enum(
+                ENUM_GAIN_CONTROL_MODE, upper=True
+            ),
+            cv.Optional(CONF_AEC2, default=False): cv.boolean,
+            cv.Optional(CONF_AE_LEVEL, default=0): camera_range_param,
+            cv.Optional(CONF_AEC_VALUE, default=300): cv.int_range(min=0, max=1200),
+            # gains
+            cv.Optional(CONF_AEC_MODE, default="AUTO"): cv.enum(
+                ENUM_GAIN_CONTROL_MODE, upper=True
+            ),
+            cv.Optional(CONF_AGC_VALUE, default=0): cv.int_range(min=0, max=30),
+            cv.Optional(CONF_AGC_GAIN_CEILING, default="2X"): cv.enum(
+                ENUM_GAIN_CEILING, upper=True
+            ),
+            # white balance
+            cv.Optional(CONF_WB_MODE, default="AUTO"): cv.enum(
+                ENUM_WB_MODE, upper=True
+            ),
+            cv.Optional(CONF_AWB): cv.boolean,
+            cv.Optional(CONF_AWB_GAIN): cv.boolean,
+            cv.Optional(CONF_SHARPNESS): cv.int_range(min=-3, max=3),
+            cv.Optional(CONF_DENOISE): cv.int_range(min=0, max=8),
+            cv.Optional(CONF_LENC): cv.boolean,
+            cv.Optional(CONF_BPC): cv.boolean,
+            cv.Optional(CONF_WPC): cv.boolean,
+            cv.Optional(CONF_DCW): cv.boolean,
+            cv.Optional(CONF_RAW_GAMMA): cv.boolean,
+            # test pattern
+            cv.Optional(CONF_TEST_PATTERN, default=False): cv.boolean,
+            # framerates
+            cv.Optional(CONF_MAX_FRAMERATE, default="10 fps"): cv.All(
+                cv.framerate, cv.Range(min=0, min_included=False, max=60)
+            ),
+            cv.Optional(CONF_IDLE_FRAMERATE, default="0.1 fps"): cv.All(
+                cv.framerate, cv.Range(min=0, max=1)
+            ),
+            cv.Optional(CONF_FRAME_BUFFER_COUNT, default=1): cv.int_range(min=1, max=2),
+            cv.Optional(
+                CONF_FRAME_BUFFER_LOCATION, default="PSRAM"
+            ): validate_fb_location_,
+            cv.Optional(CONF_CAPTURE_DELAY, default="0s"): cv.time_period_range(
+                cv.positive_time_period_milliseconds, max="3s"
+            ),
+            cv.Optional(CONF_ON_CAPTURE_START): automation.validate_automation({}),
+            cv.Optional(CONF_ON_CAPTURE_END): automation.validate_automation({}),
+            cv.Optional(CONF_WINDOW): WINDOW_SCHEMA,
+            cv.Optional(CONF_ON_STREAM_START): automation.validate_automation(
+                {
+                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
+                        ESP32CameraStreamStartTrigger
+                    ),
+                }
+            ),
+            cv.Optional(CONF_ON_STREAM_STOP): automation.validate_automation(
+                {
+                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
+                        ESP32CameraStreamStopTrigger
+                    ),
+                }
+            ),
+            cv.Optional(CONF_ON_IMAGE): automation.validate_automation(
+                {
+                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
+                        ESP32CameraImageTrigger
+                    ),
+                }
+            ),
+        }
+    ).extend(cv.COMPONENT_SCHEMA),
+    validate_jpeg_quality,
+    validate_awb_wb_mode,
+    cv.has_exactly_one_key(CONF_I2C_PINS, CONF_I2C_ID),
+)
+
+
+def _final_validate(config: ConfigType) -> None:
+    # Check psram requirement for non-JPEG formats
+    if (
+        config.get(CONF_PIXEL_FORMAT, "JPEG") != "JPEG"
+        and psram_domain not in CORE.loaded_integrations
+    ):
+        raise cv.Invalid(
+            f"Non-JPEG pixel formats require the '{psram_domain}' component for JPEG conversion"
+        )
+
+    if CONF_I2C_PINS not in config:
+        return
+    fconf = fv.full_config.get()
+    if fconf.get(CONF_I2C):
+        raise cv.Invalid(
+            "The `i2c_pins:` config option is incompatible with an dedicated `i2c:` block, use `i2c_id` instead"
+        )
+    _LOGGER.warning(
+        "The `i2c_pins:` config option is deprecated. Use `i2c_id:` with a dedicated `i2c:` definition instead."
+    )
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+# Left to the sensor default unless set, in the order of ESP32SensorOption
+SENSOR_OPTIONS = {
+    CONF_AWB: ESP32SensorOption.ESP32_SENSOR_OPTION_AWB,
+    CONF_AWB_GAIN: ESP32SensorOption.ESP32_SENSOR_OPTION_AWB_GAIN,
+    CONF_SHARPNESS: ESP32SensorOption.ESP32_SENSOR_OPTION_SHARPNESS,
+    CONF_DENOISE: ESP32SensorOption.ESP32_SENSOR_OPTION_DENOISE,
+    CONF_LENC: ESP32SensorOption.ESP32_SENSOR_OPTION_LENC,
+    CONF_BPC: ESP32SensorOption.ESP32_SENSOR_OPTION_BPC,
+    CONF_WPC: ESP32SensorOption.ESP32_SENSOR_OPTION_WPC,
+    CONF_DCW: ESP32SensorOption.ESP32_SENSOR_OPTION_DCW,
+    CONF_RAW_GAMMA: ESP32SensorOption.ESP32_SENSOR_OPTION_RAW_GAMMA,
+}
+
+SETTERS = {
+    # pin assignment
+    CONF_DATA_PINS: "set_data_pins",
+    CONF_VSYNC_PIN: "set_vsync_pin",
+    CONF_HREF_PIN: "set_href_pin",
+    CONF_PIXEL_CLOCK_PIN: "set_pixel_clock_pin",
+    CONF_RESET_PIN: "set_reset_pin",
+    CONF_POWER_DOWN_PIN: "set_power_down_pin",
+    # image
+    CONF_PIXEL_FORMAT: "set_pixel_format",
+    CONF_JPEG_QUALITY: "set_jpeg_quality",
+    CONF_VERTICAL_FLIP: "set_vertical_flip",
+    CONF_HORIZONTAL_MIRROR: "set_horizontal_mirror",
+    CONF_CONTRAST: "set_contrast",
+    CONF_BRIGHTNESS: "set_brightness",
+    CONF_SATURATION: "set_saturation",
+    CONF_SPECIAL_EFFECT: "set_special_effect",
+    # exposure
+    CONF_AEC_MODE: "set_aec_mode",
+    CONF_AEC2: "set_aec2",
+    CONF_AE_LEVEL: "set_ae_level",
+    CONF_AEC_VALUE: "set_aec_value",
+    # gains
+    CONF_AGC_MODE: "set_agc_mode",
+    CONF_AGC_VALUE: "set_agc_value",
+    CONF_AGC_GAIN_CEILING: "set_agc_gain_ceiling",
+    # white balance
+    CONF_WB_MODE: "set_wb_mode",
+    # test pattern
+    CONF_TEST_PATTERN: "set_test_pattern",
+    CONF_FRAME_BUFFER_LOCATION: "set_frame_buffer_location",
+}
+
+
+_CAPTURE_CALLBACK_AUTOMATIONS = (
+    automation.CallbackAutomation(
+        CONF_ON_CAPTURE_START,
+        "add_on_capture_callback",
+        forwarder=automation.TriggerOnTrueForwarder,
+    ),
+    automation.CallbackAutomation(
+        CONF_ON_CAPTURE_END,
+        "add_on_capture_callback",
+        forwarder=automation.TriggerOnFalseForwarder,
+    ),
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    cg.add_define("USE_CAMERA")
+    var = cg.new_Pvariable(config[CONF_ID])
+    await setup_entity(var, config, "camera")
+    await cg.register_component(var, config)
+
+    for key, setter in SETTERS.items():
+        cg.add_optional(getattr(var, setter), config.get(key))
+    for key, option in SENSOR_OPTIONS.items():
+        if (value := config.get(key)) is not None:
+            cg.add_define("USE_ESP32_CAMERA_SENSOR_OPTIONS")
+            cg.add(var.set_sensor_option(option, int(value)))
+
+    extclk = config[CONF_EXTERNAL_CLOCK]
+    cg.add(var.set_external_clock(extclk[CONF_PIN], extclk[CONF_FREQUENCY]))
+    if i2c_id := config.get(CONF_I2C_ID):
+        await cg.add_variable(var.set_i2c_id, i2c_id)
+    else:
+        i2c_pins = config[CONF_I2C_PINS]
+        cg.add(var.set_i2c_pins(i2c_pins[CONF_SDA], i2c_pins[CONF_SCL]))
+    cg.add(var.set_max_update_interval(1000 / config[CONF_MAX_FRAMERATE]))
+    if config[CONF_IDLE_FRAMERATE] == 0:
+        cg.add(var.set_idle_update_interval(0))
+    else:
+        cg.add(var.set_idle_update_interval(1000 / config[CONF_IDLE_FRAMERATE]))
+    cg.add(var.set_frame_buffer_count(config[CONF_FRAME_BUFFER_COUNT]))
+    cg.add(var.set_frame_buffer_location(config[CONF_FRAME_BUFFER_LOCATION]))
+    cg.add(var.set_frame_size(config[CONF_RESOLUTION]))
+    capture_delay = config[CONF_CAPTURE_DELAY].total_milliseconds
+    if capture_delay or any(
+        entry.conf_key in config for entry in _CAPTURE_CALLBACK_AUTOMATIONS
+    ):
+        cg.add_define("USE_ESP32_CAMERA_CAPTURE")
+        cg.add(var.set_capture_delay(capture_delay))
+        await automation.build_callback_automations(
+            var, config, _CAPTURE_CALLBACK_AUTOMATIONS
+        )
+
+    cg.add_define("USE_CAMERA")
+    if config[CONF_JPEG_QUALITY] != 0 and config[CONF_PIXEL_FORMAT] != "JPEG":
+        cg.add_define("USE_ESP32_CAMERA_JPEG_CONVERSION")
+    if (window := config.get(CONF_WINDOW)) is not None:
+        cg.add_define("USE_ESP32_CAMERA_WINDOW")
+        cg.add(
+            var.set_initial_window(
+                window[CONF_OFFSET_X],
+                window[CONF_OFFSET_Y],
+                window[CONF_WIDTH],
+                window[CONF_HEIGHT],
+            )
+        )
+
+    add_idf_component(name="espressif/esp32-camera", ref="2.2.0")
+    add_idf_sdkconfig_option("CONFIG_SCCB_HARDWARE_I2C_DRIVER_NEW", True)
+    add_idf_sdkconfig_option("CONFIG_SCCB_HARDWARE_I2C_DRIVER_LEGACY", False)
+
+    for conf in config.get(CONF_ON_STREAM_START, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(trigger, [], conf)
+
+    for conf in config.get(CONF_ON_STREAM_STOP, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(trigger, [], conf)
+
+    for conf in config.get(CONF_ON_IMAGE, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(
+            trigger, [(ESP32CameraImageData, "image")], conf
+        )
+
+
+SET_WINDOW_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_ID): cv.use_id(ESP32Camera),
+        **{
+            cv.Required(key): cv.templatable(validator)
+            for key, validator in _WINDOW_VALIDATORS.items()
+        },
+    }
+)
+RESET_WINDOW_SCHEMA = automation.maybe_simple_id(
+    {cv.Required(CONF_ID): cv.use_id(ESP32Camera)}
+)
+_set_window_builder = automation.apply_action_builder(
+    f"{DOMAIN}.set_window",
+    SET_WINDOW_SCHEMA,
+    automation.ApplyCall(
+        "set_window({}, {}, {}, {})",
+        (
+            (CONF_OFFSET_X, cg.int_),
+            (CONF_OFFSET_Y, cg.int_),
+            (CONF_WIDTH, cg.int_),
+            (CONF_HEIGHT, cg.int_),
+        ),
+    ),
+)
+_reset_window_builder = automation.apply_action_builder(
+    f"{DOMAIN}.reset_window",
+    RESET_WINDOW_SCHEMA,
+    automation.ApplyCall("reset_window()"),
+)
+
+
+@automation.register_action(
+    f"{DOMAIN}.set_window",
+    automation.ApplyAction,
+    SET_WINDOW_SCHEMA,
+    synchronous=True,
+)
+async def set_window_to_code(
+    config: ConfigType,
+    action_id: ID,
+    template_arg: cg.TemplateArguments,
+    args: TemplateArgsType,
+) -> MockObj:
+    cg.add_define("USE_ESP32_CAMERA_WINDOW")
+    return await _set_window_builder(config, action_id, template_arg, args)
+
+
+@automation.register_action(
+    f"{DOMAIN}.reset_window",
+    automation.ApplyAction,
+    RESET_WINDOW_SCHEMA,
+    synchronous=True,
+)
+async def reset_window_to_code(
+    config: ConfigType,
+    action_id: ID,
+    template_arg: cg.TemplateArguments,
+    args: TemplateArgsType,
+) -> MockObj:
+    cg.add_define("USE_ESP32_CAMERA_WINDOW")
+    return await _reset_window_builder(config, action_id, template_arg, args)
+
+
+FILTER_SOURCE_FILES = filter_source_files_from_defines(
+    {"esp32_camera_window.cpp": "USE_ESP32_CAMERA_WINDOW"}
+)

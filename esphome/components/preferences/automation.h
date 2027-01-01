@@ -1,0 +1,150 @@
+#pragma once
+
+// defines.h MUST be the first include: define-gated action classes exist in this header, and
+// main.cpp placement-news them into sizeof()-sized static buffers -- any TU parsing these class
+// declarations with a different define state gets a different class size (ODR violation, boot
+// crash). Including defines.h first guarantees the gates are resolved from the generated defines.
+#include "esphome/core/defines.h"
+
+#if defined(USE_PREFERENCES_BACKUP) && defined(USE_ESP32)
+
+#include "esphome/components/storage/storage.h"
+#include "preferences_backup.h"  // PrefSelection -- file scope, NOT inside the namespace below
+
+#include "esphome/core/automation.h"
+#include "esphome/core/entity_base.h"
+#include "esphome/core/helpers.h"
+
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace esphome::preferences {
+
+// The actions target the storage KeyValueStorage/RawStorage interfaces; pull the storage
+// namespace in rather than qualifying every reference.
+using namespace esphome::storage;  // NOLINT(google-build-using-namespace)
+
+// preferences.export / preferences.import -- see preferences_backup.h. The selection table
+// (name/key/type/count) is codegen-baked per action instance from its optional `preferences:`
+// list; empty selection = all preferences (hex round-trip, types unknown).
+// The two actions take either a path on a mounted storage (rendered, kv/json) or a raw device
+// plus address (the encoded blob as stored). Codegen picks exactly one and hands the raw variant
+// its window -- the room up to the next region on that device, 0 meaning "to the end of the
+// device", which only the device itself knows.
+template<typename... Ts> class PreferencesJobAction : public Action<Ts...> {
+ public:
+  PreferencesJobAction() { preferences_job_owner(this); }
+  TEMPLATABLE_VALUE(std::string, path)
+  TEMPLATABLE_VALUE(std::string, format)
+  Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
+  Trigger<std::string> *get_error_trigger() { return &this->error_trigger_; }
+  void set_raw_target(RawStorage *device, uint32_t address, uint32_t window) {
+    this->device_ = device;
+    this->address_ = address;
+    this->window_ = window;
+  }
+  void set_selection(const PrefSelection *selection, size_t count, bool restrict_to_selection) {
+    this->selection_ = selection;
+    this->count_ = count;
+    this->restrict_ = restrict_to_selection;
+  }
+  void add_selected_entity(esphome::EntityBase *entity) { this->selected_entities_.push_back(entity); }
+
+  void play_complex(const Ts &...x) override {
+    this->num_running_++;
+    std::string path;
+    bool started;
+    if (this->device_ != nullptr) {
+      started = this->start_raw_(this);
+    } else {
+      path = this->path_.value(x...);
+      const std::string format = this->format_.has_value() ? this->format_.value(x...) : std::string("kv");
+      started = this->start_file_(path.c_str(), format.c_str(), this);
+    }
+    if (started) {
+      this->target_ = std::move(path);
+      this->args_.emplace(x...);
+      return;
+    }
+    this->error_trigger_.trigger(path);
+    this->play_next_(x...);
+  }
+  void play(const Ts &...x) override {}
+
+ protected:
+  using Args = std::tuple<stored_trigger_arg_t<Ts>...>;
+
+  virtual bool start_raw_(void *owner) = 0;
+  virtual bool start_file_(const char *path, const char *format, void *owner) = 0;
+
+  static void job_done_(void *owner, bool success) {
+    auto *self = static_cast<PreferencesJobAction *>(owner);
+    const std::string path = std::move(self->target_);
+    std::optional<Args> args = std::move(self->args_);
+    self->args_.reset();
+    (success ? self->done_trigger_ : self->error_trigger_).trigger(path);
+    if (args.has_value())
+      std::apply([self](auto &...x) { self->play_next_(x...); }, *args);
+  }
+
+  PreferencesScope scope_() const {
+    return {this->selection_, this->count_, this->restrict_, this->selected_entities_.data(),
+            this->selected_entities_.size()};
+  }
+
+  // window 0 = the last region on this device: everything from here to the end of it.
+  uint64_t resolved_window_() {
+    if (this->window_ != 0)
+      return this->window_;
+    RawGeometry geo;
+    this->device_->get_raw_geometry(&geo);
+    return geo.capacity > this->address_ ? geo.capacity - this->address_ : 0;
+  }
+
+  RawStorage *device_{nullptr};
+  uint32_t address_{0};
+  uint32_t window_{0};
+  const PrefSelection *selection_{nullptr};
+  size_t count_{0};
+  bool restrict_{false};
+  std::vector<esphome::EntityBase *> selected_entities_;
+  Trigger<std::string> done_trigger_;
+  Trigger<std::string> error_trigger_;
+  std::string target_;
+  std::optional<Args> args_;
+};
+
+template<typename... Ts> class ExportPreferencesAction : public PreferencesJobAction<Ts...> {
+ protected:
+  bool start_raw_(void *owner) override {
+    return preferences_export_raw_start(this->device_, this->address_, this->resolved_window_(), this->scope_(),
+                                        &PreferencesJobAction<Ts...>::job_done_, owner);
+  }
+  bool start_file_(const char *path, const char *format, void *owner) override {
+    return preferences_export_start(path, format, this->scope_(), &PreferencesJobAction<Ts...>::job_done_, owner);
+  }
+};
+
+template<typename... Ts> class ImportPreferencesAction : public PreferencesJobAction<Ts...> {
+ public:
+  void set_reboot(bool reboot) { this->reboot_ = reboot; }
+
+ protected:
+  bool start_raw_(void *owner) override {
+    return preferences_import_raw_start(this->device_, this->address_, this->resolved_window_(), this->reboot_,
+                                        this->scope_(), &PreferencesJobAction<Ts...>::job_done_, owner);
+  }
+  bool start_file_(const char *path, const char *format, void *owner) override {
+    return preferences_import_start(path, format, this->reboot_, this->scope_(),
+                                    &PreferencesJobAction<Ts...>::job_done_, owner);
+  }
+
+  bool reboot_{false};
+};
+
+}  // namespace esphome::preferences
+
+#endif  // USE_PREFERENCES_BACKUP && USE_ESP32

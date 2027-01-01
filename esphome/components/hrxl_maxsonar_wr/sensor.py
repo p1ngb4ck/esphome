@@ -1,0 +1,30 @@
+import esphome.codegen as cg
+from esphome.components import sensor, uart
+from esphome.const import ICON_ARROW_EXPAND_VERTICAL
+from esphome.types import ConfigType
+
+CODEOWNERS = ["@netmikey"]
+DEPENDENCIES = ["uart"]
+
+hrxlmaxsonarwr_ns = cg.esphome_ns.namespace("hrxl_maxsonar_wr")
+HrxlMaxsonarWrComponent = hrxlmaxsonarwr_ns.class_(
+    "HrxlMaxsonarWrComponent", sensor.Sensor, cg.Component, uart.UARTDevice
+)
+
+CONFIG_SCHEMA = sensor.sensor_schema(
+    HrxlMaxsonarWrComponent,
+    kind=sensor.LENGTH_M,
+    icon=ICON_ARROW_EXPAND_VERTICAL,
+    accuracy_decimals=3,
+).extend(uart.UART_DEVICE_SCHEMA)
+
+FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
+    "hrxl_maxsonar_wr",
+    baud_rate=9600,
+    framing=uart.Framing.F_8N1,
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await uart.new_uart_component(config)
+    await sensor.register_sensor(var, config)

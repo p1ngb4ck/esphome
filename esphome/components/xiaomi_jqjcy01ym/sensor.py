@@ -1,0 +1,55 @@
+import esphome.codegen as cg
+from esphome.components import ble_device_base, sensor, xiaomi_ble
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_BATTERY_LEVEL,
+    CONF_FORMALDEHYDE,
+    CONF_HUMIDITY,
+    CONF_MAC_ADDRESS,
+    CONF_TEMPERATURE,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+    ICON_FLASK_OUTLINE,
+    STATE_CLASS_MEASUREMENT,
+    UNIT_MILLIGRAMS_PER_CUBIC_METER,
+)
+from esphome.types import ConfigType
+
+AUTO_LOAD = ["ble_device_base", "xiaomi_ble"]
+
+xiaomi_jqjcy01ym_ns = cg.esphome_ns.namespace("xiaomi_jqjcy01ym")
+XiaomiJQJCY01YM = xiaomi_jqjcy01ym_ns.class_("XiaomiJQJCY01YM", xiaomi_ble.XiaomiDevice)
+
+CONFIG_SCHEMA = cv.All(
+    ble_device_base.rename_legacy_hub_id("xiaomi_jqjcy01ym"),
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(XiaomiJQJCY01YM),
+            cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
+            cv.Optional(CONF_TEMPERATURE): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE
+            ),
+            cv.Optional(CONF_HUMIDITY): sensor.sensor_schema(
+                kind=sensor.HUMIDITY, accuracy_decimals=0
+            ),
+            cv.Optional(CONF_FORMALDEHYDE): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MILLIGRAMS_PER_CUBIC_METER,
+                icon=ICON_FLASK_OUTLINE,
+                accuracy_decimals=2,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_BATTERY_LEVEL): sensor.sensor_schema(
+                kind=sensor.BATTERY, entity_category=ENTITY_CATEGORY_DIAGNOSTIC
+            ),
+        }
+    ).extend(ble_device_base.BLE_DEVICE_SCHEMA),
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await ble_device_base.new_ble_device(config)
+
+    xiaomi_ble.setup_xiaomi_device(var, config)
+
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_TEMPERATURE, CONF_HUMIDITY, CONF_FORMALDEHYDE, CONF_BATTERY_LEVEL
+    )

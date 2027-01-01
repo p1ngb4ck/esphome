@@ -1,0 +1,87 @@
+#include "cap1188.h"
+#include "esphome/core/log.h"
+#include "esphome/core/hal.h"
+
+namespace esphome::cap1188 {
+
+ESPHOME_LOG_TAG(TAG, "cap1188");
+
+void CAP1188Component::setup() {
+  this->disable_loop();
+
+  // no reset pin
+  if (this->reset_pin_ == nullptr) {
+    this->finish_setup_();
+    return;
+  }
+
+  // reset pin configured so reset before finishing setup
+  setup_output_pin(this->reset_pin_, false);
+  // delay after reset pin write
+  this->set_timeout(100, [this]() {
+    this->reset_pin_->digital_write(true);
+    // delay after reset pin write
+    this->set_timeout(100, [this]() {
+      this->reset_pin_->digital_write(false);
+      // delay after reset pin write
+      this->set_timeout(100, [this]() { this->finish_setup_(); });
+    });
+  });
+}
+
+void CAP1188Component::finish_setup_() {
+  // Check if CAP1188 is actually connected
+  this->read_byte(CAP1188_PRODUCT_ID, &this->cap1188_product_id_);
+  this->read_byte(CAP1188_MANUFACTURE_ID, &this->cap1188_manufacture_id_);
+  this->read_byte(CAP1188_REVISION, &this->cap1188_revision_);
+
+  if ((this->cap1188_product_id_ != 0x50) || (this->cap1188_manufacture_id_ != 0x5D)) {
+    this->mark_failed(LOG_STR("Product ID or Manufacture ID of the connected device does not match a known CAP1188"));
+    return;
+  }
+
+  // Set sensitivity
+  // The threshold replaces the upper nibble and is ORed into the lower one, as before
+  this->update_register(CAP1188_SENSITIVITY, 0xF0 | this->touch_threshold_, this->touch_threshold_);
+
+  // Allow multiple touches
+  this->write_byte(CAP1188_MULTI_TOUCH, this->allow_multiple_touches_);
+
+  // Have LEDs follow touches
+  this->write_byte(CAP1188_LED_LINK, 0xFF);
+
+  // Speed up a bit
+  this->write_byte(CAP1188_STAND_BY_CONFIGURATION, 0x30);
+
+  // Setup successful, so enable loop
+  this->enable_loop();
+}
+
+void CAP1188Component::dump_config() {
+  ESP_LOGCONFIG(TAG,
+                "CAP1188:\n"
+                "  Product ID: 0x%x\n"
+                "  Manufacture ID: 0x%x\n"
+                "  Revision ID: 0x%x",
+                this->cap1188_product_id_, this->cap1188_manufacture_id_, this->cap1188_revision_);
+  LOG_I2C_DEVICE(this);
+  LOG_PIN("  Reset Pin: ", this->reset_pin_);
+}
+
+void CAP1188Component::loop() {
+  uint8_t touched = 0;
+
+  // On a failed read the channels keep their state instead of reporting a release
+  if (!this->status_comm_result(this->read_byte(CAP1188_SENSOR_INPUT_STATUS, &touched)))
+    return;
+
+  if (touched)
+    this->update_register(CAP1188_MAIN, CAP1188_MAIN_INT, 0);
+
+#ifdef USE_CAP1188_CHANNELS_PUBLISHER
+  if (this->channels_publisher_ != nullptr)
+    this->channels_publisher_(touched);
+#endif
+}
+
+}  // namespace esphome::cap1188

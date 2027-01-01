@@ -1,0 +1,171 @@
+#pragma once
+
+#include "esphome/components/improv_base/improv_base.h"
+#include "esphome/components/logger/logger.h"
+#include "esphome/components/network/util.h"
+#include "esphome/core/component.h"
+#include "esphome/core/defines.h"
+#include "esphome/core/helpers.h"
+#ifdef USE_IMPROV_SERIAL
+#include <improv.h>
+#include <memory>
+#include <span>
+
+#if defined(USE_WIFI) && !defined(USE_ESP32)
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+#if defined(USE_ESP32) || defined(USE_WIFI)
+#define IMPROV_SERIAL_WIFI
+#endif
+#if defined(USE_ETHERNET) && !defined(USE_ESP32)
+#include "esphome/components/ethernet/ethernet_component.h"
+#endif
+#if defined(USE_NETWORK) && defined(USE_ESP32)
+#include "esphome/components/network/network_component.h"
+#endif
+
+#ifdef USE_IMPROV_SERIAL_UART
+#include "esphome/components/uart/uart_component.h"
+#endif
+
+namespace esphome::improv_serial {
+
+static constexpr uint16_t IMPROV_SERIAL_TIMEOUT = 100;
+// "IMPROV", version, type, length
+static constexpr size_t FRAME_HEADER_SIZE = 9;
+
+#ifdef IMPROV_SERIAL_WIFI
+// Wi-Fi connect failure timers: a fresh provision reports at 30 s (stock behavior), while
+// switching networks on an already-connected device (disconnect + reconnect) can legitimately
+// take longer; 90 s matches improv_ble's default wifi_timeout.
+static constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 30000;
+static constexpr uint32_t WIFI_SWITCH_TIMEOUT_MS = 90000;
+// Attempts given before reporting; one can meet a busy access point or be a hidden network's first try
+static constexpr uint8_t WIFI_CONNECT_ATTEMPT_LIMIT = 2;
+#endif
+
+// The serial frame length field is one byte
+static constexpr size_t MAX_SERIAL_RESPONSE = 255;
+// Header, payload, checksum
+static constexpr size_t MAX_FRAME_SIZE = FRAME_HEADER_SIZE + MAX_SERIAL_RESPONSE + 1;
+// command + data length + trailing byte
+static constexpr size_t RPC_RESPONSE_OVERHEAD = 3;
+static constexpr size_t MAX_SERIAL_PAYLOAD = MAX_SERIAL_RESPONSE - RPC_RESPONSE_OVERHEAD;
+#if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)
+// length byte + "http://" + IPv4 + ":" + port. Reserves the first URL only; a device with
+// several interfaces online adds the rest best-effort and warns if one no longer fits.
+static constexpr size_t WEBSERVER_URL_RESERVE = 1 + 7 + 15 + 1 + 5;
+#else
+static constexpr size_t WEBSERVER_URL_RESERVE = 0;
+#endif
+// Entry budget minus its own length byte
+static constexpr size_t MAX_NEXT_URL_LEN = MAX_SERIAL_PAYLOAD - WEBSERVER_URL_RESERVE - 1;
+
+static_assert(MAX_SERIAL_RESPONSE <= improv::RPC_RESPONSE_MAX_SIZE, "builder buffer too small for the frame");
+
+class ImprovSerialComponent final : public Component, public improv_base::ImprovBase {
+ public:
+#if defined(IMPROV_SERIAL_IDENTITY_NAMESPACE) && defined(USE_PREFERENCES_BACKUP)
+  ImprovSerialComponent();
+#endif
+  void setup() override;
+  void loop() override;
+  void dump_config() override;
+
+  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+
+  /// Runs a whole frame as if it had come over the serial port
+  void take_frame(const uint8_t *data, size_t size);
+
+#ifdef USE_IMPROV_SERIAL_UART
+  void set_uart(uart::UARTComponent *uart) { this->uart_ = uart; }
+#endif
+
+ protected:
+  bool parse_improv_serial_byte_(uint8_t byte);
+  bool parse_improv_payload_(improv::ImprovCommand &command);
+  bool network_rpc_(uint8_t code);
+  bool command_rpc_(uint8_t code);
+  void command_free_(bool request, bool answer);
+  void command_send_(uint8_t code, size_t offset);
+  static void command_answer_(void *context, bool success, const char *error, const uint8_t *data, size_t length);
+#ifdef IMPROV_SERIAL_IDENTITY_NAMESPACE
+  bool identity_rpc_(uint8_t code);
+#endif
+  std::vector<std::string> rpc_strings_() const;
+  void send_ack_(uint8_t code);
+#ifdef IMPROV_SERIAL_WIFI
+  void provision_(const std::string &ssid, const std::string &password, bool hidden, const network::IPAddress *manual);
+#endif
+  /// Free the frame buffer; a session holds it only while a frame is arriving.
+  void reset_rx_buffer_() {
+    this->rx_buffer_.reset();
+    this->rx_len_ = 0;
+  }
+
+  bool send_state_() { return this->send_state_byte_(improv::TYPE_CURRENT_STATE, this->state_); }
+  bool set_state_(improv::State state);
+  bool send_state_byte_(improv::ImprovSerialType type, uint8_t value);
+  void set_error_(improv::Error error) { this->send_state_byte_(improv::TYPE_ERROR_STATE, error); }
+  bool send_response_(std::span<const uint8_t> response);
+#ifdef IMPROV_SERIAL_WIFI
+  void on_wifi_connect_failed_();
+#endif
+
+#if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)
+  /// Append one web server URL per interface that has a usable IPv4. With wifi_first the Wi-Fi
+  /// URL leads, for responses to Wi-Fi provisioning; otherwise interfaces go in priority order.
+  void add_webserver_urls_(improv::RpcResponseBuilder &builder, [[maybe_unused]] bool wifi_first);
+#endif
+  void send_settings_response_(improv::Command command);
+  void send_version_info_();
+
+  ESPHOME_ALWAYS_INLINE bool read_byte_(uint8_t &byte) {
+#ifdef USE_IMPROV_SERIAL_UART
+    return this->uart_->available() && this->uart_->read_byte(&byte);
+#elif defined(USE_LOGGER_CONSOLE)
+    return logger::global_logger->console_read(byte);
+#else
+    return false;
+#endif
+  }
+  ESPHOME_ALWAYS_INLINE bool write_(std::span<const uint8_t> data) {
+#ifdef USE_IMPROV_SERIAL_UART
+    this->uart_->write_array(data.data(), data.size());
+#elif defined(USE_LOGGER_CONSOLE)
+    // A short write means the host stopped reading; the caller drops the rest of the frame
+    return logger::global_logger->console_write(data.data(), data.size()) == data.size();
+#endif
+    return true;
+  }
+
+#ifdef USE_IMPROV_SERIAL_UART
+  uart::UARTComponent *uart_{nullptr};
+#endif
+
+  RAMUniquePtr<uint8_t[]> rx_buffer_;
+  uint32_t last_read_byte_{0};
+  bool wifi_state_pending_{false};
+  void wifi_state_();
+  char *command_request_{nullptr};
+  char *command_answer_text_{nullptr};
+  uint32_t command_request_size_{0};
+  uint32_t command_name_size_{0};
+  uint32_t command_filled_{0};
+  uint32_t command_answer_size_{0};
+  uint32_t command_answer_length_{0};
+  bool command_running_{false};
+#ifdef IMPROV_SERIAL_WIFI
+  std::string connecting_ssid_;
+  std::string connecting_password_;
+#endif
+  improv::State state_{improv::STATE_AUTHORIZED};
+  uint16_t rx_len_{0};
+};
+
+extern ImprovSerialComponent
+    *global_improv_serial_component;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+}  // namespace esphome::improv_serial
+
+#endif

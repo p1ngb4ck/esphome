@@ -1,0 +1,71 @@
+import esphome.codegen as cg
+from esphome.components import sensor, uart
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_CO2,
+    CONF_FORMALDEHYDE,
+    CONF_HUMIDITY,
+    CONF_PM_2_5,
+    CONF_PM_10_0,
+    CONF_TEMPERATURE,
+    CONF_TVOC,
+    DEVICE_CLASS_VOLATILE_ORGANIC_COMPOUNDS,
+    ICON_CHEMICAL_WEAPON,
+    ICON_FLASK,
+    ICON_MOLECULE_CO2,
+    STATE_CLASS_MEASUREMENT,
+    UNIT_MICROGRAMS_PER_CUBIC_METER,
+)
+from esphome.types import ConfigType
+
+DEPENDENCIES = ["uart"]
+
+sm300d2_ns = cg.esphome_ns.namespace("sm300d2")
+SM300D2Sensor = sm300d2_ns.class_("SM300D2Sensor", cg.PollingComponent, uart.UARTDevice)
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(SM300D2Sensor),
+            cv.Optional(CONF_CO2): sensor.sensor_schema(
+                kind=sensor.CARBON_DIOXIDE, icon=ICON_MOLECULE_CO2
+            ),
+            cv.Optional(CONF_FORMALDEHYDE): sensor.sensor_schema(
+                kind=sensor.MASS_CONCENTRATION, icon=ICON_FLASK
+            ),
+            cv.Optional(CONF_TVOC): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MICROGRAMS_PER_CUBIC_METER,
+                icon=ICON_CHEMICAL_WEAPON,
+                accuracy_decimals=0,
+                device_class=DEVICE_CLASS_VOLATILE_ORGANIC_COMPOUNDS,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_PM_2_5): sensor.sensor_schema(kind=sensor.PM25),
+            cv.Optional(CONF_PM_10_0): sensor.sensor_schema(kind=sensor.PM10),
+            cv.Optional(CONF_TEMPERATURE): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE
+            ),
+            cv.Optional(CONF_HUMIDITY): sensor.sensor_schema(kind=sensor.HUMIDITY),
+        }
+    )
+    .extend(cv.polling_component_schema("60s"))
+    .extend(uart.UART_DEVICE_SCHEMA)
+)
+
+FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
+    "sm300d2", baud_rate=9600, require_rx=True, framing=uart.Framing.F_8N1
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await uart.new_uart_component(config)
+
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_CO2,
+        CONF_FORMALDEHYDE,
+        CONF_TVOC,
+        CONF_PM_2_5,
+        CONF_PM_10_0,
+        CONF_TEMPERATURE,
+        CONF_HUMIDITY,
+    )

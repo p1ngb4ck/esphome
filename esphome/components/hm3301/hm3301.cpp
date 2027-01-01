@@ -1,0 +1,80 @@
+#include "esphome/core/log.h"
+#include "esphome/core/helpers.h"
+#include "hm3301.h"
+
+namespace esphome::hm3301 {
+
+ESPHOME_LOG_TAG(TAG, "hm3301.sensor");
+
+static const uint8_t PM_1_0_VALUE_INDEX = 5;
+static const uint8_t PM_2_5_VALUE_INDEX = 6;
+static const uint8_t PM_10_0_VALUE_INDEX = 7;
+
+void HM3301Component::setup() {
+  if (i2c::ERROR_OK != this->write(&SELECT_COMM_CMD, 1)) {
+    error_code_ = ERROR_COMM;
+    this->mark_failed();
+    return;
+  }
+}
+
+void HM3301Component::dump_config() {
+  ESP_LOGCONFIG(TAG, "HM3301:");
+  LOG_I2C_DEVICE(this);
+  if (error_code_ == ERROR_COMM) {
+    ESP_LOGE(TAG, ESP_LOG_MSG_COMM_FAIL);
+  }
+
+  LOG_SENSOR("  ", "PM1.0", this->pm_1_0_sensor_);
+  LOG_SENSOR("  ", "PM2.5", this->pm_2_5_sensor_);
+  LOG_SENSOR("  ", "PM10.0", this->pm_10_0_sensor_);
+}
+
+void HM3301Component::update() {
+  if (this->read(data_buffer_, 29) != i2c::ERROR_OK) {
+    ESP_LOGW(TAG, "Read result failed");
+    this->status_set_warning();
+    return;
+  }
+
+  if (!this->validate_checksum_(data_buffer_)) {
+    ESP_LOGW(TAG, "Checksum validation failed");
+    this->status_set_warning();
+    return;
+  }
+
+  int16_t pm_1_0_value = -1;
+  if (this->pm_1_0_sensor_ != nullptr) {
+    pm_1_0_value = get_sensor_value_(data_buffer_, PM_1_0_VALUE_INDEX);
+  }
+
+  int16_t pm_2_5_value = -1;
+  if (this->pm_2_5_sensor_ != nullptr) {
+    pm_2_5_value = get_sensor_value_(data_buffer_, PM_2_5_VALUE_INDEX);
+  }
+
+  int16_t pm_10_0_value = -1;
+  if (this->pm_10_0_sensor_ != nullptr) {
+    pm_10_0_value = get_sensor_value_(data_buffer_, PM_10_0_VALUE_INDEX);
+  }
+
+  if (pm_1_0_value != -1) {
+    this->pm_1_0_sensor_->publish_state(pm_1_0_value);
+  }
+  if (pm_2_5_value != -1) {
+    this->pm_2_5_sensor_->publish_state(pm_2_5_value);
+  }
+  if (pm_10_0_value != -1) {
+    this->pm_10_0_sensor_->publish_state(pm_10_0_value);
+  }
+
+  this->status_clear_warning();
+}
+
+bool HM3301Component::validate_checksum_(const uint8_t *data) { return sum_bytes(data, 28) == data[28]; }
+
+uint16_t HM3301Component::get_sensor_value_(const uint8_t *data, uint8_t i) {
+  return encode_uint16(data[i * 2], data[i * 2 + 1]);
+}
+
+}  // namespace esphome::hm3301

@@ -1,0 +1,49 @@
+import esphome.codegen as cg
+from esphome.components import i2c, sensor
+import esphome.config_validation as cv
+from esphome.const import CONF_GAIN, CONF_INTEGRATION_TIME
+from esphome.types import ConfigType
+
+DEPENDENCIES = ["i2c"]
+
+tsl2561_ns = cg.esphome_ns.namespace("tsl2561")
+TSL2561IntegrationTime = tsl2561_ns.enum("TSL2561IntegrationTime")
+INTEGRATION_TIMES = {
+    14: TSL2561IntegrationTime.TSL2561_INTEGRATION_14MS,
+    101: TSL2561IntegrationTime.TSL2561_INTEGRATION_101MS,
+    402: TSL2561IntegrationTime.TSL2561_INTEGRATION_402MS,
+}
+
+TSL2561Gain = tsl2561_ns.enum("TSL2561Gain")
+GAINS = TSL2561Gain.options("1X", "16X", prefix="TSL2561_GAIN_")
+
+CONF_IS_CS_PACKAGE = "is_cs_package"
+
+
+TSL2561Sensor = tsl2561_ns.class_(
+    "TSL2561Sensor", sensor.Sensor, cg.PollingComponent, i2c.I2CDevice
+)
+
+CONFIG_SCHEMA = (
+    sensor.sensor_schema(TSL2561Sensor, kind=sensor.ILLUMINANCE, accuracy_decimals=1)
+    .extend(
+        {
+            cv.Optional(CONF_INTEGRATION_TIME, default="402ms"): cv.time_period_enum(
+                INTEGRATION_TIMES
+            ),
+            cv.Optional(CONF_GAIN, default="1X"): cv.enum(GAINS, upper=True),
+            cv.Optional(CONF_IS_CS_PACKAGE, default=False): cv.boolean,
+        }
+    )
+    .extend(cv.polling_component_schema("60s"))
+    .extend(i2c.i2c_device_schema(0x39))
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await i2c.new_i2c_component(config)
+    await sensor.register_sensor(var, config)
+
+    cg.add(var.set_integration_time(config[CONF_INTEGRATION_TIME]))
+    cg.add(var.set_gain(config[CONF_GAIN]))
+    cg.add(var.set_is_cs_package(config[CONF_IS_CS_PACKAGE]))

@@ -1,0 +1,104 @@
+import esphome.codegen as cg
+from esphome.components import sensor, spi
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_CURRENT,
+    CONF_FORWARD_ACTIVE_ENERGY,
+    CONF_FREQUENCY,
+    CONF_LINE_FREQUENCY,
+    CONF_POWER,
+    CONF_POWER_FACTOR,
+    CONF_REACTIVE_POWER,
+    CONF_REVERSE_ACTIVE_ENERGY,
+    CONF_VOLTAGE,
+    ICON_CURRENT_AC,
+)
+from esphome.types import ConfigType
+
+CONF_METER_CONSTANT = "meter_constant"
+CONF_PL_CONST = "pl_const"
+CONF_GAIN_PGA = "gain_pga"
+CONF_GAIN_METERING = "gain_metering"
+CONF_GAIN_VOLTAGE = "gain_voltage"
+CONF_GAIN_CT = "gain_ct"
+LINE_FREQS = {
+    "50HZ": 50,
+    "60HZ": 60,
+}
+PGA_GAINS = {
+    "1X": 0x4,
+    "4X": 0x0,
+    "8X": 0x1,
+    "16X": 0x2,
+    "24X": 0x3,
+}
+
+atm90e26_ns = cg.esphome_ns.namespace("atm90e26")
+ATM90E26Component = atm90e26_ns.class_(
+    "ATM90E26Component", cg.PollingComponent, spi.SPIDevice
+)
+
+CONFIG_SCHEMA = (
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(ATM90E26Component),
+            cv.Optional(CONF_VOLTAGE): sensor.sensor_schema(
+                kind=sensor.VOLTAGE, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_CURRENT): sensor.sensor_schema(
+                kind=sensor.CURRENT, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_POWER): sensor.sensor_schema(
+                kind=sensor.POWER, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_REACTIVE_POWER): sensor.sensor_schema(
+                kind=sensor.REACTIVE_POWER, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_POWER_FACTOR): sensor.sensor_schema(
+                kind=sensor.POWER_FACTOR, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_FORWARD_ACTIVE_ENERGY): sensor.sensor_schema(
+                kind=sensor.ENERGY_WH, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_REVERSE_ACTIVE_ENERGY): sensor.sensor_schema(
+                kind=sensor.ENERGY_WH, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_FREQUENCY): sensor.sensor_schema(
+                kind=sensor.FREQUENCY, icon=ICON_CURRENT_AC, accuracy_decimals=1
+            ),
+            cv.Required(CONF_LINE_FREQUENCY): cv.enum(LINE_FREQS, upper=True),
+            cv.Required(CONF_METER_CONSTANT): cv.positive_float,
+            cv.Optional(CONF_PL_CONST, default=1429876): cv.uint32_t,
+            cv.Optional(CONF_GAIN_METERING, default=7481): cv.uint16_t,
+            cv.Optional(CONF_GAIN_VOLTAGE, default=26400): cv.int_range(
+                min=0, max=32767
+            ),
+            cv.Optional(CONF_GAIN_CT, default=31251): cv.uint16_t,
+            cv.Optional(CONF_GAIN_PGA, default="1X"): cv.enum(PGA_GAINS, upper=True),
+        }
+    )
+    .extend(cv.polling_component_schema("60s"))
+    .extend(spi.spi_device_schema())
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await spi.new_spi_component(config)
+
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_VOLTAGE,
+        CONF_CURRENT,
+        CONF_POWER,
+        CONF_REACTIVE_POWER,
+        CONF_POWER_FACTOR,
+        CONF_FORWARD_ACTIVE_ENERGY,
+        CONF_REVERSE_ACTIVE_ENERGY,
+        CONF_FREQUENCY,
+    )
+    cg.add(var.set_line_freq(config[CONF_LINE_FREQUENCY]))
+    cg.add(var.set_meter_constant(config[CONF_METER_CONSTANT]))
+    cg.add(var.set_pl_const(config[CONF_PL_CONST]))
+    cg.add(var.set_gain_metering(config[CONF_GAIN_METERING]))
+    cg.add(var.set_gain_voltage(config[CONF_GAIN_VOLTAGE]))
+    cg.add(var.set_gain_ct(config[CONF_GAIN_CT]))
+    cg.add(var.set_gain_pga(config[CONF_GAIN_PGA]))

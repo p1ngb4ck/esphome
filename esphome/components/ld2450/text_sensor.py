@@ -1,0 +1,64 @@
+import esphome.codegen as cg
+from esphome.components import text_sensor
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_DIRECTION,
+    CONF_ID,
+    CONF_MAC_ADDRESS,
+    CONF_VERSION,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+    ENTITY_CATEGORY_NONE,
+    ICON_BLUETOOTH,
+    ICON_CHIP,
+    ICON_SIGN_DIRECTION,
+)
+from esphome.types import ConfigType
+
+from . import CONF_LD2450_ID, CONF_XY, TARGET_KEYS, LD2450Component, uses_target_xy
+
+DEPENDENCIES = ["ld2450"]
+
+ICON_CROSSHAIRS_GPS = "mdi:crosshairs-gps"
+
+CONFIG_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(CONF_ID): cv.declare_id(cg.EntityBase),
+        cv.GenerateID(CONF_LD2450_ID): cv.use_id(LD2450Component),
+        cv.Optional(CONF_VERSION): text_sensor.text_sensor_schema(
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            icon=ICON_CHIP,
+        ),
+        cv.Optional(CONF_MAC_ADDRESS): text_sensor.text_sensor_schema(
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            icon=ICON_BLUETOOTH,
+        ),
+    }
+)
+
+CONFIG_SCHEMA = CONFIG_SCHEMA.extend(
+    cv.indexed_keys(
+        TARGET_KEYS,
+        cv.Schema(
+            {
+                cv.Optional(CONF_DIRECTION): text_sensor.text_sensor_schema(
+                    entity_category=ENTITY_CATEGORY_NONE,
+                    icon=ICON_SIGN_DIRECTION,
+                ),
+                cv.Optional(CONF_XY): text_sensor.text_sensor_schema(
+                    entity_category=ENTITY_CATEGORY_NONE,
+                    icon=ICON_CROSSHAIRS_GPS,
+                    filters=text_sensor.timeout_throttle_filters("NA"),
+                ),
+            }
+        ),
+    )
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    hub = await cg.get_variable(config[CONF_LD2450_ID])
+    text_sensors = text_sensor.sub_text_sensors(config, hub=hub)
+    await text_sensors.each(CONF_VERSION, CONF_MAC_ADDRESS)
+    if uses_target_xy(config):
+        cg.add_define("USE_LD2450_TARGET_XY")
+    await text_sensors.indexed(TARGET_KEYS, CONF_DIRECTION, CONF_XY, prefix="target")

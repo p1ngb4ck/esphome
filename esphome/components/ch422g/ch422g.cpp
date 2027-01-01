@@ -1,0 +1,108 @@
+#include "ch422g.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
+
+namespace esphome::ch422g {
+
+static const uint8_t CH422G_REG_MODE = 0x24;
+static const uint8_t CH422G_MODE_OUTPUT = 0x01;      // enables output mode on 0-7
+static const uint8_t CH422G_MODE_OPEN_DRAIN = 0x04;  // enables open drain mode on 8-11
+static const uint8_t CH422G_REG_IN = 0x26;           // read reg for input bits
+static const uint8_t CH422G_REG_OUT = 0x38;          // write reg for output bits 0-7
+static const uint8_t CH422G_REG_OUT_UPPER = 0x23;    // write reg for output bits 8-11
+
+ESPHOME_LOG_TAG(TAG, "ch422g");
+
+void CH422GComponent::setup() {
+  // set outputs before mode
+  this->write_outputs_();
+  // Set mode and check for errors
+  if (!this->set_mode_(this->mode_value_) || !this->read_inputs_()) {
+    ESP_LOGE(TAG, "CH422G not detected at 0x%02X", this->address_);
+    this->mark_failed(LOG_STR(ESP_LOG_MSG_COMM_FAIL));
+    return;
+  }
+
+  ESP_LOGCONFIG(TAG, "Initialization complete. Warning: %d, Error: %d", this->status_has_warning(),
+                this->status_has_error());
+}
+
+void CH422GComponent::loop() {
+  // Clear all the previously read flags.
+  this->pin_read_flags_ = 0x00;
+}
+
+void CH422GComponent::dump_config() {
+  ESP_LOGCONFIG(TAG, "CH422G:");
+  LOG_I2C_DEVICE(this)
+}
+
+void CH422GComponent::pin_mode(uint8_t pin, gpio::Flags flags) {
+  if (pin < 8) {
+    if (flags & gpio::FLAG_OUTPUT) {
+      this->mode_value_ |= CH422G_MODE_OUTPUT;
+    }
+  } else {
+    if (flags & gpio::FLAG_OPEN_DRAIN) {
+      this->mode_value_ |= CH422G_MODE_OPEN_DRAIN;
+    }
+  }
+}
+
+bool CH422GComponent::digital_read(uint8_t pin) {
+  if (this->pin_read_flags_ == 0 || this->pin_read_flags_ & (1 << pin)) {
+    // Read values on first access or in case it's being read again in the same loop
+    this->read_inputs_();
+  }
+
+  this->pin_read_flags_ |= (1 << pin);
+  return (this->input_bits_ & (1 << pin)) != 0;
+}
+
+void CH422GComponent::digital_write(uint8_t pin, bool value) {
+  assign_bits(this->output_bits_, 1 << pin, value);
+  this->write_outputs_();
+}
+
+bool CH422GComponent::read_inputs_() {
+  if (this->is_failed()) {
+    return false;
+  }
+  uint8_t result{};
+  bool ok;
+  // reading inputs requires the chip to be in input mode, possibly temporarily.
+  if (this->mode_value_ & CH422G_MODE_OUTPUT) {
+    ok = this->set_mode_(this->mode_value_ & ~CH422G_MODE_OUTPUT) && this->read_reg_(CH422G_REG_IN, &result);
+    ok &= this->set_mode_(this->mode_value_);  // restore output mode even when the read failed
+  } else {
+    ok = this->read_reg_(CH422G_REG_IN, &result);
+  }
+  if (!this->status_comm_result(ok))
+    return false;
+  this->input_bits_ = result;
+  return true;
+}
+
+// Write a register. Can't use the standard write_byte() method because there is no single pre-configured i2c address.
+// Both only set the warning; the caller clears it after its last step.
+bool CH422GComponent::write_reg_(uint8_t reg, uint8_t value) {
+  return this->status_comm_check(this->bus_->write_readv(reg, &value, 1, nullptr, 0) == i2c::ERROR_OK);
+}
+
+bool CH422GComponent::read_reg_(uint8_t reg, uint8_t *value) {
+  return this->status_comm_check(this->bus_->write_readv(reg, nullptr, 0, value, 1) == i2c::ERROR_OK);
+}
+
+bool CH422GComponent::set_mode_(uint8_t mode) { return this->write_reg_(CH422G_REG_MODE, mode); }
+
+bool CH422GComponent::write_outputs_() {
+  return this->status_comm_result(
+      this->write_reg_(CH422G_REG_OUT, static_cast<uint8_t>(this->output_bits_)) &&
+      this->write_reg_(CH422G_REG_OUT_UPPER, static_cast<uint8_t>(this->output_bits_ >> 8)));
+}
+
+float CH422GComponent::get_setup_priority() const { return setup_priority::IO; }
+
+}  // namespace esphome::ch422g
+
+ESPHOME_EXPANDER_PIN_SUMMARY(esphome::ch422g::CH422GComponent, "EXIO%u via CH422G")

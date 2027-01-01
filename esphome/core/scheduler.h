@@ -1,0 +1,615 @@
+#pragma once
+
+#include "esphome/core/defines.h"
+#include <cstring>
+#include <string>
+#include <vector>
+#ifdef ESPHOME_THREAD_MULTI_ATOMICS
+#include <atomic>
+#endif
+
+#include "esphome/core/component.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/scheduler_callback.h"
+#include "esphome/core/time_64.h"
+
+namespace esphome {
+
+class Component;
+
+#ifdef ESPHOME_DEBUG_SCHEDULER
+/// The scheduler's log tag, so a logger on_message automation can skip the scheduler's own debug lines
+extern const char *const SCHEDULER_LOG_TAG;
+#endif
+
+class Scheduler {
+  // Allow DelayAction to call set_timer_common_ with skip_cancel=true for parallel script delays.
+  // This is needed to fix issue #10264 where parallel scripts with delays interfere with each other.
+  // We use friend instead of a public API because skip_cancel is dangerous - it can cause delays
+  // to accumulate and overload the scheduler if misused.
+  template<typename... Ts> friend class DelayAction;
+  friend uintptr_t SchedulerCallback::item_key(const SchedulerCallback *self);  // reads the item holding a callback
+
+ public:
+  /// Random delay in [0, min(interval / 2, 5 s)) before an interval's first run.
+  static uint32_t __attribute__((noinline)) calculate_interval_offset(uint32_t interval);
+
+  /** Set a timeout with a const char* name.
+   *
+   * IMPORTANT: The provided name pointer must remain valid for the lifetime of the scheduler item.
+   * This means the name should be:
+   *   - A string literal (e.g., "update")
+   *   - A static const char* variable
+   *   - A pointer with lifetime >= the scheduled task
+   */
+  void set_timeout(Component *component, const char *name, uint32_t timeout, SchedulerCallback &&func);
+  /// Set a timeout with a numeric ID (zero heap allocation)
+  void set_timeout(Component *component, uint32_t id, uint32_t timeout, SchedulerCallback &&func);
+  /// Set a timeout with an internal scheduler ID (separate namespace from component NUMERIC_ID)
+  void set_timeout(Component *component, InternalSchedulerID id, uint32_t timeout, SchedulerCallback &&func) {
+    this->set_timer_common_(component, SchedulerItem::TIMEOUT, NameType::NUMERIC_ID_INTERNAL, static_cast<uint32_t>(id),
+                            timeout, std::move(func));
+  }
+
+  bool cancel_timeout(Component *component, const char *name);
+  bool cancel_timeout(Component *component, uint32_t id);
+  bool cancel_timeout(Component *component, InternalSchedulerID id) {
+    return this->cancel_item_(component, NameType::NUMERIC_ID_INTERNAL, static_cast<uint32_t>(id),
+                              SchedulerItem::TIMEOUT);
+  }
+
+  /** Set an interval with a const char* name.
+   *
+   * IMPORTANT: The provided name pointer must remain valid for the lifetime of the scheduler item.
+   * This means the name should be:
+   *   - A string literal (e.g., "update")
+   *   - A static const char* variable
+   *   - A pointer with lifetime >= the scheduled task
+   */
+  void set_interval(Component *component, const char *name, uint32_t interval, SchedulerCallback &&func);
+  /// Set an interval with a numeric ID (zero heap allocation)
+  void set_interval(Component *component, uint32_t id, uint32_t interval, SchedulerCallback &&func);
+  /// Set an interval with an internal scheduler ID (separate namespace from component NUMERIC_ID)
+  void set_interval(Component *component, InternalSchedulerID id, uint32_t interval, SchedulerCallback &&func) {
+    this->set_timer_common_(component, SchedulerItem::INTERVAL, NameType::NUMERIC_ID_INTERNAL,
+                            static_cast<uint32_t>(id), interval, std::move(func));
+  }
+
+  bool cancel_interval(Component *component, const char *name);
+  bool cancel_interval(Component *component, uint32_t id);
+  bool cancel_interval(Component *component, InternalSchedulerID id) {
+    return this->cancel_item_(component, NameType::NUMERIC_ID_INTERNAL, static_cast<uint32_t>(id),
+                              SchedulerItem::INTERVAL);
+  }
+
+  /// Get 64-bit millisecond timestamp (handles 32-bit millis() rollover)
+  uint64_t millis_64() { return esphome::millis_64(); }
+
+  // Calculate when the next scheduled item should run.
+  // @param now On ESP32, unused for 64-bit extension (native); on other platforms, extended to 64-bit via rollover.
+  // Returns the time in milliseconds until the next scheduled item, or nullopt if no items.
+  // This method performs cleanup of removed items before checking the schedule.
+  // IMPORTANT: This method should only be called from the main thread (loop task).
+  optional<uint32_t> next_schedule_in(uint32_t now);
+
+  // Execute all scheduled items that are ready
+  // @param now Fresh timestamp from millis() - must not be stale/cached
+  // @return Timestamp of the last item that ran, or `now` unchanged if none ran.
+  uint32_t call(uint32_t now);
+
+  // Reclaim memory held by the post-boot peak. Frees every SchedulerItem in the
+  // recycle freelist and shrinks items_/to_add_/defer_queue_ vector capacity to
+  // their current sizes (std::vector grows by doubling and otherwise retains the
+  // peak). Live items in those vectors are preserved.
+  void trim_freelist();
+
+  // Move items from to_add_ into the main heap.
+  // IMPORTANT: This method should only be called from the main thread (loop task).
+  // Inlined: the fast path (nothing to add) is just an atomic load / empty check.
+  // The lock-free fast path uses to_add_count_ or to_add_.empty()
+  // (single-threaded). This is safe because the main loop is the only thread
+  // that reads to_add_ without holding lock_; other threads may read it only
+  // while holding the mutex (e.g. cancel_item_locked_).
+  inline void ESPHOME_ALWAYS_INLINE HOT process_to_add() {
+    if (this->to_add_empty_())
+      return;
+    this->process_to_add_slow_path_();
+  }
+
+  // Name storage type discriminator for SchedulerItem
+  // Used to distinguish between static strings, hashed strings, numeric IDs, internal numeric IDs,
+  // and self-keyed pointers (caller-supplied `void *`, typically `this`).
+  enum class NameType : uint8_t {
+    STATIC_STRING = 0,        // const char* pointer to static/flash storage
+    HASHED_STRING = 1,        // uint32_t FNV-1a hash of a runtime string
+    NUMERIC_ID = 2,           // uint32_t numeric identifier (component-level)
+    NUMERIC_ID_INTERNAL = 3,  // uint32_t numeric identifier (core/internal, separate namespace)
+    SELF_POINTER = 4          // void* caller-supplied key (typically `this`); pointer equality
+  };
+
+  /** Self-keyed timeout. The cancellation key is `self` (typically the caller's `this`).
+   *
+   * Use this when the caller schedules at most one timer of a single purpose at a time and
+   * does not need a `Component` for `is_failed()` skip or log source attribution. Lets
+   * small classes drop `Component` inheritance entirely when their only Component dependency
+   * was the per-instance scheduler key.
+   *
+   * NOT applied for self-keyed items:
+   *  - `is_failed()` skip — callbacks always fire (no Component to consult).
+   *  - Log source attribution — logs use a generic "self:0x…" label.
+   *
+   * If you need either of those, use the existing `(Component *, id)` overloads.
+   */
+  void set_timeout(const void *self, uint32_t timeout, SchedulerCallback &&func);
+  /// Self-keyed interval. See set_timeout(const void *, ...) for semantics.
+  void set_interval(const void *self, uint32_t interval, SchedulerCallback &&func);
+  bool cancel_timeout(const void *self);
+  bool cancel_interval(const void *self);
+  void cancel_component(Component *component);
+  void release_owned(bool (*owns)(const void *address, void *ctx), void *ctx);
+
+ protected:
+  struct SchedulerItem {
+    // First, so a callback's address is its item's (see SchedulerCallback::item_key)
+    SchedulerCallback callback;  // owns a boxed callable's heap copy until release_()
+    // Ordered by size to minimize padding. Mutually exclusive by state; read the component via
+    // get_component() so SELF_POINTER items read as component-less.
+    union {
+      Component *component;          // live, non-SELF_POINTER: owning component
+      const LogString *source_name;  // live SELF_POINTER: owning script name (log attribution)
+      SchedulerItem *next_free;      // while pooled
+      const void *owner;             // component or source_name, untyped; how matching compares it
+      // Matching reads owner only for listed items; an item recycled while still listed keeps remove set
+    };
+    // The name as one key: the string pointer (STATIC_STRING), the caller's pointer (SELF_POINTER) or the
+    // zero-extended hash or id, so items of one name type match by a single compare
+    uintptr_t name_key_;
+    uint32_t interval;
+    // Split time to handle millis() rollover. The scheduler combines the 32-bit millis()
+    // with a 16-bit rollover counter to create a 48-bit time space (using 32+16 bits).
+    // This is intentionally limited to 48 bits, not stored as a full 64-bit value.
+    // With 49.7 days per 32-bit rollover, the 16-bit counter supports
+    // 49.7 days × 65536 = ~8900 years. This ensures correct scheduling
+    // even when devices run for months. Split into two fields for better memory
+    // alignment on 32-bit systems.
+    uint32_t next_execution_low_;   // Lower 32 bits of execution time (millis value)
+    uint16_t next_execution_high_;  // Upper 16 bits (millis_major counter)
+
+#ifdef ESPHOME_THREAD_MULTI_ATOMICS
+    // Multi-threaded with atomics: use atomic uint8_t for lock-free access.
+    // std::atomic<bool> is not used because GCC on Xtensa generates an indirect
+    // function call for std::atomic<bool>::load() instead of inlining it.
+    // std::atomic<uint8_t> inlines correctly on all platforms.
+    std::atomic<uint8_t> remove{0};
+
+    // Bit-packed fields (4 bits used, 4 bits padding in 1 byte)
+    enum Type : uint8_t { TIMEOUT, INTERVAL } type : 1;
+    NameType name_type_ : 3;  // How name_key_ is read and matched (0–4, see NameType enum)
+                              // 4 bits padding
+#else
+    // Single-threaded or multi-threaded without atomics: can pack all fields together
+    // Bit-packed fields (5 bits used, 3 bits padding in 1 byte)
+    enum Type : uint8_t { TIMEOUT, INTERVAL } type : 1;
+    bool remove : 1;
+    NameType name_type_ : 3;  // How name_key_ is read and matched (0–4, see NameType enum)
+                              // 3 bits padding
+#endif
+
+    // Constructor
+    SchedulerItem()
+        : component(nullptr),
+          interval(0),
+          next_execution_low_(0),
+          next_execution_high_(0),
+#ifdef ESPHOME_THREAD_MULTI_ATOMICS
+          // remove is initialized in the member declaration
+          type(TIMEOUT),
+          name_type_(NameType::STATIC_STRING) {
+#else
+          type(TIMEOUT),
+          remove(false),
+          name_type_(NameType::STATIC_STRING) {
+#endif
+      name_key_ = 0;
+    }
+
+    // Pooled items, the only ones deleted, have already released their callable
+    ~SchedulerItem() = default;
+
+    // Delete copy operations to prevent accidental copies
+    SchedulerItem(const SchedulerItem &) = delete;
+    SchedulerItem &operator=(const SchedulerItem &) = delete;
+
+    // Delete move operations: SchedulerItem objects are managed via raw pointers, never moved directly
+    SchedulerItem(SchedulerItem &&) = delete;
+    SchedulerItem &operator=(SchedulerItem &&) = delete;
+
+    // Helper to get the name type
+    NameType get_name_type() const { return name_type_; }
+
+    // Heap order for items_: the item due first is on top. A function object rather than a function, so the
+    // heap algorithms call it directly and can inline it.
+    struct Cmp {
+      bool operator()(const SchedulerItem *a, const SchedulerItem *b) const {
+        // High bits are almost always equal (change only on 32-bit rollover ~49 days)
+        return (a->next_execution_high_ == b->next_execution_high_)
+                   ? (a->next_execution_low_ > b->next_execution_low_)
+                   : (a->next_execution_high_ > b->next_execution_high_);
+      }
+    };
+
+    // Note: We use 48 bits total (32 + 16), stored in a 64-bit value for API compatibility.
+    // The upper 16 bits of the 64-bit value are always zero, which is fine since
+    // millis_major_ is also 16 bits and they must match.
+    constexpr uint64_t get_next_execution() const {
+      return (static_cast<uint64_t>(next_execution_high_) << 32) | next_execution_low_;
+    }
+
+    constexpr void set_next_execution(uint64_t value) {
+      next_execution_low_ = static_cast<uint32_t>(value);
+      // Cast to uint16_t intentionally truncates to lower 16 bits of the upper 32 bits.
+      // This is correct because millis_major_ that creates these values is also 16 bits.
+      next_execution_high_ = static_cast<uint16_t>(value >> 32);
+    }
+    const LogString *get_type_str() const { return (type == TIMEOUT) ? LOG_STR("timeout") : LOG_STR("interval"); }
+    // The owning component, or nullptr for SELF_POINTER items (whose slot holds source_name instead).
+    // All component access goes through this so SELF_POINTER items read as component-less.
+    Component *get_component() const { return name_type_ == NameType::SELF_POINTER ? nullptr : component; }
+    const LogString *get_source() const {
+      // Same no-source label as warn_blocking, for consistent log vocabulary.
+      if (name_type_ == NameType::SELF_POINTER)
+        return source_name != nullptr ? source_name : LOG_STR("a scheduled task");
+      return component != nullptr ? component->get_component_log_str() : LOG_STR("unknown");
+    }
+  };
+
+  // The name key of a string literal or a SELF_POINTER `self`
+  static uintptr_t name_key(const void *ptr) { return reinterpret_cast<uintptr_t>(ptr); }
+
+  // Common implementation for both timeout and interval
+  // `owner` is the Component, or for SELF_POINTER items the source name (a LogString *, may be null).
+  // `key` is the name as SchedulerItem::name_key_ stores it.
+  void set_timer_common_(const void *owner, SchedulerItem::Type type, NameType name_type, uintptr_t key, uint32_t delay,
+                         SchedulerCallback &&func, bool skip_cancel = false);
+
+  // Extend a 32-bit millis() value to 64-bit. Use when the caller already has a fresh now.
+  // On platforms with native 64-bit time (ESP32, Host, Zephyr, RP2040 — see
+  // USE_NATIVE_64BIT_TIME in defines.h), ignores now and uses millis_64() directly, so the
+  // Scheduler always works in 64-bit time regardless of what the caller's 32-bit now came
+  // from. On ESP32 specifically, millis() comes from xTaskGetTickCount while millis_64()
+  // comes from esp_timer — two different clocks — but that is safe because scheduling
+  // compares millis_64 values against millis_64 only, never against millis().
+  // On platforms without native 64-bit time (e.g. ESP8266), extends now to 64-bit using
+  // rollover tracking, so both millis() and scheduling use the same underlying clock.
+  uint64_t ESPHOME_ALWAYS_INLINE millis_64_from_(uint32_t now) {
+#ifdef USE_NATIVE_64BIT_TIME
+    (void) now;
+    return millis_64();
+#else
+    return Millis64Impl::compute(now);
+#endif
+  }
+  // Cleanup logically deleted items from the scheduler
+  // Returns true if items remain after cleanup
+  // IMPORTANT: This method should only be called from the main thread (loop task).
+  // Inlined: the fast path (nothing to remove) is just an atomic load + empty check.
+  // Reading items_.empty() without the lock is safe here because only the main
+  // loop thread structurally modifies items_ (push/pop/erase). Other threads may
+  // iterate items_ and mark items removed under lock_, but never change the
+  // vector's size or data pointer.
+  inline bool ESPHOME_ALWAYS_INLINE HOT cleanup_() {
+    if (this->to_remove_.empty())
+      return !this->items_.empty();
+    return this->cleanup_slow_path_();
+  }
+  // Slow path for cleanup_() when there are items to remove - defined in scheduler.cpp
+  bool cleanup_slow_path_();
+  // Slow path for process_to_add() when there are items to merge - defined in scheduler.cpp
+  void process_to_add_slow_path_();
+  // Remove and return the front item from the heap as a raw pointer.
+  // Caller takes ownership and must either recycle or delete the item.
+  // IMPORTANT: Caller must hold the scheduler lock before calling this function.
+  SchedulerItem *pop_raw_locked_();
+  // Get or create a scheduler item from the pool
+  // IMPORTANT: Caller must hold the scheduler lock before calling this function.
+  SchedulerItem *get_item_from_pool_locked_();
+
+ private:
+  // Out-of-line helper that shrinks a SchedulerItem* vector's capacity to its current
+  // size. Centralised so trim_freelist() doesn't pay flash cost per call site.
+  void shrink_scheduler_vector_(std::vector<SchedulerItem *> *v);
+
+  // Helper to cancel matching items - must be called with lock held.
+  // When find_first=true, stops after the first match (used by set_timer_common_ where
+  // the cancel-before-add invariant guarantees at most one match).
+  // When find_first=false (default), cancels ALL matches (needed for DelayAction parallel
+  // mode where skip_cancel=true allows multiple items with the same key).
+  bool cancel_item_locked_(const void *owner, NameType name_type, uintptr_t key, SchedulerItem::Type type,
+                           bool find_first = false);
+
+  // Common implementation for cancel operations - handles locking
+  bool cancel_item_(const void *owner, NameType name_type, uintptr_t key, SchedulerItem::Type type);
+
+  // Helper function to check if item matches criteria for cancellation
+  // IMPORTANT: Must be called with scheduler lock held; a STATIC_STRING key is never null
+  inline bool HOT matches_item_locked_(SchedulerItem *item, const void *owner, NameType name_type, uintptr_t key,
+                                       SchedulerItem::Type type) const {
+    // THREAD SAFETY: Check for nullptr first to prevent LoadProhibited crashes. On multi-threaded
+    // platforms, items can be nulled in defer_queue_ during processing.
+    // Fixes: https://github.com/esphome/esphome/issues/11940
+    if (item == nullptr)
+      return false;
+    // SELF_POINTER items match by the `self` key alone; their owner is a source name, not a component
+    if ((name_type != NameType::SELF_POINTER && item->owner != owner) || item->get_name_type() != name_type ||
+        item->type != type || this->is_item_removed_locked_(item)) {
+      return false;
+    }
+    if (item->name_key_ == key)
+      return true;
+    // Distinct pointers to equal static strings (e.g. names built into separate static buffers) still match
+    const char *name = reinterpret_cast<const char *>(item->name_key_);  // NOLINT(performance-no-int-to-ptr)
+    return name_type == NameType::STATIC_STRING && name != nullptr &&
+           strcmp(name, reinterpret_cast<const char *>(key)) == 0;  // NOLINT(performance-no-int-to-ptr)
+  }
+
+  // Helper to execute a scheduler item
+  uint32_t execute_item_(SchedulerItem *item, uint32_t now);
+
+  // True if the item's component is failed (so it must not run). SELF_POINTER delays have no
+  // component (get_component() == nullptr) and always fire.
+  bool is_item_failed_(SchedulerItem *item) const {
+    Component *component = item->get_component();
+    return component != nullptr && component->is_failed();
+  }
+
+  // Helper to check if item should be skipped
+  bool should_skip_item_(SchedulerItem *item) const { return is_item_removed_(item) || this->is_item_failed_(item); }
+
+  // Helper to recycle a SchedulerItem back to the pool.
+  // Takes a raw pointer — caller transfers ownership. The item is either added to the
+  // pool or deleted if the pool is full.
+  // IMPORTANT: Only call from main loop context! Recycling clears the callback,
+  // so calling from another thread while the callback is executing causes use-after-free.
+  // IMPORTANT: Caller must hold the scheduler lock before calling this function.
+  void recycle_item_main_loop_(SchedulerItem *item);
+
+  // Helper to perform full cleanup when too many items are cancelled
+  void full_cleanup_removed_items_();
+
+  // Logs recycles after the lock is released (defined in scheduler.cpp)
+  struct RecycleLog;
+
+#ifdef ESPHOME_DEBUG_SCHEDULER
+  // What set_timer_common_ records under the lock and logs once it is released (RP2's lock masks interrupts)
+  struct DebugTimerLog {
+    const LogString *source;  // nullptr for a defer() queue item, which gets no set_ line
+    uintptr_t static_name;    // the name's address for a STATIC_STRING name, else 0
+    size_t pool_size;         // before taking the item; 0 means a new one was allocated
+    char name[48];  // formatted under the lock: a name only has to outlive the item, which may be recycled by then
+  };
+  void debug_log_timer_(const DebugTimerLog &log, SchedulerItem::Type type, uint32_t delay, uint32_t offset);
+  // Logs the recycles recorded under the lock; call only after releasing it
+  void debug_log_recycled_();
+#else
+  void debug_log_recycled_() {}
+#endif /* ESPHOME_DEBUG_SCHEDULER */
+
+#ifndef ESPHOME_THREAD_SINGLE
+  // Process defer queue for FIFO execution of deferred items.
+  // IMPORTANT: This method should only be called from the main thread (loop task).
+  // Inlined: the fast path (nothing deferred) is just an atomic load check.
+  inline void ESPHOME_ALWAYS_INLINE HOT process_defer_queue_(uint32_t &now) {
+    // Fast path: nothing to process, avoid lock entirely.
+    // Worst case is a one-loop-iteration delay before newly deferred items are processed.
+    if (this->defer_count_.empty())
+      return;
+    this->process_defer_queue_slow_path_(now);
+  }
+
+  // Slow path for process_defer_queue_() - defined in scheduler.cpp
+  void process_defer_queue_slow_path_(uint32_t &now);
+
+  // Helper to cleanup defer_queue_ after processing.
+  // IMPORTANT: Caller must hold the scheduler lock before calling this function.
+  inline void cleanup_defer_queue_locked_(size_t front) {
+    // Check if new items were added by producers during processing
+    if (front >= this->defer_queue_.size()) {
+      // Common case: no new items - clear everything
+      this->defer_queue_.clear();
+    } else {
+      // Rare case: new items were added during processing
+      this->compact_defer_queue_locked_(front);
+    }
+  }
+
+  // Cold path for compacting defer_queue_ when new items were added during processing.
+  // IMPORTANT: Caller must hold the scheduler lock before calling this function.
+  // Forced inline: it is one erase() call, whose body (vector::_M_erase) is already out of line.
+  // Cancelled items kept here are skipped by should_skip_item_() and recycled when the queue next runs.
+  inline void ESPHOME_ALWAYS_INLINE compact_defer_queue_locked_(size_t front) {
+    // Erasing the processed items shares vector::_M_erase with full_cleanup_removed_items_().
+    this->defer_queue_.erase(this->defer_queue_.begin(), this->defer_queue_.begin() + front);
+  }
+#endif /* not ESPHOME_THREAD_SINGLE */
+
+  // Helper to check if item is marked for removal (platform-specific)
+  // Returns true if item should be skipped, handles platform-specific synchronization
+  // For ESPHOME_THREAD_MULTI_NO_ATOMICS platforms, the caller must hold the scheduler lock before calling this
+  // function.
+  bool is_item_removed_(SchedulerItem *item) const {
+#ifdef ESPHOME_THREAD_MULTI_ATOMICS
+    // Multi-threaded with atomics: use atomic load for lock-free access
+    return item->remove.load(std::memory_order_acquire);
+#else
+    // Single-threaded (ESPHOME_THREAD_SINGLE) or
+    // multi-threaded without atomics (ESPHOME_THREAD_MULTI_NO_ATOMICS): direct read
+    // For ESPHOME_THREAD_MULTI_NO_ATOMICS, caller MUST hold lock!
+    return item->remove;
+#endif
+  }
+
+  // Helper to check if item is marked for removal when lock is already held.
+  // Uses relaxed ordering since the mutex provides all necessary synchronization.
+  // IMPORTANT: Caller must hold the scheduler lock before calling this function.
+  bool is_item_removed_locked_(SchedulerItem *item) const {
+#ifdef ESPHOME_THREAD_MULTI_ATOMICS
+    // Lock already held - relaxed is sufficient, mutex provides ordering
+    return item->remove.load(std::memory_order_relaxed);
+#else
+    return item->remove;
+#endif
+  }
+
+  size_t mark_component_items_removed_locked_(std::vector<SchedulerItem *> &container, Component *component) {
+    size_t count = 0;
+    for (auto *item : container) {
+      if (item != nullptr && item->get_component() == component && !this->is_item_removed_locked_(item)) {
+        this->set_item_removed_(item, true);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  // Helper to set item removal flag (platform-specific)
+  // For ESPHOME_THREAD_MULTI_NO_ATOMICS platforms, the caller must hold the scheduler lock before calling this
+  // function. Uses memory_order_release when setting to true (for cancellation synchronization),
+  // and memory_order_relaxed when setting to false (for initialization).
+  void set_item_removed_(SchedulerItem *item, bool removed) {
+#ifdef ESPHOME_THREAD_MULTI_ATOMICS
+    // Multi-threaded with atomics: use atomic store with appropriate ordering
+    // Release ordering when setting to true ensures cancellation is visible to other threads
+    // Relaxed ordering when setting to false is sufficient for initialization
+    item->remove.store(removed ? 1 : 0, removed ? std::memory_order_release : std::memory_order_relaxed);
+#else
+    // Single-threaded (ESPHOME_THREAD_SINGLE) or
+    // multi-threaded without atomics (ESPHOME_THREAD_MULTI_NO_ATOMICS): direct write
+    // For ESPHOME_THREAD_MULTI_NO_ATOMICS, caller MUST hold lock!
+    item->remove = removed;
+#endif
+  }
+
+  // Helper to mark matching items in a container as removed.
+  // When find_first=true, stops after the first match (used by set_timer_common_ where
+  // the cancel-before-add invariant guarantees at most one match).
+  // When find_first=false, marks ALL matches (needed for public cancel path where
+  // DelayAction parallel mode with skip_cancel=true can create multiple items with the same key).
+  // Returns the number of items marked for removal.
+  // IMPORTANT: Must be called with scheduler lock held
+  // Inlined: the fast path (empty container) avoids calling the out-of-line scan.
+  inline size_t HOT mark_matching_items_removed_locked_(std::vector<SchedulerItem *> &container, const void *owner,
+                                                        NameType name_type, uintptr_t key, SchedulerItem::Type type,
+                                                        bool find_first = false) {
+    if (container.empty())
+      return 0;
+    return this->mark_matching_items_removed_slow_locked_(container, owner, name_type, key, type, find_first);
+  }
+
+  // Out-of-line slow path for mark_matching_items_removed_locked_ when container is non-empty.
+  // IMPORTANT: Must be called with scheduler lock held
+  __attribute__((noinline)) size_t mark_matching_items_removed_slow_locked_(std::vector<SchedulerItem *> &container,
+                                                                            const void *owner, NameType name_type,
+                                                                            uintptr_t key, SchedulerItem::Type type,
+                                                                            bool find_first);
+
+  // Empty on single-threaded platforms (ESP8266, RP2), so it takes no space there; RP2 with networking locks by
+  // holding interrupts off (SchedulerLockGuard in scheduler.cpp)
+  [[no_unique_address]] Mutex lock_;
+  std::vector<SchedulerItem *> items_;
+  std::vector<SchedulerItem *> to_add_;
+
+  /// Fast-path counter: read without the lock, written only while holding lock_. Since writers are
+  /// serialised by the lock, a relaxed load and store is enough on every platform, and needs no
+  /// read-modify-write instruction (BK72xx's ARMv5TE has none).
+  class LockedCounter {
+   public:
+    inline uint32_t ESPHOME_ALWAYS_INLINE load() const {
+#ifdef ESPHOME_THREAD_SINGLE
+      return this->value_;
+#else
+      return __atomic_load_n(&this->value_, __ATOMIC_RELAXED);
+#endif
+    }
+    inline bool ESPHOME_ALWAYS_INLINE empty() const { return this->load() == 0; }
+    inline void ESPHOME_ALWAYS_INLINE add_locked(uint32_t n) { this->store_(this->load() + n); }
+    inline void ESPHOME_ALWAYS_INLINE sub_locked(uint32_t n) { this->store_(this->load() - n); }
+    inline void ESPHOME_ALWAYS_INLINE clear_locked() { this->store_(0); }
+
+   protected:
+    inline void ESPHOME_ALWAYS_INLINE store_(uint32_t v) {
+#ifdef ESPHOME_THREAD_SINGLE
+      this->value_ = v;
+#else
+      __atomic_store_n(&this->value_, v, __ATOMIC_RELAXED);
+#endif
+    }
+    uint32_t value_{0};
+  };
+
+#ifndef ESPHOME_THREAD_SINGLE
+  // Lets process_to_add() skip the lock when nothing was added; single-threaded builds check to_add_ itself
+  LockedCounter to_add_count_;
+#endif
+
+  bool to_add_empty_() const {
+#ifdef ESPHOME_THREAD_SINGLE
+    return this->to_add_.empty();
+#else
+    return this->to_add_count_.empty();
+#endif
+  }
+
+#ifndef ESPHOME_THREAD_SINGLE
+  // Single-core platforms don't need the defer queue and save ~32 bytes of RAM
+  // Using std::vector instead of std::deque avoids 512-byte chunked allocations
+  // Drained by index each loop, so the processed items are erased at once
+  std::vector<SchedulerItem *> defer_queue_;  // FIFO queue for defer() calls
+  LockedCounter defer_count_;                 // lets process_defer_queue_() skip the lock when empty
+#endif                                        /* ESPHOME_THREAD_SINGLE */
+
+  // Items marked for removal; incremented cross-thread in cancel_item_locked_()
+  LockedCounter to_remove_;
+
+  // Intrusive freelist threaded through SchedulerItem::next_free. Unbounded so it quiesces at the
+  // app's concurrent-timer high-water mark; the previous fixed cap caused steady-state new/delete
+  // churn on devices with many timers (see https://github.com/esphome/backlog/issues/52).
+  SchedulerItem *scheduler_item_pool_head_{nullptr};
+
+#ifdef ESPHOME_DEBUG_SCHEDULER
+  size_t scheduler_item_pool_size_{0};
+  // Recycles not yet logged and the pool size after the last one. Only the main loop recycles, and it logs them
+  // after each locked region, so the pool grew by exactly the pending count.
+  size_t debug_recycled_pool_size_{0};
+  size_t debug_recycled_pending_{0};
+  // Leak detection: tracks total live SchedulerItem allocations.
+  // Invariant: debug_live_items_ == items_.size() + to_add_.size() + defer_queue_.size() + scheduler_item_pool_size_
+  // Verified periodically in call() to catch leaks early.
+  size_t debug_live_items_{0};
+
+  // Snapshot of items_ taken under the lock by the periodic dump in call(), logged after the lock is released
+  struct DumpEntry {
+    uint64_t next_execution;
+    uintptr_t name_key;
+    const LogString *type_str;
+    const LogString *source;
+    uint32_t interval;
+    NameType name_type;
+    bool cancelled;
+  };
+  std::vector<DumpEntry> debug_dump_entries_;
+
+  // Verify the scheduler memory invariant: all allocated items are accounted for.
+  // Returns true if no leak detected. Logs an error and asserts on failure.
+  bool debug_verify_no_leak_() const;
+#endif
+};
+
+inline uintptr_t SchedulerCallback::item_key(const SchedulerCallback *self) {
+  using Item = Scheduler::SchedulerItem;
+  // A callback only runs from inside its item, as the item's first member, so they share an address
+  static_assert(std::is_standard_layout_v<Item> && offsetof(Item, callback) == 0);
+  return reinterpret_cast<const Item *>(self)->name_key_;
+}
+
+}  // namespace esphome
