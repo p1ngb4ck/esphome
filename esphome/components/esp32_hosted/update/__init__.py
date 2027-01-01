@@ -31,6 +31,8 @@ from esphome.core import CORE, ID, HexInt
 from esphome.coroutine import CoroPriority, coroutine_with_priority
 from esphome.types import ConfigType
 
+from .. import _in_package_pass
+
 _LOGGER = logging.getLogger(__name__)
 
 CODEOWNERS = ["@swoboda1337"]
@@ -69,7 +71,7 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
     nothing for it."""
     base = ["sha256", "watchdog", "json"]
     if config and CONF_SERIAL in config:
-        base = base + ["md5", "uart"]
+        base = base + ["md5", "uart", "storage", "binary_storage"]
     if config and (config.get(CONF_TYPE) == TYPE_STORAGE or config.get(CONF_RELEASES)):
         return base + ["storage"]
     return base
@@ -413,6 +415,12 @@ async def to_code(config: dict[str, Any]) -> None:
         cg.add(var.set_serial_baud_rate(serial[CONF_BAUD_RATE]))
         cg.add(var.set_serial_default(serial[CONF_ENABLED]))
         cg.add_define("USE_ESP32_HOSTED_SERIAL")
+        if not _in_package_pass():
+            from esphome.components.preferences import _enable_backup_engine
+            from esphome.components.storage import request_storage_worker
+
+            _enable_backup_engine()
+            request_storage_worker(task_safe=True)
     if CONF_SAFE_MODE_ID in config:
         safe_mode = await cg.get_variable(config[CONF_SAFE_MODE_ID])
         cg.add(var.set_safe_mode(safe_mode))
