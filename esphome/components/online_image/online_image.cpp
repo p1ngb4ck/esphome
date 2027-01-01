@@ -349,6 +349,7 @@ void OnlineImage::loop() {
 #endif  // USE_ONLINE_IMAGE_HTTP
 }
 
+#ifdef USE_ONLINE_IMAGE_HTTP
 void OnlineImage::loop_stream_() {
   const uint32_t now = App.get_loop_component_start_time();
   const size_t total = this->downloader_->content_length;
@@ -451,12 +452,14 @@ void OnlineImage::report_progress_(bool force) {
   const float progress = total > 0 ? std::min(100.0f, bytes * 100.0f / total) : NAN;
   this->download_progress_callback_.call(progress, bytes);
 }
+#endif
 
 void OnlineImage::fail_download_() {
   this->end_connection_();
   this->download_error_callback_.call();
 }
 
+#ifdef USE_ONLINE_IMAGE_HTTP
 void OnlineImage::finish_download_() {
   // Must be read before end_decode() ends the decoding session
   bool decoder_finished = this->is_decode_finished();
@@ -480,6 +483,7 @@ void OnlineImage::finish_download_() {
   this->end_connection_();
   this->download_finished_callback_.call(false);
 }
+#endif
 
 void OnlineImage::end_connection_() {
   // Abort any in-progress decode; the decoder object is kept warm for the next decode.

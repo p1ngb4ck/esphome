@@ -124,12 +124,14 @@ class OnlineImage final : public PollingComponent,
   display::DisplayClient *display_client_{nullptr};
   bool validate_url_(const std::string &url);
   void end_connection_();
+  void fail_download_();
+#ifdef USE_ONLINE_IMAGE_HTTP
   void finish_download_();
   /// loop() for a JPEG that is decoded as it downloads
   void loop_stream_();
-  void fail_download_();
   /// Reports download progress, at most every PROGRESS_INTERVAL_MS unless force is set
   void report_progress_(bool force);
+#endif
 
   CallbackManager<void(bool)> download_finished_callback_{};
   CallbackManager<void()> download_error_callback_{};
