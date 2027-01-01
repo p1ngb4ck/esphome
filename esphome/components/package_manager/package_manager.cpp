@@ -9612,11 +9612,16 @@ static bool option_allowed(const char *kind, size_t kind_len, const char *allowe
   }
   PinHub *hub = nullptr;
   int hub_pin = -1;
+  const bool hub_pins = is("pin") && allowed_len > 0 && allowed[allowed_len - 1] == PIN_HUB_MARK;
   if (is("pin") && pin_hub_parse(value, &hub, &hub_pin))
-    return allowed_len > 0 && allowed[allowed_len - 1] == PIN_HUB_MARK;
-  if (is("pin") && value[0] == PIN_HUB_MARK)
-    return false;
+    return hub_pins;
+  // The mark is no entry of the list: a list of the mark alone is empty
+  if (hub_pins)
+    allowed_len -= std::min<size_t>(allowed_len, 2);
   if (is("pin") && allowed_len == 0) {
+    // "-" = the board has no such pin
+    if (!hub_pins && std::strcmp(value, "-") == 0)
+      return true;
     const char *digits = std::strncmp(value, "GPIO", 4) == 0 ? value + 4 : value;
     return *digits != '\0' && std::strspn(digits, "0123456789") == std::strlen(digits);
   }

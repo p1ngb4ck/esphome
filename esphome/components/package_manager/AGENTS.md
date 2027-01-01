@@ -267,6 +267,8 @@ record, so its pins are free.
 - An expander package (`ioexp_<chip>`, component `io_expander`) registers its chip as a `PinHub` under the package's name.
   A pin option whose schema takes any pin (`gpio_output_pin_schema`, `gpio_input_pin_schema`) then accepts
   `ioexp_xl9535:2` beside `GPIO2`; its allowed list ends with `*` (`PIN_HUB_MARK`). `internal_*` pins stay GPIO only.
+  The mark is no entry of the list: a list of `*` alone is an empty list, every GPIO is allowed. `-` (the
+  board has no such pin) is allowed with an empty list without the mark only: a pin object has no "none".
 - `HubPin` is the pin object behind such a value; `pin_claim` claims it on the hub, never as a GPIO. Two users of one
   expander pin are refused like two users of a GPIO; the claim goes back when the claiming package stops.
 - A document that needs its board's expander names it itself: `reset_pin: {io_expander: ioexp_xl9535, number: 2}` with a

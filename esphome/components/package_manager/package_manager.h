@@ -2201,13 +2201,19 @@ template<typename... Ts> class OptionRowsAction : public Action<Ts...>, public P
       int selected = 0;
       if (kind == 2) {
         int i = 0;
+        bool found = false;
         JsonArray allowed = o["allowed"].as<JsonArray>();
         for (JsonVariant v : allowed) {
           const std::string item = v.as<std::string>();
-          if (item == value)
+          if (item == value) {
             selected = i;
+            found = true;
+          }
           choices += (i++ == 0 ? "" : "\n") + item;
         }
+        // The list can lack the GPIO in use
+        if (type == "pin" && !found && i > 0 && !value.empty() && value != "?")
+          choices = value + "\n" + choices;
       }
       this->rows_[at]->trigger(index, kind, title, title == "Enabled", path.substr(start), editable,
                                option_pretty(block), block_new, value, text,
