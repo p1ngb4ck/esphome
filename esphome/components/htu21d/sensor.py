@@ -1,0 +1,82 @@
+from esphome import automation
+import esphome.codegen as cg
+from esphome.components import i2c, sensor
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_HEATER,
+    CONF_HUMIDITY,
+    CONF_LEVEL,
+    CONF_MODEL,
+    CONF_STATUS,
+    CONF_TEMPERATURE,
+    STATE_CLASS_MEASUREMENT,
+    UNIT_EMPTY,
+)
+from esphome.types import ConfigType
+
+DEPENDENCIES = ["i2c"]
+
+htu21d_ns = cg.esphome_ns.namespace("htu21d")
+HTU21DComponent = htu21d_ns.class_(
+    "HTU21DComponent", cg.PollingComponent, i2c.I2CDevice
+)
+HTU21DSensorModels = htu21d_ns.enum("HTU21DSensorModels")
+
+MODELS = HTU21DSensorModels.options(
+    "HTU21D", "SI7021", "SHT21", prefix="HTU21D_SENSOR_MODEL_"
+)
+
+CONFIG_SCHEMA = (
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(HTU21DComponent),
+            cv.Optional(CONF_TEMPERATURE): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE
+            ),
+            cv.Optional(CONF_HUMIDITY): sensor.sensor_schema(kind=sensor.HUMIDITY),
+            cv.Optional(CONF_HEATER): sensor.sensor_schema(
+                unit_of_measurement=UNIT_EMPTY,
+                accuracy_decimals=1,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_MODEL, default="HTU21D"): cv.enum(MODELS, upper=True),
+        }
+    )
+    .extend(cv.polling_component_schema("60s"))
+    .extend(i2c.i2c_device_schema(0x40))
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await i2c.new_i2c_component(config)
+
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_TEMPERATURE, CONF_HUMIDITY, CONF_HEATER
+    )
+
+    cg.add(var.set_sensor_model(config[CONF_MODEL]))
+
+
+automation.register_apply_action(
+    "htu21d.set_heater_level",
+    cv.maybe_simple_value(
+        {
+            cv.GenerateID(): cv.use_id(HTU21DComponent),
+            cv.Required(CONF_LEVEL): cv.templatable(cv.int_),
+        },
+        key=CONF_LEVEL,
+    ),
+    automation.ApplyField(CONF_LEVEL, "set_heater_level", cg.uint8),
+)
+
+automation.register_apply_action(
+    "htu21d.set_heater",
+    cv.maybe_simple_value(
+        {
+            cv.GenerateID(): cv.use_id(HTU21DComponent),
+            cv.Required(CONF_STATUS): cv.templatable(cv.boolean),
+        },
+        key=CONF_STATUS,
+    ),
+    automation.ApplyField(CONF_STATUS, "set_heater", cg.bool_),
+)

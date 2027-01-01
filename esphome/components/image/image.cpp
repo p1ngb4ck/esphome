@@ -1,0 +1,344 @@
+#include "image.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#ifdef USE_ESP32
+#include <esp_heap_caps.h>
+#include <miniz.h>
+#include "esphome/core/log.h"
+#endif
+
+namespace esphome::image {
+
+#ifdef USE_ESP32
+static const char *const TAG = "image";
+
+PackedImage::~PackedImage() {
+  notify_image_changed(this, true);
+  heap_caps_free(this->pixels_);
+}
+
+bool PackedImage::load() {
+  if (this->pixels_ != nullptr)
+    return true;
+  RAMAllocator<tinfl_decompressor> allocator(RAMAllocator<tinfl_decompressor>::ALLOC_EXTERNAL);
+  tinfl_decompressor *inflator = allocator.allocate(1);
+  auto *pixels = static_cast<uint8_t *>(
+      heap_caps_aligned_alloc(64, (this->size_ + 63) & ~size_t{63}, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  bool done = false;
+  if (inflator != nullptr && pixels != nullptr) {
+    tinfl_init(inflator);
+    size_t in = this->packed_size_;
+    size_t out = this->size_;
+    done = tinfl_decompress(inflator, this->packed_, &in, pixels, pixels, &out,
+                            TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) == TINFL_STATUS_DONE &&
+           out == this->size_;
+  }
+  if (inflator != nullptr)
+    allocator.deallocate(inflator, 1);
+  if (!done) {
+    ESP_LOGE(TAG, "Picture of %dx%d not loaded", this->width_, this->height_);
+    heap_caps_free(pixels);
+    return false;
+  }
+  this->pixels_ = pixels;
+  this->data_start_ = pixels;
+  notify_image_changed(this);
+  return true;
+}
+
+void PackedImage::unload() {
+  if (this->pixels_ == nullptr)
+    return;
+  this->data_start_ = nullptr;
+  notify_image_changed(this);
+  heap_caps_free(this->pixels_);
+  this->pixels_ = nullptr;
+}
+
+void PackedImage::draw(int x, int y, display::Display *display, Color color_on, Color color_off) {
+  if (this->data_start_ != nullptr)
+    Image::draw(x, y, display, color_on, color_off);
+}
+#endif
+
+// Walks the clipped range with rows (ROWS_OUTER) or columns outer and hands the
+// body its coordinates and row major index. The body must be ESPHOME_ALWAYS_INLINE,
+// at -Os GCC otherwise calls it once per pixel.
+template<bool ROWS_OUTER, typename F>
+static void for_each_pixel(int x_start, int x_end, int y_start, int y_end, int width, F &&f) {
+  const int outer_start = ROWS_OUTER ? y_start : x_start;
+  const int outer_end = ROWS_OUTER ? y_end : x_end;
+  const int inner_start = ROWS_OUTER ? x_start : y_start;
+  const int inner_end = ROWS_OUTER ? x_end : y_end;
+  for (int outer = outer_start; outer < outer_end; outer++) {
+    const int outer_pos = ROWS_OUTER ? outer * width : outer;
+    for (int inner = inner_start; inner < inner_end; inner++) {
+      f(ROWS_OUTER ? inner : outer, ROWS_OUTER ? outer : inner,
+        ROWS_OUTER ? outer_pos + inner : outer_pos + inner * width);
+    }
+  }
+}
+
+// Color::gradient() for all four channels, two per multiply: each channel gets a 16 bit lane, and a lane never
+// exceeds 255 * 255 + 255 + 1, so lanes don't carry into each other. (v + 1 + (v >> 8)) >> 8 is v / 255 in that range.
+ESPHOME_ALWAYS_INLINE static inline Color blend_colors(Color from, Color to, uint8_t amnt) {
+  static constexpr uint32_t LANE_MASK = 0x00FF00FF;
+  const uint32_t keep = 255 - amnt;
+  uint32_t even = (from.raw_32 & LANE_MASK) * keep + (to.raw_32 & LANE_MASK) * amnt;
+  uint32_t odd = ((from.raw_32 >> 8) & LANE_MASK) * keep + ((to.raw_32 >> 8) & LANE_MASK) * amnt;
+  even = ((even + 0x00010001 + ((even >> 8) & LANE_MASK)) >> 8) & LANE_MASK;
+  odd = ((odd + 0x00010001 + ((odd >> 8) & LANE_MASK)) >> 8) & LANE_MASK;
+  Color color;
+  color.raw_32 = even | (odd << 8);
+  return color;
+}
+
+void Image::draw(int x, int y, display::Display *display, Color color_on, Color color_off) {
+  int x_start = 0;
+  int y_start = 0;
+  int x_end = width_;
+  int y_end = height_;
+
+  auto clipping = display->get_clipping();
+  if (clipping.is_set()) {
+    if (clipping.x > x)
+      x_start += clipping.x - x;
+    if (clipping.y > y)
+      y_start += clipping.y - y;
+    if (x_end > clipping.x2() - x)
+      x_end = clipping.x2() - x;
+    if (y_end > clipping.y2() - y)
+      y_end = clipping.y2() - y;
+  }
+
+#ifndef USE_ESP8266
+  // Opaque RGB565 and RGB are already laid out for draw_pixels_at(), so the display
+  // gets the whole window. Not on the ESP8266, whose image bytes need progmem_read_byte().
+  if (this->transparency_ == TRANSPARENCY_OPAQUE &&
+      (this->type_ == IMAGE_TYPE_RGB565 || this->type_ == IMAGE_TYPE_RGB)) {
+    // Keep the block on screen
+    x_start = std::max(x_start, -x);
+    y_start = std::max(y_start, -y);
+    x_end = std::min(x_end, display->get_width() - x);
+    y_end = std::min(y_end, display->get_height() - y);
+    if (x_end <= x_start || y_end <= y_start)
+      return;
+    const bool rgb565 = this->type_ == IMAGE_TYPE_RGB565;
+    display->draw_pixels_at(x + x_start, y + y_start, x_end - x_start, y_end - y_start, this->data_start_,
+                            rgb565 ? display::COLOR_BITNESS_565 : display::COLOR_BITNESS_888, this->big_endian_,
+                            x_start, y_start, this->width_ - x_end);
+    return;
+  }
+#endif
+
+  // Rows keep the read and the write sequential; when the display swaps the axes
+  // columns keep the write sequential instead, and a strided write costs more.
+#ifdef USE_PSRAM
+  if (display->pixel_axes_swapped()) {
+    this->draw_<false>(x, y, display, color_on, color_off, x_start, x_end, y_start, y_end);
+    return;
+  }
+#endif
+  // Without PSRAM a strided write is free, so one copy of the loops is enough
+  this->draw_<true>(x, y, display, color_on, color_off, x_start, x_end, y_start, y_end);
+}
+
+template<bool ROWS_OUTER>
+void Image::draw_(int x, int y, display::Display *display, Color color_on, Color color_off, int x_start, int x_end,
+                  int y_start, int y_end) {
+  // Local copies, or the virtual draw_pixel_at() forces a reload every pixel
+  const Transparency transparency = this->transparency_;
+  const int width = this->width_;
+  switch (this->type_) {
+    case IMAGE_TYPE_BINARY:
+      for_each_pixel<ROWS_OUTER>(x_start, x_end, y_start, y_end, width,
+                                 [&](int img_x, int img_y, int pos) ESPHOME_ALWAYS_INLINE {
+                                   if (this->get_binary_pixel_(img_x, img_y)) {
+                                     display->draw_pixel_at(x + img_x, y + img_y, color_on);
+                                   } else if (transparency == TRANSPARENCY_OPAQUE) {
+                                     display->draw_pixel_at(x + img_x, y + img_y, color_off);
+                                   }
+                                 });
+      break;
+    case IMAGE_TYPE_RGB111:
+      for_each_pixel<ROWS_OUTER>(x_start, x_end, y_start, y_end, width,
+                                 [&](int img_x, int img_y, int pos) ESPHOME_ALWAYS_INLINE {
+                                   auto color = this->get_rgb111_pixel_(img_x, img_y);
+                                   if (color.w >= 0x80) {
+                                     color.w = 0;
+                                     display->draw_pixel_at(x + img_x, y + img_y, color);
+                                   }
+                                 });
+      break;
+    case IMAGE_TYPE_GRAYSCALE: {
+      const uint8_t *const data = this->data_start_;
+      for_each_pixel<ROWS_OUTER>(x_start, x_end, y_start, y_end, width,
+                                 [&](int img_x, int img_y, int pos) ESPHOME_ALWAYS_INLINE {
+                                   const uint8_t gray = progmem_read_byte(data + pos);
+                                   Color color = Color(gray, gray, gray);
+                                   if (transparency == TRANSPARENCY_CHROMA_KEY) {
+                                     if (gray == 1) {
+                                       return;  // transparent pixel, skip drawing
+                                     }
+                                   } else if (transparency == TRANSPARENCY_ALPHA_CHANNEL) {
+                                     // gray is the alpha: blend from color_off to color_on, drawn opaque
+                                     color = blend_colors(color_off, color_on, gray);
+                                   }
+                                   display->draw_pixel_at(x + img_x, y + img_y, color);
+                                 });
+      break;
+    }
+    case IMAGE_TYPE_RGB565:
+      for_each_pixel<ROWS_OUTER>(x_start, x_end, y_start, y_end, width,
+                                 [&](int img_x, int img_y, int pos) ESPHOME_ALWAYS_INLINE {
+                                   auto color = this->get_rgb565_pixel_(img_x, img_y);
+                                   if (color.w >= 0x80) {
+                                     color.w = 0;
+                                     display->draw_pixel_at(x + img_x, y + img_y, color);
+                                   }
+                                 });
+      break;
+    case IMAGE_TYPE_RGB:
+      for_each_pixel<ROWS_OUTER>(x_start, x_end, y_start, y_end, width,
+                                 [&](int img_x, int img_y, int pos) ESPHOME_ALWAYS_INLINE {
+                                   auto color = this->get_rgb_pixel_(img_x, img_y);
+                                   if (color.w >= 0x80) {
+                                     color.w = 0;
+                                     display->draw_pixel_at(x + img_x, y + img_y, color);
+                                   }
+                                 });
+      break;
+  }
+}
+Color Image::get_pixel(int x, int y, const Color color_on, const Color color_off) const {
+  if (x < 0 || x >= this->width_ || y < 0 || y >= this->height_)
+    return color_off;
+  switch (this->type_) {
+    case IMAGE_TYPE_BINARY:
+      if (this->get_binary_pixel_(x, y))
+        return color_on;
+      return color_off;
+    case IMAGE_TYPE_RGB111:
+      return this->get_rgb111_pixel_(x, y);
+    case IMAGE_TYPE_GRAYSCALE:
+      return this->get_grayscale_pixel_(x, y);
+    case IMAGE_TYPE_RGB565:
+      return this->get_rgb565_pixel_(x, y);
+    case IMAGE_TYPE_RGB:
+      return this->get_rgb_pixel_(x, y);
+    default:
+      return color_off;
+  }
+}
+void (*image_change_hook)(Image *image, bool gone) = nullptr;
+
+bool Image::get_binary_pixel_(int x, int y) const {
+  const uint32_t width_8 = ((this->width_ + 7u) / 8u) * 8u;
+  const uint32_t pos = x + y * width_8;
+  return progmem_read_byte(this->data_start_ + (pos / 8u)) & (0x80 >> (pos % 8u));
+}
+Color Image::get_rgb111_pixel_(int x, int y) const {
+  const uint32_t bitpos = y * this->get_width_stride() * 8 + x * this->bpp_;
+  const uint8_t *byte = this->data_start_ + bitpos / 8;
+  const uint8_t shift = bitpos % 8;
+  // A pixel can straddle two bytes; read the second one only when it does.
+  uint16_t window = progmem_read_byte(byte) << 8;
+  if (shift + this->bpp_ > 8)
+    window |= progmem_read_byte(byte + 1);
+  const uint8_t bits = (window >> (16 - this->bpp_ - shift)) & ((1u << this->bpp_) - 1);
+  const uint8_t rgb = this->bpp_ == 4 ? bits >> 1 : bits;
+  const bool opaque = this->bpp_ == 3 || (bits & 1);
+  return Color(rgb & 4 ? 0xFF : 0x00, rgb & 2 ? 0xFF : 0x00, rgb & 1 ? 0xFF : 0x00, opaque ? 0xFF : 0x00);
+}
+Color Image::get_rgb_pixel_(int x, int y) const {
+  const uint32_t pos = (x + y * this->width_) * static_cast<size_t>(this->bpp_) / 8;
+  Color color = Color(progmem_read_byte(this->data_start_ + pos + 2), progmem_read_byte(this->data_start_ + pos + 1),
+                      progmem_read_byte(this->data_start_ + pos + 0), 0xFF);
+
+  switch (this->transparency_) {
+    case TRANSPARENCY_CHROMA_KEY:
+      if (color.g == 1 && color.r == 0 && color.b == 0) {
+        // (0, 1, 0) has been defined as transparent color for non-alpha images.
+        color.w = 0;
+      }
+      break;
+    case TRANSPARENCY_ALPHA_CHANNEL:
+      color.w = progmem_read_byte(this->data_start_ + (pos + 3));
+      break;
+    default:
+      break;
+  }
+  return color;
+}
+Color Image::get_rgb565_pixel_(int x, int y) const {
+  const uint8_t *pos = this->data_start_ + (x + y * this->width_) * static_cast<size_t>(this->bpp_) / 8;
+  // High byte first when big endian
+  const uint8_t high = this->big_endian_ ? 0 : 1;
+  const uint16_t rgb565 = encode_uint16(progmem_read_byte(pos + high), progmem_read_byte(pos + 1 - high));
+  auto r = (rgb565 & 0xF800) >> 11;
+  auto g = (rgb565 & 0x07E0) >> 5;
+  auto b = rgb565 & 0x001F;
+  auto a = 0xFF;
+  switch (this->transparency_) {
+    case TRANSPARENCY_ALPHA_CHANNEL:
+      a = progmem_read_byte(this->data_start_ + this->width_ * this->height_ * 2 + (x + y * this->width_));
+      break;
+    case TRANSPARENCY_CHROMA_KEY:
+      if (rgb565 == 0x0020)
+        a = 0;
+      break;
+    default:
+      break;
+  }
+  return Color((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), a);
+}
+
+Color Image::get_grayscale_pixel_(int x, int y) const {
+  const uint32_t pos = (x + y * this->width_);
+  const uint8_t gray = progmem_read_byte(this->data_start_ + pos);
+  switch (this->transparency_) {
+    case TRANSPARENCY_CHROMA_KEY:
+      if (gray == 1)
+        return Color(0, 0, 0, 0);
+      return Color(gray, gray, gray, 0xFF);
+    case TRANSPARENCY_ALPHA_CHANNEL:
+      return Color(0, 0, 0, gray);
+    default:
+      return Color(gray, gray, gray, 0xFF);
+  }
+}
+int Image::get_width() const { return this->width_; }
+int Image::get_height() const { return this->height_; }
+ImageType Image::get_type() const { return this->type_; }
+Image::Image(const uint8_t *data_start, int width, int height, ImageType type, Transparency transparency,
+             bool big_endian)
+    : width_(width),
+      height_(height),
+      type_(type),
+      data_start_(data_start),
+      transparency_(transparency),
+      big_endian_(big_endian) {
+  switch (this->type_) {
+    case IMAGE_TYPE_BINARY:
+      this->bpp_ = 1;
+      break;
+    case IMAGE_TYPE_RGB111:
+      this->bpp_ = this->transparency_ == TRANSPARENCY_ALPHA_CHANNEL ? 4 : 3;
+      break;
+    case IMAGE_TYPE_GRAYSCALE:
+      this->bpp_ = 8;
+      break;
+    case IMAGE_TYPE_RGB565:
+      this->bpp_ = 16;
+      break;
+    case IMAGE_TYPE_RGB:
+      this->bpp_ = this->transparency_ == TRANSPARENCY_ALPHA_CHANNEL ? 32 : 24;
+      break;
+  }
+}
+
+}  // namespace esphome::image

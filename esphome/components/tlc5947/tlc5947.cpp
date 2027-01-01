@@ -1,0 +1,57 @@
+#include "tlc5947.h"
+#include "esphome/core/log.h"
+
+namespace esphome::tlc5947 {
+
+ESPHOME_LOG_TAG(TAG, "tlc5947");
+
+void TLC5947::setup() {
+  setup_output_pin(this->data_pin_, true);
+  setup_output_pin(this->clock_pin_, true);
+  setup_output_pin(this->lat_pin_, true);
+  setup_output_pin(this->outenable_pin_, false);
+}
+void TLC5947::dump_config() {
+  ESP_LOGCONFIG(TAG,
+                "TLC5947:\n"
+                "  Number of chips: %zu",
+                this->pwm_amounts_.size() / N_CHANNELS_PER_CHIP);
+  LOG_PIN("  Data Pin: ", this->data_pin_);
+  LOG_PIN("  Clock Pin: ", this->clock_pin_);
+  LOG_PIN("  LAT Pin: ", this->lat_pin_);
+  LOG_PIN("  OE Pin: ", this->outenable_pin_);
+}
+
+void TLC5947::loop() {
+  this->disable_loop();
+  this->lat_pin_->digital_write(false);
+
+  // push the data out, MSB first, 12 bit word per channel, 24 channels per chip
+  for (auto ch = static_cast<int32_t>(this->pwm_amounts_.size()) - 1; ch >= 0; ch--) {
+    uint16_t word = this->pwm_amounts_[ch];
+    for (uint8_t bit = 0; bit < 12; bit++) {
+      this->clock_pin_->digital_write(false);
+      this->data_pin_->digital_write(word & 0x800);
+      word <<= 1;
+
+      this->clock_pin_->digital_write(true);
+      this->clock_pin_->digital_write(true);  // TWH0>12ns, so we should be fine using this as delay
+    }
+  }
+
+  this->clock_pin_->digital_write(false);
+
+  // latch the values, so they will be applied
+  pulse_pin(this->lat_pin_, true, 1);  // TWH1 > 30ns
+}
+
+void TLC5947::set_channel_value(uint16_t channel, uint16_t value) {
+  if (channel >= this->pwm_amounts_.size())
+    return;
+  if (this->pwm_amounts_[channel] != value) {
+    this->pwm_amounts_[channel] = value;
+    this->enable_loop();
+  }
+}
+
+}  // namespace esphome::tlc5947

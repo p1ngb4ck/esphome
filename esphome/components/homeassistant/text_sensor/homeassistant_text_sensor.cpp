@@ -1,0 +1,27 @@
+#include "homeassistant_text_sensor.h"
+#include "esphome/components/api/api_server.h"
+#include "esphome/core/log.h"
+#include "esphome/core/string_ref.h"
+
+namespace esphome::homeassistant {
+
+ESPHOME_LOG_TAG(TAG, "homeassistant.text_sensor");
+
+void HomeassistantTextSensor::subscribe() {
+  api::global_api_server->subscribe_home_assistant_state(this->entity_id_, this->attribute_, [this](StringRef state) {
+    if (this->attribute_ != nullptr) {
+      ESP_LOGD(TAG, "'%s::%s': Got attribute state '%s'", this->entity_id_, this->attribute_, state.c_str());
+    } else {
+      ESP_LOGD(TAG, "'%s': Got state '%s'", this->entity_id_, state.c_str());
+    }
+    this->publish_state(state.c_str(), state.size());
+  });
+}
+void HomeassistantTextSensor::dump_config() {
+  LOG_TEXT_SENSOR("", "Homeassistant Text Sensor", this);
+  ESP_LOGCONFIG(TAG, "  Entity ID: '%s'", this->entity_id_);
+  if (this->attribute_ != nullptr) {
+    ESP_LOGCONFIG(TAG, "  Attribute: '%s'", this->attribute_);
+  }
+}
+}  // namespace esphome::homeassistant

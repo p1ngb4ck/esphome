@@ -1,0 +1,129 @@
+import esphome.codegen as cg
+from esphome.components import sensor
+from esphome.components.const import UNIT_AMPERE_HOUR
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_BATTERY_LEVEL,
+    CONF_CURRENT,
+    CONF_MAX_TEMPERATURE,
+    CONF_MIN_TEMPERATURE,
+    CONF_VOLTAGE,
+    ICON_COUNTER,
+    ICON_GAUGE,
+    ICON_THERMOMETER,
+    STATE_CLASS_MEASUREMENT,
+)
+from esphome.types import ConfigType
+
+from . import CONF_BMS_DALY_ID, DalyBmsComponent
+
+CONF_MAX_CELL_VOLTAGE = "max_cell_voltage"
+CONF_MAX_CELL_VOLTAGE_NUMBER = "max_cell_voltage_number"
+CONF_MIN_CELL_VOLTAGE = "min_cell_voltage"
+CONF_MIN_CELL_VOLTAGE_NUMBER = "min_cell_voltage_number"
+CONF_MAX_TEMPERATURE_PROBE_NUMBER = "max_temperature_probe_number"
+CONF_MIN_TEMPERATURE_PROBE_NUMBER = "min_temperature_probe_number"
+CONF_CELLS_NUMBER = "cells_number"
+
+CONF_REMAINING_CAPACITY = "remaining_capacity"
+CONF_TEMPERATURE_1 = "temperature_1"
+CONF_TEMPERATURE_2 = "temperature_2"
+
+ICON_BATTERY_OUTLINE = "mdi:battery-outline"
+ICON_THERMOMETER_CHEVRON_UP = "mdi:thermometer-chevron-up"
+ICON_THERMOMETER_CHEVRON_DOWN = "mdi:thermometer-chevron-down"
+ICON_CAR_BATTERY = "mdi:car-battery"
+
+CELL_VOLTAGE_KEYS = cv.numbered_keys("cell_{}_voltage", 18)
+
+TYPES = [
+    CONF_VOLTAGE,
+    CONF_CURRENT,
+    CONF_BATTERY_LEVEL,
+    CONF_MAX_CELL_VOLTAGE,
+    CONF_MAX_CELL_VOLTAGE_NUMBER,
+    CONF_MIN_CELL_VOLTAGE,
+    CONF_MIN_CELL_VOLTAGE_NUMBER,
+    CONF_MAX_TEMPERATURE,
+    CONF_MAX_TEMPERATURE_PROBE_NUMBER,
+    CONF_MIN_TEMPERATURE,
+    CONF_MIN_TEMPERATURE_PROBE_NUMBER,
+    CONF_CELLS_NUMBER,
+    CONF_REMAINING_CAPACITY,
+    CONF_TEMPERATURE_1,
+    CONF_TEMPERATURE_2,
+    *CELL_VOLTAGE_KEYS,
+]
+
+CELL_VOLTAGE_SCHEMA = sensor.sensor_schema(kind=sensor.VOLTAGE, accuracy_decimals=3)
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(CONF_BMS_DALY_ID): cv.use_id(DalyBmsComponent),
+            cv.Optional(CONF_VOLTAGE): sensor.sensor_schema(
+                kind=sensor.VOLTAGE, accuracy_decimals=1
+            ),
+            cv.Optional(CONF_CURRENT): sensor.sensor_schema(
+                kind=sensor.CURRENT, accuracy_decimals=1
+            ),
+            cv.Optional(CONF_BATTERY_LEVEL): sensor.sensor_schema(
+                kind=sensor.BATTERY, accuracy_decimals=1
+            ),
+            cv.Optional(CONF_MAX_CELL_VOLTAGE): sensor.sensor_schema(
+                kind=sensor.VOLTAGE, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_MAX_CELL_VOLTAGE_NUMBER): sensor.sensor_schema(
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+            ),
+            cv.Optional(CONF_MIN_CELL_VOLTAGE): sensor.sensor_schema(
+                kind=sensor.VOLTAGE, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_MIN_CELL_VOLTAGE_NUMBER): sensor.sensor_schema(
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+            ),
+            cv.Optional(CONF_MAX_TEMPERATURE): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE,
+                icon=ICON_THERMOMETER_CHEVRON_UP,
+                accuracy_decimals=0,
+            ),
+            cv.Optional(CONF_MAX_TEMPERATURE_PROBE_NUMBER): sensor.sensor_schema(
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+            ),
+            cv.Optional(CONF_MIN_TEMPERATURE): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE,
+                icon=ICON_THERMOMETER_CHEVRON_DOWN,
+                accuracy_decimals=0,
+            ),
+            cv.Optional(CONF_MIN_TEMPERATURE_PROBE_NUMBER): sensor.sensor_schema(
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+            ),
+            cv.Optional(CONF_REMAINING_CAPACITY): sensor.sensor_schema(
+                unit_of_measurement=UNIT_AMPERE_HOUR,
+                icon=ICON_GAUGE,
+                accuracy_decimals=2,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_CELLS_NUMBER): sensor.sensor_schema(
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+            ),
+            cv.Optional(CONF_TEMPERATURE_1): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE, icon=ICON_THERMOMETER, accuracy_decimals=0
+            ),
+            cv.Optional(CONF_TEMPERATURE_2): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE, icon=ICON_THERMOMETER, accuracy_decimals=0
+            ),
+            **cv.indexed_keys(CELL_VOLTAGE_KEYS, CELL_VOLTAGE_SCHEMA),
+        }
+    ).extend(cv.COMPONENT_SCHEMA)
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    hub = await cg.get_variable(config[CONF_BMS_DALY_ID])
+    await sensor.sub_sensors(config, hub=hub).each(*TYPES)

@@ -1,0 +1,60 @@
+import esphome.codegen as cg
+from esphome.components import sensor
+from esphome.components.const import CONF_AQI
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_COMPENSATION,
+    CONF_ECO2,
+    CONF_HUMIDITY,
+    CONF_TEMPERATURE,
+    CONF_TVOC,
+    DEVICE_CLASS_AQI,
+    ICON_CHEMICAL_WEAPON,
+    ICON_MOLECULE_CO2,
+    STATE_CLASS_MEASUREMENT,
+)
+from esphome.cpp_generator import MockObj
+from esphome.types import ConfigType
+
+CODEOWNERS = ["@vincentscode", "@latonita"]
+DOMAIN = "ens160_base"
+
+ens160_ns = cg.esphome_ns.namespace("ens160_base")
+
+
+CONFIG_SCHEMA_BASE = cv.Schema(
+    {
+        cv.Optional(CONF_ECO2): sensor.sensor_schema(
+            kind=sensor.CARBON_DIOXIDE, icon=ICON_MOLECULE_CO2
+        ),
+        cv.Optional(CONF_TVOC): sensor.sensor_schema(kind=sensor.VOC_PPB),
+        cv.Optional(CONF_AQI): sensor.sensor_schema(
+            icon=ICON_CHEMICAL_WEAPON,
+            accuracy_decimals=0,
+            device_class=DEVICE_CLASS_AQI,
+            state_class=STATE_CLASS_MEASUREMENT,
+        ),
+        cv.Optional(CONF_COMPENSATION): cv.Schema(
+            {
+                cv.Required(CONF_TEMPERATURE): cv.use_id(sensor.Sensor),
+                cv.Required(CONF_HUMIDITY): cv.use_id(sensor.Sensor),
+            }
+        ),
+    }
+).extend(cv.polling_component_schema("60s"))
+
+
+async def to_code_base(config: ConfigType) -> MockObj:
+    var = await cg.new_component(config)
+
+    await sensor.sub_sensors(config, hub=var).each(CONF_ECO2, CONF_TVOC, CONF_AQI)
+
+    if compensation_config := config.get(CONF_COMPENSATION):
+        await cg.add_variable(
+            var.set_temperature_sensor, compensation_config[CONF_TEMPERATURE]
+        )
+        await cg.add_variable(
+            var.set_humidity_sensor, compensation_config[CONF_HUMIDITY]
+        )
+
+    return var

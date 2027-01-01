@@ -1,0 +1,31 @@
+import esphome.codegen as cg
+from esphome.components import text_sensor
+import esphome.config_validation as cv
+from esphome.const import CONF_NAME
+from esphome.types import ConfigType
+
+from . import CONF_MSA3XX_ID, MSA_SENSOR_SCHEMA
+
+CODEOWNERS = ["@latonita"]
+DEPENDENCIES = ["msa3xx"]
+
+CONF_ORIENTATION_XY = "orientation_xy"
+CONF_ORIENTATION_Z = "orientation_z"
+ICON_SCREEN_ROTATION = "mdi:screen-rotation"
+
+ORIENTATION_SENSORS = (CONF_ORIENTATION_XY, CONF_ORIENTATION_Z)
+
+CONFIG_SCHEMA = MSA_SENSOR_SCHEMA.extend(
+    cv.indexed_keys(
+        ORIENTATION_SENSORS,
+        cv.maybe_simple_value(
+            text_sensor.text_sensor_schema(icon=ICON_SCREEN_ROTATION),
+            key=CONF_NAME,
+        ),
+    )
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    hub = await cg.get_variable(config[CONF_MSA3XX_ID])
+    await text_sensor.sub_text_sensors(config, hub=hub).each(*ORIENTATION_SENSORS)

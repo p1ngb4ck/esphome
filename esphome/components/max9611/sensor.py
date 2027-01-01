@@ -1,0 +1,58 @@
+import esphome.codegen as cg
+from esphome.components import i2c, sensor
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_CURRENT,
+    CONF_GAIN,
+    CONF_POWER,
+    CONF_SHUNT_RESISTANCE,
+    CONF_TEMPERATURE,
+    CONF_VOLTAGE,
+)
+from esphome.types import ConfigType
+
+DEPENDENCIES = ["i2c"]
+max9611_ns = cg.esphome_ns.namespace("max9611")
+max9611Gain = max9611_ns.enum("MAX9611Multiplexer")
+MAX9611_GAIN = {
+    "8X": max9611Gain.MAX9611_MULTIPLEXER_CSA_GAIN8,
+    "4X": max9611Gain.MAX9611_MULTIPLEXER_CSA_GAIN4,
+    "1X": max9611Gain.MAX9611_MULTIPLEXER_CSA_GAIN1,
+}
+MAX9611Component = max9611_ns.class_(
+    "MAX9611Component", cg.PollingComponent, i2c.I2CDevice
+)
+CONFIG_SCHEMA = (
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(MAX9611Component),
+            cv.Required(CONF_SHUNT_RESISTANCE): cv.All(
+                cv.resistance, cv.Range(min=1e-6)
+            ),
+            cv.Required(CONF_GAIN): cv.enum(MAX9611_GAIN, upper=True),
+            cv.Optional(CONF_VOLTAGE): sensor.sensor_schema(
+                kind=sensor.VOLTAGE, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_CURRENT): sensor.sensor_schema(
+                kind=sensor.CURRENT, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_POWER): sensor.sensor_schema(
+                kind=sensor.POWER, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_TEMPERATURE): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE, accuracy_decimals=2
+            ),
+        }
+    )
+    .extend(cv.polling_component_schema("60s"))
+    .extend(i2c.i2c_device_schema(0x70))
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await i2c.new_i2c_component(config)
+    cg.add(var.set_current_resistor(config[CONF_SHUNT_RESISTANCE]))
+    cg.add(var.set_gain(config[CONF_GAIN]))
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_VOLTAGE, CONF_CURRENT, CONF_POWER, CONF_TEMPERATURE
+    )

@@ -1,0 +1,100 @@
+import esphome.codegen as cg
+from esphome.components import sensor, uart
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_PM_1_0,
+    CONF_PM_2_5,
+    CONF_PM_10_0,
+    CONF_PMC_0_5,
+    CONF_PMC_1_0,
+    CONF_PMC_2_5,
+    CONF_PMC_10_0,
+    ICON_COUNTER,
+    STATE_CLASS_MEASUREMENT,
+    UNIT_MICROGRAMS_PER_CUBIC_METER,
+)
+from esphome.types import ConfigType
+
+CODEOWNERS = ["@gcormier"]
+DEPENDENCIES = ["uart"]
+
+gcja5_ns = cg.esphome_ns.namespace("gcja5")
+
+GCJA5Component = gcja5_ns.class_("GCJA5Component", cg.Component, uart.UARTDevice)
+
+CONF_PMC_0_3 = "pmc_0_3"
+CONF_PMC_5_0 = "pmc_5_0"
+
+CONFIG_SCHEMA = (
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(GCJA5Component),
+            cv.Optional(CONF_PM_1_0): sensor.sensor_schema(
+                kind=sensor.PM1, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_PM_2_5): sensor.sensor_schema(
+                kind=sensor.PM25, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_PM_10_0): sensor.sensor_schema(
+                kind=sensor.PM10, accuracy_decimals=2
+            ),
+            cv.Optional(CONF_PMC_0_3): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MICROGRAMS_PER_CUBIC_METER,
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_PMC_0_5): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MICROGRAMS_PER_CUBIC_METER,
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_PMC_1_0): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MICROGRAMS_PER_CUBIC_METER,
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_PMC_2_5): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MICROGRAMS_PER_CUBIC_METER,
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_PMC_5_0): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MICROGRAMS_PER_CUBIC_METER,
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_PMC_10_0): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MICROGRAMS_PER_CUBIC_METER,
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+        }
+    )
+    .extend(uart.UART_DEVICE_SCHEMA)
+    .extend(cv.COMPONENT_SCHEMA)
+)
+FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
+    "gcja5", baud_rate=9600, require_rx=True, parity="EVEN"
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await uart.new_uart_component(config)
+
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_PM_1_0,
+        CONF_PM_2_5,
+        CONF_PM_10_0,
+        CONF_PMC_0_3,
+        CONF_PMC_0_5,
+        CONF_PMC_1_0,
+        CONF_PMC_2_5,
+        CONF_PMC_5_0,
+        CONF_PMC_10_0,
+    )

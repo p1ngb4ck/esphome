@@ -1,0 +1,137 @@
+from esphome import automation
+import esphome.codegen as cg
+from esphome.components import cover
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_ASSUMED_STATE,
+    CONF_CLOSE_ACTION,
+    CONF_CURRENT_OPERATION,
+    CONF_DEVICE_CLASS,
+    CONF_ID,
+    CONF_LAMBDA,
+    CONF_OPEN_ACTION,
+    CONF_OPTIMISTIC,
+    CONF_POSITION,
+    CONF_POSITION_ACTION,
+    CONF_RESTORE_MODE,
+    CONF_STATE,
+    CONF_STOP_ACTION,
+    CONF_TILT,
+    CONF_TILT_ACTION,
+    CONF_TILT_LAMBDA,
+)
+
+from .. import template_ns
+
+TemplateCover = template_ns.class_("TemplateCover", cover.Cover, cg.Component)
+
+TemplateCoverRestoreMode = template_ns.enum("TemplateCoverRestoreMode")
+RESTORE_MODES = TemplateCoverRestoreMode.options(
+    "NO_RESTORE", "RESTORE", "RESTORE_AND_CALL", prefix="COVER_"
+)
+
+CONF_HAS_POSITION = "has_position"
+CONF_STOP_TILT_ACTION = "stop_tilt_action"
+CONF_TOGGLE_ACTION = "toggle_action"
+
+
+CONFIG_SCHEMA = cv.All(
+    cv.with_visibility(
+        cover.cover_schema(TemplateCover),
+        cv.Visibility.UI,
+        CONF_DEVICE_CLASS,
+    )
+    .extend(
+        {
+            cv.Optional(CONF_LAMBDA): cv.returning_lambda,
+            cv.Optional(CONF_OPTIMISTIC, default=False): cv.boolean,
+            cv.Optional(CONF_ASSUMED_STATE, default=False): cv.boolean,
+            cv.Optional(CONF_HAS_POSITION, default=False): cv.boolean,
+            cv.Optional(CONF_OPEN_ACTION): automation.validate_automation(single=True),
+            cv.Optional(CONF_CLOSE_ACTION): automation.validate_automation(single=True),
+            cv.Optional(CONF_STOP_ACTION): automation.validate_automation(single=True),
+            cv.Optional(CONF_TILT_ACTION): automation.validate_automation(single=True),
+            cv.Optional(CONF_TILT_LAMBDA): cv.returning_lambda,
+            cv.Optional(CONF_STOP_TILT_ACTION): automation.validate_automation(
+                single=True
+            ),
+            cv.Optional(CONF_TOGGLE_ACTION): automation.validate_automation(
+                single=True
+            ),
+            cv.Optional(CONF_POSITION_ACTION): automation.validate_automation(
+                single=True
+            ),
+            cv.Optional(CONF_RESTORE_MODE, default="RESTORE"): cv.enum(
+                RESTORE_MODES, upper=True
+            ),
+        }
+    )
+    .extend(cv.COMPONENT_SCHEMA),
+    cv.key_requires(CONF_STOP_TILT_ACTION, CONF_TILT_ACTION),
+)
+
+
+async def to_code(config):
+    var = await cover.new_cover(
+        config, preferences=config[CONF_RESTORE_MODE] != "NO_RESTORE"
+    )
+    await cg.register_component(var, config)
+    # Stoppable: stopped by name before the next runs; the others are recorded after they run
+    for key, args, stoppable in (
+        (CONF_OPEN_ACTION, [], False),
+        (CONF_CLOSE_ACTION, [], False),
+        (CONF_STOP_ACTION, [], False),
+        (CONF_TOGGLE_ACTION, [], False),
+        (CONF_TILT_ACTION, [(float, "tilt")], True),
+        (CONF_STOP_TILT_ACTION, [], True),
+        (CONF_POSITION_ACTION, [(float, "pos")], True),
+    ):
+        if (conf := config.get(key)) is not None:
+            target = await automation.build_trigger_target(
+                args, conf, stoppable=stoppable
+            )
+            cg.add(getattr(var, f"set_{key}")(target))
+    # After the actions, so a lambda may name an action's automation id
+    if CONF_LAMBDA in config:
+        template_ = await cg.process_lambda(
+            config[CONF_LAMBDA], [], return_type=cg.optional.template(float)
+        )
+        cg.add(var.set_state_lambda(template_))
+    if CONF_TILT_LAMBDA in config:
+        tilt_template_ = await cg.process_lambda(
+            config[CONF_TILT_LAMBDA], [], return_type=cg.optional.template(float)
+        )
+        cg.add(var.set_tilt_lambda(tilt_template_))
+    cg.add(
+        var.set_has_position(
+            CONF_POSITION_ACTION in config or config[CONF_HAS_POSITION]
+        )
+    )
+    cg.add(var.set_optimistic(config[CONF_OPTIMISTIC]))
+    cg.add(var.set_assumed_state(config[CONF_ASSUMED_STATE]))
+    cg.add(var.set_restore_mode(config[CONF_RESTORE_MODE]))
+
+
+# CONF_STATE and CONF_POSITION are cv.Exclusive in the schema, so at most
+# one is present and both map to the position field.
+automation.register_apply_action(
+    "cover.template.publish",
+    cv.Schema(
+        {
+            cv.Required(CONF_ID): cv.use_id(cover.Cover),
+            cv.Exclusive(CONF_STATE, "pos"): cv.templatable(cover.validate_cover_state),
+            cv.Exclusive(CONF_POSITION, "pos"): cv.templatable(cv.zero_to_one_float),
+            cv.Optional(CONF_CURRENT_OPERATION): cv.templatable(
+                cover.validate_cover_operation
+            ),
+            cv.Optional(CONF_TILT): cv.templatable(cv.zero_to_one_float),
+        }
+    ),
+    automation.ApplyField(CONF_STATE, "position = {}", cg.float_),
+    automation.ApplyField(CONF_POSITION, "position = {}", cg.float_),
+    automation.ApplyField(CONF_TILT, "tilt = {}", cg.float_),
+    automation.ApplyField(
+        CONF_CURRENT_OPERATION, "current_operation = {}", cover.CoverOperation
+    ),
+    automation.ApplyCall("publish_state()"),
+)

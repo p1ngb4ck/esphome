@@ -1,0 +1,68 @@
+import esphome.codegen as cg
+from esphome.components import binary_sensor, ble_device_base, sensor, xiaomi_ble
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_BATTERY_LEVEL,
+    CONF_BINDKEY,
+    CONF_IDLE_TIME,
+    CONF_ILLUMINANCE,
+    CONF_LIGHT,
+    CONF_MAC_ADDRESS,
+    DEVICE_CLASS_LIGHT,
+    DEVICE_CLASS_MOTION,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+    ICON_TIMELAPSE,
+    STATE_CLASS_MEASUREMENT,
+    UNIT_MINUTE,
+)
+from esphome.types import ConfigType
+
+AUTO_LOAD = ["ble_device_base", "xiaomi_ble", "sensor"]
+
+xiaomi_mjyd02yla_ns = cg.esphome_ns.namespace("xiaomi_mjyd02yla")
+XiaomiMJYD02YLA = xiaomi_mjyd02yla_ns.class_(
+    "XiaomiMJYD02YLA",
+    binary_sensor.BinarySensor,
+    xiaomi_ble.XiaomiEncryptedDevice,
+)
+
+CONFIG_SCHEMA = cv.All(
+    ble_device_base.rename_legacy_hub_id("xiaomi_mjyd02yla"),
+    binary_sensor.binary_sensor_schema(
+        XiaomiMJYD02YLA, device_class=DEVICE_CLASS_MOTION
+    )
+    .extend(
+        {
+            cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
+            cv.Required(CONF_BINDKEY): cv.bind_key,
+            cv.Optional(CONF_IDLE_TIME): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MINUTE,
+                icon=ICON_TIMELAPSE,
+                accuracy_decimals=0,
+                state_class=STATE_CLASS_MEASUREMENT,
+            ),
+            cv.Optional(CONF_BATTERY_LEVEL): sensor.sensor_schema(
+                kind=sensor.BATTERY, entity_category=ENTITY_CATEGORY_DIAGNOSTIC
+            ),
+            cv.Optional(CONF_ILLUMINANCE): sensor.sensor_schema(
+                kind=sensor.ILLUMINANCE
+            ),
+            cv.Optional(CONF_LIGHT): binary_sensor.binary_sensor_schema(
+                device_class=DEVICE_CLASS_LIGHT
+            ),
+        }
+    )
+    .extend(ble_device_base.BLE_DEVICE_SCHEMA),
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await binary_sensor.new_binary_sensor(config)
+    await ble_device_base.register_ble_device(var, config)
+
+    xiaomi_ble.setup_xiaomi_device(var, config)
+
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_IDLE_TIME, CONF_BATTERY_LEVEL, CONF_ILLUMINANCE
+    )
+    await binary_sensor.sub_binary_sensors(config, hub=var)(CONF_LIGHT)

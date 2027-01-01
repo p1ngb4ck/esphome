@@ -1,0 +1,120 @@
+#include "esphome/core/defines.h"
+#ifdef USE_BINARY_SENSOR_FILTER
+
+#include "filter.h"
+
+#include "binary_sensor.h"
+#include "esphome/core/application.h"
+
+namespace esphome::binary_sensor {
+
+ESPHOME_LOG_TAG(TAG, "sensor.filter");
+
+void Filter::output(bool value) {
+  if (this->link_.is_owner()) {
+    this->link_.owner()->send_state_internal(value);
+  } else {
+    this->link_.next()->input(value);
+  }
+}
+
+void Filter::reset() {
+  this->dedup_.next_unknown();
+  App.scheduler.cancel_timeout(this);
+}
+
+void Filter::input(bool value) {
+  if (!this->dedup_.next(value))
+    return;
+  auto b = this->new_value(value);
+  if (b.has_value()) {
+    this->output(*b);
+  }
+}
+
+optional<bool> delay_output(Filter *filter, uint32_t delay, bool value) {
+  App.scheduler.set_timeout(filter, delay, [filter, value]() { filter->output(value); });
+  return {};
+}
+
+optional<bool> cancel_and_pass(Filter *filter, bool value) {
+  App.scheduler.cancel_timeout(filter);
+  return value;
+}
+
+void TimeoutFilter::input(bool value) {
+  App.scheduler.set_timeout(this, this->timeout_delay_.value(), [this]() { this->chain_owner_()->invalidate_state(); });
+  // Every input re-arms the timeout, including repeats, so this filter must not de-dup
+  this->output(value);
+}
+
+optional<bool> InvertFilter::new_value(bool value) { return !value; }
+
+// AutorepeatFilter
+// Two independent timers per instance, keyed off two stable addresses inside
+// the filter: `this` for the timing-step timer, `&active_timing_` for the
+// on/off timer. Both are unique per instance and don't collide with anything
+// else, so the self-keyed scheduler API is sufficient.
+optional<bool> AutorepeatFilter::new_value(bool value) {
+  if (value) {
+    if (this->active_timing_ != 0)
+      return {};
+    this->next_timing_();
+    return true;
+  } else {
+    App.scheduler.cancel_timeout(this);
+    App.scheduler.cancel_timeout(&this->active_timing_);
+    this->active_timing_ = 0;
+    return false;
+  }
+}
+
+void AutorepeatFilter::reset() {
+  this->dedup_.next_unknown();
+  // The release cancels both timers; Filter::reset() would leave the on/off timer running
+  AutorepeatFilter::new_value(false);
+}
+
+void AutorepeatFilter::next_timing_() {
+  const uint32_t delay = this->timings_[this->active_timing_].delay;
+  if (delay != SCHEDULER_DONT_RUN) {
+    App.scheduler.set_timeout(this, delay, [this]() { this->next_timing_(); });
+  }
+  // Only reached with active_timing_ at most the end-marker index, so this never passes it.
+  this->active_timing_++;
+  if (this->active_timing_ == 2)
+    this->next_value_(false);
+}
+
+void AutorepeatFilter::next_value_(bool val) {
+  const AutorepeatFilterTiming &timing = this->timings_[this->active_timing_ - 2];
+  this->output(val);
+  // A callback of that output may have stopped the filter
+  if (this->active_timing_ < 2)
+    return;
+  App.scheduler.set_timeout(&this->active_timing_, val ? timing.time_on : timing.time_off,
+                            [this, val]() { this->next_value_(!val); });
+}
+
+void SettleFilter::reset() {
+  Filter::reset();
+  this->steady_ = true;
+}
+
+optional<bool> SettleFilter::new_value(bool value) {
+  if (!this->steady_) {
+    App.scheduler.set_timeout(this, this->delay_.value(), [this, value]() {
+      this->steady_ = true;
+      this->output(value);
+    });
+    return {};
+  } else {
+    this->steady_ = false;
+    App.scheduler.set_timeout(this, this->delay_.value(), [this]() { this->steady_ = true; });
+    return value;
+  }
+}
+
+}  // namespace esphome::binary_sensor
+
+#endif  // USE_BINARY_SENSOR_FILTER

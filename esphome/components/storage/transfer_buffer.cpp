@@ -1,0 +1,78 @@
+#include "transfer_buffer.h"
+#if defined(USE_STORAGE_TRANSFER_BUFFER) && defined(USE_ESP32)
+
+#include <esp_heap_caps.h>
+
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
+
+namespace esphome::storage {
+
+static const char *const TAG = "storage.transfer_buffer";
+
+TransferBuffer *global_transfer_buffer = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+void TransferBuffer::setup() {
+  // size 0 = auto (25% of the detected PSRAM); an explicit size must leave at least 20%
+  // of PSRAM to the rest of the system. Both checks live here because the real PSRAM
+  // size is only known after boot detection -- config time cannot compute percentages.
+  size_t total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+  if (total == 0) {
+    ESP_LOGE(TAG, "no PSRAM detected -- transfer buffer disabled");
+    this->mark_failed();
+    global_transfer_buffer = this;
+    return;
+  }
+  if (this->size_ == 0) {
+    this->size_ = total / 4;
+  } else if (!this->override_limit_ && this->size_ > (total / 5) * 4) {
+    ESP_LOGE(TAG, "configured size %u exceeds 80%% of PSRAM (%u of %u) -- transfer buffer disabled",
+             (unsigned) this->size_, (unsigned) ((total / 5) * 4), (unsigned) total);
+    this->mark_failed();
+    global_transfer_buffer = this;
+    return;
+  }
+  if (this->override_limit_ && this->size_ > (total / 5) * 4) {
+    ESP_LOGW(TAG, "size %u exceeds 80%% of PSRAM (%u) -- safety limit overridden by config", (unsigned) this->size_,
+             (unsigned) ((total / 5) * 4));
+  }
+  this->usable_ = true;
+  global_transfer_buffer = this;
+}
+
+void TransferBuffer::dump_config() {
+  ESP_LOGCONFIG(TAG, "Transfer buffer:");
+  ESP_LOGCONFIG(TAG, "  Up to %u bytes of PSRAM per transfer%s", (unsigned) this->size_,
+                this->usable_ ? "" : " (disabled)");
+}
+
+uint8_t *TransferBuffer::try_acquire(size_t need) {
+  if (!this->usable_ || need == 0 || need > this->size_)
+    return nullptr;
+  bool expected = false;
+  if (!this->busy_.compare_exchange_strong(expected, true))
+    return nullptr;  // someone else holds it -- caller streams instead
+  // On S3/P4 a consumer can DMA straight out of it, so ask for DMA-capable PSRAM there -- the
+  // allocator resolves the cache-line/DMA alignment. Everywhere else consumers memcpy through it.
+  // External-only either way: it must never land in internal RAM.
+#if defined(USE_ESP32_VARIANT_ESP32S3) || defined(USE_ESP32_VARIANT_ESP32P4)
+  auto *buf = static_cast<uint8_t *>(heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA));
+#else
+  auto *buf = static_cast<uint8_t *>(heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+#endif
+  if (buf == nullptr) {
+    this->busy_.store(false);
+    return nullptr;
+  }
+  this->buf_ = buf;
+  return buf;
+}
+
+void TransferBuffer::release() {
+  heap_caps_free(this->buf_);
+  this->buf_ = nullptr;
+  this->busy_.store(false);
+}
+
+}  // namespace esphome::storage
+#endif  // USE_STORAGE_TRANSFER_BUFFER && USE_ESP32

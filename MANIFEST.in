@@ -1,0 +1,11 @@
+include LICENSE
+include README.md
+include requirements.txt
+recursive-include esphome *.yaml
+recursive-include esphome *.cpp *.h *.tcc *.c
+recursive-include esphome *.py.script
+recursive-include esphome *.jinja
+recursive-include esphome LICENSE.txt
+recursive-include esphome/components *.cmake *.css *.js *.json *.lf *.png *.woff *.yml
+recursive-include esphome/components CMakeLists.txt Kconfig* LICENSE* license.txt readme.txt COPYING CREDITS
+recursive-include esphome requirements.txt

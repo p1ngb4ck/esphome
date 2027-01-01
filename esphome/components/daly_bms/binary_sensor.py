@@ -1,0 +1,33 @@
+import esphome.codegen as cg
+from esphome.components import binary_sensor
+import esphome.config_validation as cv
+from esphome.types import ConfigType
+
+from . import CONF_BMS_DALY_ID, DalyBmsComponent
+
+CONF_CHARGING_MOS_ENABLED = "charging_mos_enabled"
+CONF_DISCHARGING_MOS_ENABLED = "discharging_mos_enabled"
+
+TYPES = [
+    CONF_CHARGING_MOS_ENABLED,
+    CONF_DISCHARGING_MOS_ENABLED,
+]
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(CONF_BMS_DALY_ID): cv.use_id(DalyBmsComponent),
+            cv.Optional(
+                CONF_CHARGING_MOS_ENABLED
+            ): binary_sensor.binary_sensor_schema(),
+            cv.Optional(
+                CONF_DISCHARGING_MOS_ENABLED
+            ): binary_sensor.binary_sensor_schema(),
+        }
+    ).extend(cv.COMPONENT_SCHEMA)
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    hub = await cg.get_variable(config[CONF_BMS_DALY_ID])
+    await binary_sensor.sub_binary_sensors(config, hub=hub).each(*TYPES)

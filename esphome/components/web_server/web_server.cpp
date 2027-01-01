@@ -1,0 +1,2608 @@
+#include "web_server.h"
+#include "web_tabs.h"
+
+#include <algorithm>
+#ifdef USE_WEBSERVER
+#include "esphome/components/json/json_util.h"
+#include "esphome/core/progmem.h"
+#include "esphome/components/network/util.h"
+#include "esphome/core/application.h"
+#include "esphome/core/defines.h"
+#include "esphome/core/entity_base.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
+#include "esphome/core/util.h"
+
+#include <cstdlib>
+#include <type_traits>
+
+#ifdef USE_RUNTIME_LANGUAGE
+#include "esphome/components/runtime_language/runtime_language.h"
+#endif
+#ifdef USE_LIGHT
+#include "esphome/components/light/light_json_schema.h"
+#endif
+
+#ifdef USE_LOGGER
+#include "esphome/components/logger/logger.h"
+#endif
+#if defined(USE_WEBSERVER_MDNS_RUNTIME) && defined(USE_MDNS) && defined(USE_WEBSERVER_PORT)
+#include "esphome/components/mdns/mdns_runtime.h"
+#endif
+#ifdef USE_WEBSERVER_CERT_STORE
+#include "esphome/components/cert_store/cert_store.h"
+#endif
+#ifdef USE_ESP32
+#include <cstring>
+#endif
+
+#ifdef USE_CLIMATE
+#include "esphome/components/climate/climate.h"
+#endif
+
+#ifdef USE_UPDATE
+#include "esphome/components/update/update_entity.h"
+#endif
+
+#ifdef USE_WATER_HEATER
+#include "esphome/components/water_heater/water_heater.h"
+#endif
+
+#ifdef USE_INFRARED
+#include "esphome/components/infrared/infrared.h"
+#endif
+#ifdef USE_RADIO_FREQUENCY
+#include "esphome/components/radio_frequency/radio_frequency.h"
+#endif
+
+#if defined(USE_WEBSERVER_CAPTIVE) && !defined(USE_ESP32)
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+
+#ifdef USE_WEBSERVER_LOCAL
+#if USE_WEBSERVER_VERSION == 2
+#include "server_index_v2.h"
+#elif USE_WEBSERVER_VERSION == 3
+#include "server_index_v3.h"
+#endif
+#endif
+
+namespace esphome::web_server {
+
+ESPHOME_LOG_TAG(TAG, "web_server");
+
+using json::linked;
+
+// One action of a POST /{domain}/{entity}/{action} request, kept in PROGMEM with the name inline so the
+// table needs no RAM on ESP8266.
+template<typename Call> struct ActionEntry {
+  char name[16];
+  Call &(Call::*action)();
+};
+
+// Runs the entry whose name matches the request's action; false when none does.
+template<typename Call, size_t N>
+static bool run_action(const UrlMatch &match, Call &call, const ActionEntry<Call> (&table)[N]) {
+  for (const auto &entry : table) {
+    if (match.method_equals(reinterpret_cast<ProgmemStr>(entry.name))) {
+      (call.*progmem_load(&entry.action))();
+      return true;
+    }
+  }
+  return false;
+}
+
+// Out of line: every GET handler ends with this
+[[maybe_unused]] static void send_json(AsyncWebServerRequest *request, json::JsonBuilder &builder) {
+  auto data = builder.serialize();
+  request->send(200, ESPHOME_F("application/json"), data.c_str());
+}
+
+// Parse URL and return match info
+// URL formats (disambiguated by HTTP method for 3-segment case):
+//   GET  /{domain}/{entity_name} - main device state
+//   POST /{domain}/{entity_name}/{action} - main device action
+//   GET  /{domain}/{device_name}/{entity_name} - sub-device state (USE_DEVICES only)
+//   POST /{domain}/{device_name}/{entity_name}/{action} - sub-device action (USE_DEVICES only)
+static UrlMatch match_url(const char *url_ptr, size_t url_len, bool only_domain, bool is_post = false) {
+  // Every path returns this one object so it is built in place; fields are only set once the URL is known valid
+  UrlMatch match{};
+
+  // URL must start with '/' and have content after it
+  if (url_len < 2 || url_ptr[0] != '/')
+    return match;
+
+  const char *p = url_ptr + 1;
+  const char *end = url_ptr + url_len;
+
+  // Helper to find next segment: returns pointer after '/' or nullptr if no more slashes
+  auto next_segment = [&end](const char *start) -> const char * {
+    const char *slash = (const char *) memchr(start, '/', end - start);
+    return slash ? slash + 1 : nullptr;
+  };
+
+  // Helper to make StringRef from segment start to next segment (or end)
+  auto make_ref = [&end](const char *start, const char *next_start) -> StringRef {
+    return StringRef(start, (next_start ? next_start - 1 : end) - start);
+  };
+
+  // Parse domain segment
+  const char *s1 = p;
+  const char *s2 = next_segment(s1);
+
+  // Must have domain with trailing slash
+  if (!s2)
+    return match;
+
+  if (only_domain || s2 >= end) {
+    match.domain = make_ref(s1, s2);
+    match.valid = true;
+    return match;
+  }
+
+  // Parse remaining segments only when needed
+  const char *s3 = next_segment(s2);
+  const char *s4 = s3 ? next_segment(s3) : nullptr;
+
+  StringRef seg2 = make_ref(s2, s3);
+  StringRef seg3 = s3 ? make_ref(s3, s4) : StringRef();
+  StringRef seg4 = s4 ? make_ref(s4, nullptr) : StringRef();
+
+  // Reject empty segments
+  if (seg2.empty() || (s3 && seg3.empty()) || (s4 && seg4.empty()))
+    return match;
+
+  // Interpret based on segment count
+  if (!s3) {
+    // 1 segment after domain: /{domain}/{entity}
+    match.id = seg2;
+  } else if (!s4) {
+    // 2 segments after domain: /{domain}/{X}/{Y}
+    // HTTP method disambiguates: GET = device/entity, POST = entity/action
+    if (is_post) {
+      match.id = seg2;
+      match.method = seg3;
+    } else {
+#ifdef USE_DEVICES
+      match.device_name = seg2;
+      match.id = seg3;
+#else
+      return match;  // 3-segment GET not supported without USE_DEVICES
+#endif
+    }
+  } else {
+    // 3 segments after domain: /{domain}/{device}/{entity}/{action}
+#ifdef USE_DEVICES
+    if (!is_post) {
+      return match;  // 4-segment GET not supported (action requires POST)
+    }
+    match.device_name = seg2;
+    match.id = seg3;
+    match.method = seg4;
+#else
+    // Not supported without USE_DEVICES
+    return match;
+#endif
+  }
+
+  match.domain = make_ref(s1, s2);
+  match.valid = true;
+  return match;
+}
+
+EntityMatchResult UrlMatch::match_entity(EntityBase *entity) const {
+  EntityMatchResult result{false, this->method.empty()};
+
+  // Internal entities are unreachable by URL unless include_internal is set, as with the native API and MQTT.
+  if (!this->include_internal && entity->is_internal())
+    return result;
+  if ((global_entity_settings.off(entity) & ENTITY_WEB_OFF) != 0)
+    return result;
+
+#ifdef USE_DEVICES
+  Device *entity_device = entity->get_device();
+  bool url_has_device = !this->device_name.empty();
+  bool entity_has_device = (entity_device != nullptr);
+
+  // Device matching: URL device segment must match entity's device
+  if (url_has_device != entity_has_device) {
+    return result;  // Mismatch: one has device, other doesn't
+  }
+  if (url_has_device && this->device_name != entity_device->get_name()) {
+    return result;  // Device name doesn't match
+  }
+#endif
+
+  // Match by entity name
+  if (entity->name_equals(this->id)) {
+    result.matched = true;
+  }
+
+  return result;
+}
+
+#ifdef USE_WEBSERVER_CAPTIVE
+WebServer *global_web_server = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+#endif
+
+WebServer::WebServer(web_server_base::WebServerBase *base) : base_(base) {
+#ifdef USE_WEBSERVER_CAPTIVE
+  global_web_server = this;
+#endif
+}
+
+// Kept out of the callers so the 64 bit division is emitted once
+__attribute__((noinline)) static uint32_t uptime_seconds() { return static_cast<uint32_t>(millis_64() / 1000); }
+
+json::SerializationBuffer<> WebServer::get_config_json() {
+  json::JsonBuilder builder;
+  JsonObject root = builder.root();
+
+#ifdef USE_NETWORK
+  root[ESPHOME_F("title")] = linked(network::device_friendly_name().empty() ? network::device_name()
+                                                                             : network::device_friendly_name());
+#else
+  root[ESPHOME_F("title")] = linked(App.get_friendly_name().empty() ? App.get_name() : App.get_friendly_name());
+#endif
+  char comment_buffer[Application::ESPHOME_COMMENT_SIZE_MAX];
+  App.get_comment_string(comment_buffer);
+  root[ESPHOME_F("comment")] = static_cast<const char *>(comment_buffer);
+#if defined(USE_WEBSERVER_OTA_DISABLED) || !defined(USE_WEBSERVER_OTA)
+  root[ESPHOME_F("ota")] = false;  // Note: USE_WEBSERVER_OTA_DISABLED only affects web_server, not captive_portal
+#else
+  root[ESPHOME_F("ota")] = true;
+#endif
+  root[ESPHOME_F("log")] = this->expose_log_;
+  root[ESPHOME_F("lang")] = ESPHOME_F("en");
+  root[ESPHOME_F("uptime")] = uptime_seconds();
+
+  return builder.serialize();
+}
+
+void WebServer::setup() {
+  global_entity_settings.sign_on(ENTITY_WEB_OFF, this->publish_all_entities_);
+  this->base_->init();
+  note_registration(
+      [](void *base, void *, void *) { static_cast<web_server_base::WebServerBase *>(base)->release(); }, this->base_,
+      this, nullptr);
+  webserver_port_hook = []() -> uint16_t { return USE_WEBSERVER_PORT; };
+  note_registration([](void *, void *, void *) { webserver_port_hook = nullptr; }, this, this, nullptr);
+#if defined(USE_ESP32) && defined(USE_WEBSERVER_AUTH)
+  note_registration(
+      [](void *base, void *, void *) { static_cast<web_server_base::WebServerBase *>(base)->clear_auth(); },
+      this->base_, this, nullptr);
+#endif
+#if defined(USE_WEBSERVER_MDNS_RUNTIME) && defined(USE_MDNS) && defined(USE_WEBSERVER_PORT)
+  if (mdns::add_runtime_service("_http", "_tcp", USE_WEBSERVER_PORT, nullptr, 0)) {
+    note_registration([](void *, void *, void *) { mdns::remove_runtime_service("_http", "_tcp"); }, this, this,
+                      nullptr);
+  }
+#endif
+#ifdef USE_ESP32
+  App.add_on_entities_changed_callback([this]() { this->defer("relist", [this]() { this->events_.relist(); }); });
+  App.add_on_entity_event_callback([this](const char *, EntityBase *entity, bool added) {
+    if (!added)
+      this->events_.forget(entity);
+  });
+#endif
+
+#ifdef USE_LOGGER
+  if (logger::global_logger != nullptr && this->expose_log_) {
+    logger::global_logger->add_log_callback(bind_method<&WebServer::on_log>(this));
+  }
+#endif
+
+#ifdef USE_WEBSERVER_SORTING
+  global_entity_settings.set_config_group(&WebServer::config_group_, this);
+#endif
+
+  this->base_->add_handler(this);
+#ifdef USE_WEBSERVER_CAPTIVE
+  // Not-found fallback (outside the auth middleware): the OS captive portal probes hit
+  // arbitrary URLs and must get the redirect without credentials.
+  this->base_->get_server()->onNotFound([this](AsyncWebServerRequest *request) { this->handle_not_found_(request); });
+#endif
+#ifdef USE_ESP32
+  if (App.packages_loaded()) {
+    this->tls_start_();
+  } else {
+    App.add_on_packages_loaded_callback([this]() { this->tls_start_(); });
+  }
+#endif
+}
+
+// No defer: if the queue is full, the client already knows the device is alive from the other events
+void WebServer::send_ping_(uint32_t now) {
+  char buf[32];
+  size_t len = buf_append_printf(buf, sizeof(buf), 0, "{\"uptime\":%" PRIu32 "}", uptime_seconds());
+  this->events_.try_send_nodefer(buf, len, ESPHOME_PSTR("ping"), now, 30000);
+}
+
+#ifdef USE_ESP32
+void WebServer::set_tls_certificate(const char *name) {
+  std::strncpy(this->tls_name_, name != nullptr ? name : "", sizeof(this->tls_name_) - 1);
+  this->tls_name_[sizeof(this->tls_name_) - 1] = '\0';
+}
+
+void WebServer::tls_start_() {
+#ifdef USE_WEBSERVER_CERT_STORE
+  if (this->cert_store_ == nullptr || this->tls_stopping_ || this->tls_reading_)
+    return;
+  if (this->tls_name_[0] == '\0') {
+    ESP_LOGE(TAG, "HTTPS: no certificate chosen");
+    return;
+  }
+  this->tls_read_(false);
+#endif
+}
+
+void WebServer::tls_release_() {
+#ifdef USE_WEBSERVER_CERT_STORE
+  cert_store::CertStore::free_pem(this->tls_cert_pem_);
+#endif
+  this->tls_cert_pem_ = nullptr;
+  this->tls_cert_len_ = 0;
+}
+
+#ifdef USE_WEBSERVER_CERT_STORE
+void WebServer::tls_read_(bool key) {
+  this->tls_reading_ = true;
+  this->cert_store_->read_pem(this->tls_name_, key ? cert_store::PemKind::KEY : cert_store::PemKind::CERT,
+                              [this, key](storage::StorageError err, char *pem, size_t len) {
+                                this->tls_loaded_(key, err == storage::StorageError::STORAGE_ERROR_OK && pem != nullptr,
+                                                  err == storage::StorageError::STORAGE_ERROR_NOT_READY, pem, len);
+                              });
+}
+
+void WebServer::tls_loaded_(bool key, bool ok, bool busy, char *pem, size_t len) {
+  this->tls_reading_ = false;
+  if (this->tls_stopping_) {
+    cert_store::CertStore::free_pem(pem);
+    this->tls_release_();
+    return;
+  }
+  if (busy) {
+    cert_store::CertStore::free_pem(pem);
+    this->cert_store_->when_idle(this, [this, key]() { this->tls_read_(key); });
+    return;
+  }
+  if (!ok) {
+    ESP_LOGE(TAG, "HTTPS: certificate '%s' not loaded", this->tls_name_);
+    cert_store::CertStore::free_pem(pem);
+    this->tls_release_();
+    return;
+  }
+  if (!key) {
+    this->tls_cert_pem_ = pem;
+    this->tls_cert_len_ = len;
+    this->tls_read_(true);
+    return;
+  }
+  AsyncWebServer *server = this->base_->get_server();
+  const bool started = server != nullptr && server->begin_tls(this->tls_cert_pem_, this->tls_cert_len_ + 1, pem,
+                                                              len + 1, this->tls_port_, this->tls_max_sessions_);
+  cert_store::CertStore::free_pem(pem);
+  this->tls_release_();
+  if (started) {
+    ESP_LOGI(TAG, "HTTPS on port %u", this->tls_port_);
+  } else {
+    ESP_LOGE(TAG, "HTTPS not started on port %u", this->tls_port_);
+  }
+}
+#endif
+#endif
+
+void WebServer::loop() {
+  bool keep_looping = this->events_.loop();
+  const uint32_t now = App.get_loop_component_start_time();
+  if (!this->events_.empty() && this->ping_.allow(now))
+    this->send_ping_(now);
+#ifdef USE_WEBSERVER_CAPTIVE
+  this->dns_.loop();
+  keep_looping |= this->dns_.is_running();
+#endif
+  // No SSE clients connected (and no captive DNS to serve); stop looping until a new client connects via
+  // enable_loop_soon_any_context(). This is safe because:
+  // - set_timeout/defer run via the Scheduler, independent of loop()
+  // - deferrable_send_state early-outs when no clients are connected
+  // - try_send_nodefer (log) iterates sessions which are empty
+  // - REST API handlers use defer() which runs via the Scheduler
+  if (!keep_looping)
+    this->disable_loop();
+}
+
+#ifdef USE_ESP32
+bool WebServer::teardown() {
+#ifdef USE_WEBSERVER_CAPTIVE
+  if (global_web_server == this)
+    global_web_server = nullptr;
+#endif
+  if (callback_change_begin == nullptr)
+    return true;
+  this->tls_stopping_ = true;
+#ifdef USE_WEBSERVER_CERT_STORE
+  if (this->cert_store_ != nullptr)
+    this->cert_store_->cancel_idle(this);
+  if (this->tls_reading_ && package_stopping)
+    return false;
+#endif
+  this->tls_release_();
+  this->base_->remove_handler(this);
+#ifdef USE_WEBSERVER_TABS
+  this->serve_tab_request_();
+#endif
+  bool busy = this->base_->handler_busy(this);
+#ifdef USE_WEBSERVER_CAPTIVE
+  if (AsyncWebServer *server = this->base_->get_server(); server != nullptr) {
+    server->clear_not_found();
+    busy = busy || server->not_found_in_use();
+  }
+#endif
+  if (this->events_.close_all())
+    busy = true;
+  if (busy)
+    return false;
+  // After the event streams: a stopping server no longer runs their queued close
+  if (AsyncWebServer *server = this->base_->get_server(); server != nullptr && !server->stop_tls())
+    return false;
+  return this->base_->stop_server();
+}
+#endif
+
+#ifdef USE_WEBSERVER_CAPTIVE
+static network::IPAddress soft_ap_ip() {
+#ifdef USE_ESP32
+  if (network::wifi_addon == nullptr || network::wifi_addon->ap_address == nullptr)
+    return {};
+  return network::wifi_addon->ap_address();
+#else
+  return wifi::global_wifi_component->wifi_soft_ap_ip();
+#endif
+}
+
+void WebServer::start_captive() {
+  // Avoid repeating the log and enable_loop on a second start
+  if (this->dns_.is_running())
+    return;
+  network::IPAddress ip = soft_ap_ip();
+  char ip_buf[network::IP_ADDRESS_BUFFER_SIZE];
+  if (!this->dns_.start(ip)) {
+    ESP_LOGW(TAG, "AP mode: captive DNS failed to start; open http://%s/ manually", ip.str_to(ip_buf));
+    return;
+  }
+  this->enable_loop();
+  ESP_LOGI(TAG, "AP mode: serving the web interface as captive portal at http://%s/", ip.str_to(ip_buf));
+}
+
+void WebServer::end_captive() { this->dns_.stop(); }
+
+void WebServer::handle_not_found_(AsyncWebServerRequest *request) {
+  // OS captive portal probe while the AP is up: a redirect rather than the page itself, because
+  // the interface resolves its /events and REST paths relative to the page URL.
+  if (this->dns_.is_running() && request->method() == HTTP_GET) {
+    char ip_buf[network::IP_ADDRESS_BUFFER_SIZE];
+    soft_ap_ip().str_to(ip_buf);
+    // Captive mode requires port 80 (enforced at validation), so no port suffix
+    char location[7 + network::IP_ADDRESS_BUFFER_SIZE + 1];
+    buf_append_printf(location, sizeof(location), 0, "http://%s/", ip_buf);
+    request->redirect(location);
+    return;
+  }
+  request->send(404);
+}
+#endif
+
+#ifdef USE_LOGGER
+void WebServer::on_log(uint8_t level, const char *tag, const char *message, size_t message_len) {
+  (void) level;
+  (void) tag;
+  // Sessions are main-loop state, so logs from network callbacks are dropped, web OTA progress among them
+  // (ESP8266's SYS context and RP2's network IRQ log here directly)
+  if (!is_main_loop_thread())
+    return;
+  this->events_.try_send_nodefer(message, std::min(message_len, LOG_EVENT_MAX_LEN), ESPHOME_PSTR("log"), millis());
+}
+#endif
+
+void WebServer::send_event(const char *event, const char *message, size_t length) {
+  this->events_.try_send_nodefer(message, length, event, millis());
+}
+
+void WebServer::dump_config() {
+  char addr_buf[network::USE_ADDRESS_BUFFER_SIZE];
+  ESP_LOGCONFIG(TAG,
+                "Web Server:\n"
+                "  Address: %s:%u",
+                network::get_use_address_to(addr_buf), this->base_->get_port());
+}
+float WebServer::get_setup_priority() const { return setup_priority::LATE - 1.0f; }
+
+#ifdef USE_WEBSERVER_LOCAL
+void WebServer::handle_index_request(AsyncWebServerRequest *request) {
+#ifdef USE_WEBSERVER_LOCAL_TABS
+  AsyncWebServerResponse *response =
+      request->beginResponse(200, ESPHOME_F("text/html"), this->index_page_, this->index_page_size_);
+  response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("gzip"));
+  request->send(response);
+#else
+  AsyncWebServerResponse *response = request->beginResponse(200, ESPHOME_F("text/html"), INDEX_GZ, sizeof(INDEX_GZ));
+#ifdef USE_WEBSERVER_GZIP
+  response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("gzip"));
+#else
+  response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("br"));
+#endif
+  request->send(response);
+#endif
+}
+#else
+void WebServer::handle_index_request(AsyncWebServerRequest *request) {
+  AsyncWebServerResponse *response =
+      request->beginResponse(200, ESPHOME_F("text/html"), this->index_page_, this->index_page_size_);
+  // No gzip header here because the HTML file is so small
+  request->send(response);
+}
+#endif
+
+#ifdef USE_WEBSERVER_PRIVATE_NETWORK_ACCESS
+void WebServer::handle_pna_cors_request(AsyncWebServerRequest *request) {
+  // WebServerBase's middleware already rejected an origin that is not allowed.
+#ifdef USE_ESP32
+  char origin_buf[web_server_base::MAX_ORIGIN_LENGTH + 1];
+  const size_t origin_len = request->get_header_to("Origin", origin_buf);
+  // Only an allow-any-origin build lets through an Origin too long for the buffer; it gets "*" instead
+  const bool has_origin = origin_len != 0 && origin_len != SIZE_MAX;
+  const char *origin = origin_buf;
+#else
+  const AsyncWebHeader *origin_header = request->getHeader("Origin");
+  const bool has_origin = origin_header != nullptr && origin_header->value().length() != 0;
+  const char *origin = has_origin ? origin_header->value().c_str() : nullptr;
+#endif
+  AsyncWebServerResponse *response = request->beginResponse(200, ESPHOME_F(""));
+  // Echo the specific origin back so the response is valid even when auth (credentials) is enabled.
+  response->addHeader(ESPHOME_F("Access-Control-Allow-Origin"), has_origin ? origin : "*");
+  response->addHeader(ESPHOME_F("Access-Control-Allow-Private-Network"), ESPHOME_F("true"));
+#ifdef USE_NETWORK
+  response->addHeader(ESPHOME_F("Private-Network-Access-Name"), network::device_name().c_str());
+#else
+  response->addHeader(ESPHOME_F("Private-Network-Access-Name"), App.get_name().c_str());
+#endif
+  char mac_s[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+  response->addHeader(ESPHOME_F("Private-Network-Access-ID"), get_mac_address_pretty_into_buffer(mac_s));
+  request->send(response);
+}
+#endif
+
+#ifdef USE_WEBSERVER_CSS_INCLUDE
+void WebServer::handle_css_request(AsyncWebServerRequest *request) {
+  AsyncWebServerResponse *response = request->beginResponse(200, ESPHOME_F("text/css"), ESPHOME_WEBSERVER_CSS_INCLUDE,
+                                                            ESPHOME_WEBSERVER_CSS_INCLUDE_SIZE);
+  response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("gzip"));
+  request->send(response);
+}
+#endif
+
+#ifdef USE_WEBSERVER_JS_INCLUDE
+void WebServer::handle_js_request(AsyncWebServerRequest *request) {
+  AsyncWebServerResponse *response = request->beginResponse(
+      200, ESPHOME_F("text/javascript"), ESPHOME_WEBSERVER_JS_INCLUDE, ESPHOME_WEBSERVER_JS_INCLUDE_SIZE);
+  response->addHeader(ESPHOME_F("Content-Encoding"), ESPHOME_F("gzip"));
+  request->send(response);
+}
+#endif
+
+// Helper functions to reduce code size by avoiding macro expansion
+// Build unique id as: {domain}/{device_name}/{entity_name} or {domain}/{entity_name}
+// Uses names (not object_id) to avoid UTF-8 collision issues
+static void set_json_id(JsonObject root, EntityBase *obj, ProgmemStr prefix, JsonDetail start_config) {
+  const char *prefix_p = reinterpret_cast<const char *>(prefix);  // in flash on ESP8266
+  size_t prefix_len = ESPHOME_strlen_P(prefix_p);
+
+#ifdef USE_DEVICES
+  Device *device = obj->get_device();
+  const char *device_name = device ? device->get_name() : nullptr;
+  size_t device_len = device_name ? strlen(device_name) : 0;
+#endif
+
+  // Stack buffer for the id - ArduinoJson copies the string before it goes out of scope
+  // Buffer sizes use constants from entity_base.h validated in core/config.py
+  // Note: Device name uses ESPHOME_FRIENDLY_NAME_MAX_LEN (sub-device max 120), not ESPHOME_DEVICE_NAME_MAX_LEN
+  // (hostname)
+#ifdef USE_DEVICES
+  static constexpr size_t ID_BUF_SIZE =
+      ESPHOME_DOMAIN_MAX_LEN + 1 + ESPHOME_FRIENDLY_NAME_MAX_LEN + 1 + ESPHOME_FRIENDLY_NAME_MAX_LEN + 1;
+#else
+  static constexpr size_t ID_BUF_SIZE = ESPHOME_DOMAIN_MAX_LEN + 1 + ESPHOME_FRIENDLY_NAME_MAX_LEN + 1;
+#endif
+  char id_buf[ID_BUF_SIZE];
+  progmem_memcpy(id_buf, prefix_p, prefix_len);
+
+  char *p = id_buf + prefix_len;
+  *p++ = '/';
+#ifdef USE_DEVICES
+  if (device_name) {
+    memcpy(p, device_name, device_len);
+    p += device_len;
+    *p++ = '/';
+  }
+#endif
+#ifdef USE_ESP8266
+  const char *name = p;
+#endif
+  obj->write_name_to(p, id_buf + ID_BUF_SIZE - p);
+  root[ESPHOME_F("id")] = static_cast<const char *>(id_buf);
+
+  if (start_config == DETAIL_ALL) {
+    root[ESPHOME_F("domain")] = linked(prefix);
+#ifdef USE_ESP8266
+    root[ESPHOME_F("name")] = name;  // in id_buf on the stack, so copied
+#else
+    const StringRef &ram_name = obj->get_name_progmem().ram_ref();
+#ifdef USE_RUNTIME_LANGUAGE
+    const char *shown = runtime_language::tr(ram_name.c_str());
+    root[ESPHOME_F("name")] = linked(shown, strlen(shown));
+#else
+    root[ESPHOME_F("name")] = linked(ram_name.c_str(), ram_name.size());
+#endif
+#endif
+#ifdef USE_DEVICES
+    if (device_name) {
+      root[ESPHOME_F("device")] = linked(device_name, device_len);
+    }
+#endif
+#ifdef USE_ENTITY_ICON
+    root[ESPHOME_F("icon")] = linked(obj->get_icon_progmem());
+#endif
+    root[ESPHOME_F("entity_category")] = obj->get_entity_category();
+    bool is_disabled = obj->is_disabled_by_default();
+    if (is_disabled)
+      root[ESPHOME_F("is_disabled_by_default")] = is_disabled;
+  }
+}
+
+// Keep as separate function even though only used once: reduces code size by ~48 bytes
+// by allowing compiler to share code between template instantiations (bool, float, etc.)
+template<typename T>
+static void set_json_value(JsonObject root, EntityBase *obj, ProgmemStr prefix, T value, JsonDetail start_config) {
+  set_json_id(root, obj, prefix, start_config);
+  root[ESPHOME_F("value")] = value;
+}
+
+template<typename S, typename T>
+static void set_json_icon_state_value(JsonObject root, EntityBase *obj, ProgmemStr prefix, S state, T value,
+                                      JsonDetail start_config) {
+  set_json_value(root, obj, prefix, value, start_config);
+  root[ESPHOME_F("state")] = state;
+}
+
+// The value with its unit, or "NA" when it is unknown
+[[maybe_unused]] static void value_or_na_to_buf(std::span<char, VALUE_ACCURACY_MAX_LEN> buf, float value,
+                                                int8_t accuracy, StringRef uom = StringRef()) {
+  if (std::isnan(value)) {
+    buf_append_str(buf.data(), buf.size(), 0, "NA");
+  } else {
+    value_accuracy_with_uom_to_buf(buf, value, accuracy, uom);
+  }
+}
+
+// Helper to get request detail parameter
+[[maybe_unused]] static JsonDetail get_request_detail(AsyncWebServerRequest *request) {
+  return request->arg(ESPHOME_F("detail")) == "all" ? DETAIL_ALL : DETAIL_STATE;
+}
+
+void WebServer::send_state_event_(void *source, const EntityBase *entity, message_generator_t *generator) {
+  if ((!entity->is_internal() || this->include_internal_) &&
+      (global_entity_settings.off(entity) & ENTITY_WEB_OFF) == 0 && this->lists_entity(entity))
+    this->events_.deferrable_send_state(source, generator);
+}
+
+#ifdef USE_SENSOR
+void WebServer::on_sensor_update(sensor::Sensor *obj) { this->send_state_event_(obj, sensor_state_json_generator); }
+void WebServer::handle_sensor_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (sensor::Sensor *obj : App.get_sensors()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+    // Note: request->method() is always HTTP_GET here (canHandle ensures this)
+    if (entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->sensor_json_(obj, obj->state, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+  }
+  request->send(404);
+}
+void WebServer::sensor_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->sensor_json_((sensor::Sensor *) (source), ((sensor::Sensor *) (source))->state, DETAIL_STATE, builder);
+}
+void WebServer::sensor_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->sensor_json_((sensor::Sensor *) (source), ((sensor::Sensor *) (source))->state, DETAIL_ALL, builder);
+}
+void WebServer::sensor_json_(sensor::Sensor *obj, float value, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  const auto uom_ref = obj->get_unit_of_measurement_ref();
+  char buf[VALUE_ACCURACY_MAX_LEN];
+  value_or_na_to_buf(buf, value, obj->get_accuracy_decimals(), uom_ref);
+  set_json_icon_state_value(root, obj, ESPHOME_F("sensor"), static_cast<const char *>(buf), value, start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+    if (!uom_ref.empty())
+      root[ESPHOME_F("uom")] = linked(uom_ref);
+  }
+}
+#endif
+
+#ifdef USE_TEXT_SENSOR
+void WebServer::on_text_sensor_update(text_sensor::TextSensor *obj) {
+  this->send_state_event_(obj, text_sensor_state_json_generator);
+}
+void WebServer::handle_text_sensor_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (text_sensor::TextSensor *obj : App.get_text_sensors()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+    // Note: request->method() is always HTTP_GET here (canHandle ensures this)
+    if (entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->text_sensor_json_(obj, obj->state, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+  }
+  request->send(404);
+}
+void WebServer::text_sensor_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->text_sensor_json_((text_sensor::TextSensor *) (source), ((text_sensor::TextSensor *) (source))->state,
+                                DETAIL_STATE, builder);
+}
+void WebServer::text_sensor_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->text_sensor_json_((text_sensor::TextSensor *) (source), ((text_sensor::TextSensor *) (source))->state,
+                                DETAIL_ALL, builder);
+}
+void WebServer::text_sensor_json_(text_sensor::TextSensor *obj, const std::string &value, JsonDetail start_config,
+                                  json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  // Not linked: the main loop can rewrite the state before the document is serialized
+  const JsonString state(value.c_str(), value.size());
+  set_json_icon_state_value(root, obj, ESPHOME_F("text_sensor"), state, state, start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_SWITCH
+enum SwitchAction : uint8_t { SWITCH_ACTION_NONE, SWITCH_ACTION_TOGGLE, SWITCH_ACTION_TURN_ON, SWITCH_ACTION_TURN_OFF };
+
+static void execute_switch_action(switch_::Switch *obj, SwitchAction action) {
+  switch (action) {
+    case SWITCH_ACTION_TOGGLE:
+      obj->toggle();
+      break;
+    case SWITCH_ACTION_TURN_ON:
+      obj->turn_on();
+      break;
+    case SWITCH_ACTION_TURN_OFF:
+      obj->turn_off();
+      break;
+    default:
+      break;
+  }
+}
+
+void WebServer::on_switch_update(switch_::Switch *obj) { this->send_state_event_(obj, switch_state_json_generator); }
+void WebServer::handle_switch_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (switch_::Switch *obj : App.get_switches()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->switch_json_(obj, obj->state, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    SwitchAction action = SWITCH_ACTION_NONE;
+
+    if (match.method_equals(ESPHOME_F("toggle"))) {
+      action = SWITCH_ACTION_TOGGLE;
+    } else if (match.method_equals(ESPHOME_F("turn_on"))) {
+      action = SWITCH_ACTION_TURN_ON;
+    } else if (match.method_equals(ESPHOME_F("turn_off"))) {
+      action = SWITCH_ACTION_TURN_OFF;
+    }
+
+    if (action != SWITCH_ACTION_NONE) {
+      this->defer([obj, action]() { execute_switch_action(obj, action); });
+      request->send(200);
+    } else {
+      request->send(404);
+    }
+    return;
+  }
+  request->send(404);
+}
+void WebServer::switch_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->switch_json_((switch_::Switch *) (source), ((switch_::Switch *) (source))->state, DETAIL_STATE, builder);
+}
+void WebServer::switch_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->switch_json_((switch_::Switch *) (source), ((switch_::Switch *) (source))->state, DETAIL_ALL, builder);
+}
+void WebServer::switch_json_(switch_::Switch *obj, bool value, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_icon_state_value(root, obj, ESPHOME_F("switch"), value ? "ON" : "OFF", value, start_config);
+  if (start_config == DETAIL_ALL) {
+    root[ESPHOME_F("assumed_state")] = obj->assumed_state();
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_BUTTON
+void WebServer::handle_button_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (button::Button *obj : App.get_buttons()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->button_json_(obj, detail, builder);
+      send_json(request, builder);
+    } else if (match.method_equals(ESPHOME_F("press"))) {
+      DEFER_ACTION(obj, obj->press());
+      request->send(200);
+      return;
+    } else {
+      request->send(404);
+    }
+    return;
+  }
+  request->send(404);
+}
+void WebServer::button_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->button_json_((button::Button *) (source), DETAIL_ALL, builder);
+}
+void WebServer::button_json_(button::Button *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_id(root, obj, ESPHOME_F("button"), start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_BINARY_SENSOR
+void WebServer::on_binary_sensor_update(binary_sensor::BinarySensor *obj) {
+  this->send_state_event_(obj, binary_sensor_state_json_generator);
+}
+void WebServer::handle_binary_sensor_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (binary_sensor::BinarySensor *obj : App.get_binary_sensors()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+    // Note: request->method() is always HTTP_GET here (canHandle ensures this)
+    if (entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->binary_sensor_json_(obj, obj->state, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+  }
+  request->send(404);
+}
+void WebServer::binary_sensor_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->binary_sensor_json_((binary_sensor::BinarySensor *) (source),
+                                  ((binary_sensor::BinarySensor *) (source))->state, DETAIL_STATE, builder);
+}
+void WebServer::binary_sensor_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->binary_sensor_json_((binary_sensor::BinarySensor *) (source),
+                                  ((binary_sensor::BinarySensor *) (source))->state, DETAIL_ALL, builder);
+}
+void WebServer::binary_sensor_json_(binary_sensor::BinarySensor *obj, bool value, JsonDetail start_config,
+                                    json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_icon_state_value(root, obj, ESPHOME_F("binary_sensor"), value ? "ON" : "OFF", value, start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_FAN
+void WebServer::on_fan_update(fan::Fan *obj) { this->send_state_event_(obj, fan_state_json_generator); }
+void WebServer::handle_fan_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (fan::Fan *obj : App.get_fans()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->fan_json_(obj, detail, builder);
+      send_json(request, builder);
+    } else if (match.method_equals(ESPHOME_F("toggle"))) {
+      DEFER_ACTION(obj, obj->toggle().perform());
+      request->send(200);
+    } else {
+      bool is_on = match.method_equals(ESPHOME_F("turn_on"));
+      bool is_off = match.method_equals(ESPHOME_F("turn_off"));
+      if (!is_on && !is_off) {
+        request->send(404);
+        return;
+      }
+      auto call = is_on ? obj->turn_on() : obj->turn_off();
+
+      parse_num_param_(request, ESPHOME_F("speed_level"), call, &decltype(call)::set_speed);
+
+      if (request->hasArg(ESPHOME_F("oscillation"))) {
+        auto oscillation = request->arg(ESPHOME_F("oscillation"));
+        if (!call.parse_oscillating(oscillation.c_str())) {
+          request->send(404);
+          return;
+        }
+      }
+      DEFER_ACTION(call, call.perform());
+      request->send(200);
+    }
+    return;
+  }
+  request->send(404);
+}
+void WebServer::fan_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->fan_json_((fan::Fan *) (source), DETAIL_STATE, builder);
+}
+void WebServer::fan_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->fan_json_((fan::Fan *) (source), DETAIL_ALL, builder);
+}
+void WebServer::fan_json_(fan::Fan *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_icon_state_value(root, obj, ESPHOME_F("fan"), obj->state ? "ON" : "OFF", obj->state, start_config);
+  const auto traits = obj->get_traits();
+  if (traits.supports_speed()) {
+    root[ESPHOME_F("speed_level")] = obj->speed;
+    root[ESPHOME_F("speed_count")] = traits.supported_speed_count();
+  }
+  if (obj->get_traits().supports_oscillation())
+    root[ESPHOME_F("oscillation")] = obj->oscillating;
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_LIGHT
+void WebServer::on_light_update(light::LightState *obj) { this->send_state_event_(obj, light_state_json_generator); }
+void WebServer::handle_light_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (light::LightState *obj : App.get_lights()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->light_json_(obj, detail, builder);
+      send_json(request, builder);
+    } else if (match.method_equals(ESPHOME_F("toggle"))) {
+      DEFER_ACTION(obj, obj->toggle().perform());
+      request->send(200);
+    } else {
+      bool is_on = match.method_equals(ESPHOME_F("turn_on"));
+      bool is_off = match.method_equals(ESPHOME_F("turn_off"));
+      if (!is_on && !is_off) {
+        request->send(404);
+        return;
+      }
+      auto call = is_on ? obj->turn_on() : obj->turn_off();
+
+      if (is_on) {
+        // Parse color parameters
+        parse_light_param_(request, ESPHOME_F("brightness"), call, &decltype(call)::set_brightness, 255.0f);
+        parse_light_param_(request, ESPHOME_F("r"), call, &decltype(call)::set_red, 255.0f);
+        parse_light_param_(request, ESPHOME_F("g"), call, &decltype(call)::set_green, 255.0f);
+        parse_light_param_(request, ESPHOME_F("b"), call, &decltype(call)::set_blue, 255.0f);
+        parse_light_param_(request, ESPHOME_F("white_value"), call, &decltype(call)::set_white, 255.0f);
+        parse_light_param_(request, ESPHOME_F("color_temp"), call, &decltype(call)::set_color_temperature);
+
+        // Parse timing parameters
+        parse_light_param_uint_(request, ESPHOME_F("flash"), call, &decltype(call)::set_flash_length, 1000);
+      }
+      parse_light_param_uint_(request, ESPHOME_F("transition"), call, &decltype(call)::set_transition_length, 1000);
+
+      if (is_on) {
+        parse_cstr_param_(
+            request, ESPHOME_F("effect"), call,
+            static_cast<light::LightCall &(light::LightCall::*)(const char *, size_t)>(&decltype(call)::set_effect));
+      }
+
+      DEFER_ACTION(call, call.perform());
+      request->send(200);
+    }
+    return;
+  }
+  request->send(404);
+}
+void WebServer::light_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->light_json_((light::LightState *) (source), DETAIL_STATE, builder);
+}
+void WebServer::light_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->light_json_((light::LightState *) (source), DETAIL_ALL, builder);
+}
+void WebServer::light_json_(light::LightState *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_value(root, obj, ESPHOME_F("light"), obj->get_reported_values().is_on() ? "ON" : "OFF", start_config);
+
+  light::LightJSONSchema::dump_json(*obj, root);
+  if (start_config == DETAIL_ALL) {
+    JsonArray opt = root[ESPHOME_F("effects")].to<JsonArray>();
+    opt.add(linked(ESPHOME_F("None")));
+    for (auto const &option : obj->get_effects()) {
+      opt.add(linked(option->get_name()));
+    }
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_COVER
+void WebServer::on_cover_update(cover::Cover *obj) { this->send_state_event_(obj, cover_state_json_generator); }
+void WebServer::handle_cover_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (cover::Cover *obj : App.get_covers()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->cover_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    auto call = obj->make_call();
+
+    static constexpr ActionEntry<cover::CoverCall> ACTIONS[] PROGMEM = {
+        {"open", &cover::CoverCall::set_command_open},     {"close", &cover::CoverCall::set_command_close},
+        {"stop", &cover::CoverCall::set_command_stop},     {"stop_tilt", &cover::CoverCall::set_command_stop_tilt},
+        {"toggle", &cover::CoverCall::set_command_toggle},
+    };
+
+    if (!run_action(match, call, ACTIONS) && !match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto traits = obj->get_traits();
+    if ((request->hasArg(ESPHOME_F("position")) && !traits.get_supports_position()) ||
+        (request->hasArg(ESPHOME_F("tilt")) && !traits.get_supports_tilt())) {
+      request->send(409);
+      return;
+    }
+
+    parse_num_param_(request, ESPHOME_F("position"), call, &decltype(call)::set_position);
+    parse_num_param_(request, ESPHOME_F("tilt"), call, &decltype(call)::set_tilt);
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::cover_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->cover_json_((cover::Cover *) (source), DETAIL_STATE, builder);
+}
+void WebServer::cover_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->cover_json_((cover::Cover *) (source), DETAIL_ALL, builder);
+}
+void WebServer::cover_json_(cover::Cover *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_icon_state_value(root, obj, ESPHOME_F("cover"),
+                            linked(obj->is_fully_closed() ? ESPHOME_F("CLOSED") : ESPHOME_F("OPEN")), obj->position,
+                            start_config);
+  root[ESPHOME_F("current_operation")] = linked(cover::cover_operation_to_str(obj->current_operation));
+
+  if (obj->get_traits().get_supports_position())
+    root[ESPHOME_F("position")] = obj->position;
+  if (obj->get_traits().get_supports_tilt())
+    root[ESPHOME_F("tilt")] = obj->tilt;
+  if (start_config == DETAIL_ALL) {
+    root[ESPHOME_F("assumed_state")] = obj->get_traits().get_is_assumed_state();
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_NUMBER
+void WebServer::on_number_update(number::Number *obj) { this->send_state_event_(obj, number_state_json_generator); }
+void WebServer::handle_number_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (auto *obj : App.get_numbers()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->number_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto call = obj->make_call();
+    parse_num_param_(request, ESPHOME_F("value"), call, &decltype(call)::set_value);
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+
+void WebServer::number_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  auto *obj = (number::Number *) (source);
+  web_server->number_json_(obj, DETAIL_STATE, builder);
+}
+void WebServer::number_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  auto *obj = (number::Number *) (source);
+  web_server->number_json_(obj, DETAIL_ALL, builder);
+}
+void WebServer::number_json_(number::Number *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+  const float value = obj->has_state() ? obj->state : NAN;
+
+  const auto uom_ref = obj->get_unit_of_measurement_ref();
+  const int8_t accuracy = step_to_accuracy_decimals(obj->traits.get_step());
+
+  // Need two buffers: one for value, one for state with UOM
+  char val_buf[VALUE_ACCURACY_MAX_LEN];
+  char state_buf[VALUE_ACCURACY_MAX_LEN];
+  if (std::isnan(value)) {
+    buf_append_str(val_buf, sizeof(val_buf), 0, "NaN");
+  } else {
+    value_accuracy_to_buf(val_buf, value, accuracy);
+  }
+  value_or_na_to_buf(state_buf, value, accuracy, uom_ref);
+  set_json_icon_state_value(root, obj, ESPHOME_F("number"), JsonString(state_buf), JsonString(val_buf), start_config);
+  if (start_config == DETAIL_ALL) {
+    // ArduinoJson copies the string immediately, so we can reuse val_buf
+    root[ESPHOME_F("min_value")] = (value_accuracy_to_buf(val_buf, obj->traits.get_min_value(), accuracy), val_buf);
+    root[ESPHOME_F("max_value")] = (value_accuracy_to_buf(val_buf, obj->traits.get_max_value(), accuracy), val_buf);
+    root[ESPHOME_F("step")] = (value_accuracy_to_buf(val_buf, obj->traits.get_step(), accuracy), val_buf);
+    root[ESPHOME_F("mode")] = (int) obj->traits.get_mode();
+    if (!uom_ref.empty())
+      root[ESPHOME_F("uom")] = linked(uom_ref);
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_DATETIME_DATE
+void WebServer::on_date_update(datetime::DateEntity *obj) { this->send_state_event_(obj, date_state_json_generator); }
+void WebServer::handle_date_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (auto *obj : App.get_dates()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->date_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto call = obj->make_call();
+
+    const auto &value = request->arg(ESPHOME_F("value"));
+    // Arduino String has isEmpty() not empty(), use length() for cross-platform compatibility
+    if (value.length() == 0) {  // NOLINT(readability-container-size-empty)
+      request->send(409);
+      return;
+    }
+    call.set_date(value.c_str(), value.length());
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+
+void WebServer::date_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->date_json_((datetime::DateEntity *) (source), DETAIL_STATE, builder);
+}
+void WebServer::date_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->date_json_((datetime::DateEntity *) (source), DETAIL_ALL, builder);
+}
+void WebServer::date_json_(datetime::DateEntity *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  // Format: YYYY-MM-DD (max 10 chars + null)
+  char value[12];
+  buf_append_printf(value, sizeof(value), 0, "%d-%02d-%02d", obj->year, obj->month, obj->day);
+  set_json_icon_state_value<const char *, const char *>(root, obj, ESPHOME_F("date"), value, value, start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif  // USE_DATETIME_DATE
+
+#ifdef USE_DATETIME_TIME
+void WebServer::on_time_update(datetime::TimeEntity *obj) { this->send_state_event_(obj, time_state_json_generator); }
+void WebServer::handle_time_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (auto *obj : App.get_times()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->time_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto call = obj->make_call();
+
+    const auto &value = request->arg(ESPHOME_F("value"));
+    // Arduino String has isEmpty() not empty(), use length() for cross-platform compatibility
+    if (value.length() == 0) {  // NOLINT(readability-container-size-empty)
+      request->send(409);
+      return;
+    }
+    call.set_time(value.c_str(), value.length());
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::time_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->time_json_((datetime::TimeEntity *) (source), DETAIL_STATE, builder);
+}
+void WebServer::time_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->time_json_((datetime::TimeEntity *) (source), DETAIL_ALL, builder);
+}
+void WebServer::time_json_(datetime::TimeEntity *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  // Format: HH:MM:SS (8 chars + null)
+  char value[12];
+  buf_append_printf(value, sizeof(value), 0, "%02d:%02d:%02d", obj->hour, obj->minute, obj->second);
+  set_json_icon_state_value<const char *, const char *>(root, obj, ESPHOME_F("time"), value, value, start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif  // USE_DATETIME_TIME
+
+#ifdef USE_DATETIME_DATETIME
+void WebServer::on_datetime_update(datetime::DateTimeEntity *obj) {
+  this->send_state_event_(obj, datetime_state_json_generator);
+}
+void WebServer::handle_datetime_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (auto *obj : App.get_datetimes()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->datetime_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    const auto &value = request->arg(ESPHOME_F("value"));
+    // Arduino String has isEmpty() not empty(), use length() for cross-platform compatibility
+    if (value.length() == 0) {  // NOLINT(readability-container-size-empty)
+      request->send(409);
+      return;
+    }
+    ESPTime t{};
+    if (ESPTime::strptime(value.c_str(), value.length(), t)) {
+      // A DateTimeCall is too big for the scheduler's inline slot; defer the packed fields and build it there
+      datetime::DateTimeEntityRestoreState v{t.year, t.month, t.day_of_month, t.hour, t.minute, t.second};
+      this->defer([obj, v]() mutable { v.to_call(obj).perform(); });
+    } else {
+      ESP_LOGE(TAG, "Could not convert the time string to an ESPTime object");
+    }
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::datetime_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->datetime_json_((datetime::DateTimeEntity *) (source), DETAIL_STATE, builder);
+}
+void WebServer::datetime_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->datetime_json_((datetime::DateTimeEntity *) (source), DETAIL_ALL, builder);
+}
+void WebServer::datetime_json_(datetime::DateTimeEntity *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  // Format: YYYY-MM-DD HH:MM:SS (max 19 chars + null)
+  char value[24];
+  buf_append_printf(value, sizeof(value), 0, "%d-%02d-%02d %02d:%02d:%02d", obj->year, obj->month, obj->day, obj->hour,
+                    obj->minute, obj->second);
+  set_json_icon_state_value<const char *, const char *>(root, obj, ESPHOME_F("datetime"), value, value, start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif  // USE_DATETIME_DATETIME
+
+#ifdef USE_TEXT
+void WebServer::on_text_update(text::Text *obj) { this->send_state_event_(obj, text_state_json_generator); }
+void WebServer::handle_text_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (auto *obj : App.get_texts()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->text_json_(obj, obj->state, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto call = obj->make_call();
+    parse_cstr_param_(
+        request, ESPHOME_F("value"), call,
+        static_cast<text::TextCall &(text::TextCall::*)(const char *, size_t)>(&decltype(call)::set_value));
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+
+void WebServer::text_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->text_json_((text::Text *) (source), ((text::Text *) (source))->state, DETAIL_STATE, builder);
+}
+void WebServer::text_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->text_json_((text::Text *) (source), ((text::Text *) (source))->state, DETAIL_ALL, builder);
+}
+void WebServer::text_json_(text::Text *obj, const std::string &value, JsonDetail start_config,
+                           json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  // Not linked: the main loop can rewrite the state before the document is serialized
+  const JsonString copied_value(value.c_str(), value.size());
+  // A password entity shows the mask and prefills the input with nothing, so the secret never
+  // reaches the JSON and the mask cannot be written back as the value
+  const bool password = obj->traits.get_mode() == text::TextMode::TEXT_MODE_PASSWORD;
+  set_json_icon_state_value(root, obj, ESPHOME_F("text"), password ? linked("********") : copied_value,
+                            password ? linked("") : copied_value, start_config);
+  root[ESPHOME_F("min_length")] = obj->traits.get_min_length();
+  root[ESPHOME_F("max_length")] = obj->traits.get_max_length();
+  root[ESPHOME_F("pattern")] = linked(obj->traits.get_pattern_c_str());
+  if (start_config == DETAIL_ALL) {
+    root[ESPHOME_F("mode")] = (int) obj->traits.get_mode();
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_SELECT
+void WebServer::on_select_update(select::Select *obj) { this->send_state_event_(obj, select_state_json_generator); }
+void WebServer::handle_select_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (auto *obj : App.get_selects()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->select_json_(obj, obj->has_state() ? obj->current_option() : StringRef(), detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto call = obj->make_call();
+    parse_cstr_param_(
+        request, ESPHOME_F("option"), call,
+        static_cast<select::SelectCall &(select::SelectCall::*)(const char *, size_t)>(&decltype(call)::set_option));
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::select_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  auto *obj = (select::Select *) (source);
+  web_server->select_json_(obj, obj->has_state() ? obj->current_option() : StringRef(), DETAIL_STATE, builder);
+}
+void WebServer::select_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  auto *obj = (select::Select *) (source);
+  web_server->select_json_(obj, obj->has_state() ? obj->current_option() : StringRef(), DETAIL_ALL, builder);
+}
+void WebServer::select_json_(select::Select *obj, StringRef value, JsonDetail start_config,
+                             json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  const JsonString state = linked(value);
+  set_json_icon_state_value(root, obj, ESPHOME_F("select"), state, state, start_config);
+  const auto &traits = obj->traits;
+  root[ESPHOME_F("orev")] = traits.get_options_revision();
+  if (start_config == DETAIL_ALL) {
+    JsonArray opt = root[ESPHOME_F("option")].to<JsonArray>();
+    for (auto &option : traits.get_options()) {
+      opt.add(linked(option));
+    }
+    this->add_sorting_info_(root, obj);
+  } else if (traits.get_last_change() != select::SelectOptionsChange::REPLACED) {
+    // The change that led to orev, for a client holding the revision before it; any other gap refetches the list
+    JsonObject op = root[ESPHOME_F("option_op")].to<JsonObject>();
+    const size_t index = traits.get_last_change_index();
+    op[ESPHOME_F("i")] = index;
+    if (traits.get_last_change() != select::SelectOptionsChange::REMOVED)
+      op[ESPHOME_F("v")] = linked(traits.get_options()[index]);
+  }
+}
+#endif
+
+#ifdef USE_CLIMATE
+void WebServer::on_climate_update(climate::Climate *obj) { this->send_state_event_(obj, climate_state_json_generator); }
+void WebServer::handle_climate_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (auto *obj : App.get_climates()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->climate_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto call = obj->make_call();
+
+    // Parse string mode parameters
+    parse_cstr_param_(
+        request, ESPHOME_F("mode"), call,
+        static_cast<climate::ClimateCall &(climate::ClimateCall::*)(const char *, size_t)>(&decltype(call)::set_mode));
+    parse_cstr_param_(request, ESPHOME_F("fan_mode"), call,
+                      static_cast<climate::ClimateCall &(climate::ClimateCall::*)(const char *, size_t)>(
+                          &decltype(call)::set_fan_mode));
+    parse_cstr_param_(request, ESPHOME_F("swing_mode"), call,
+                      static_cast<climate::ClimateCall &(climate::ClimateCall::*)(const char *, size_t)>(
+                          &decltype(call)::set_swing_mode));
+    parse_cstr_param_(request, ESPHOME_F("preset"), call,
+                      static_cast<climate::ClimateCall &(climate::ClimateCall::*)(const char *, size_t)>(
+                          &decltype(call)::set_preset));
+
+    // Parse temperature parameters
+    // static_cast needed to disambiguate overloaded setters (float vs optional<float>)
+    using ClimateCall = decltype(call);
+    parse_num_param_(request, ESPHOME_F("target_temperature_high"), call,
+                     static_cast<ClimateCall &(ClimateCall::*)(float)>(&ClimateCall::set_target_temperature_high));
+    parse_num_param_(request, ESPHOME_F("target_temperature_low"), call,
+                     static_cast<ClimateCall &(ClimateCall::*)(float)>(&ClimateCall::set_target_temperature_low));
+    parse_num_param_(request, ESPHOME_F("target_temperature"), call,
+                     static_cast<ClimateCall &(ClimateCall::*)(float)>(&ClimateCall::set_target_temperature));
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::climate_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  web_server->climate_json_((climate::Climate *) (source), DETAIL_STATE, builder);
+}
+void WebServer::climate_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  web_server->climate_json_((climate::Climate *) (source), DETAIL_ALL, builder);
+}
+void WebServer::climate_json_(climate::Climate *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  JsonObject root = builder.root();
+  set_json_id(root, obj, ESPHOME_F("climate"), start_config);
+  const auto traits = obj->get_traits();
+  int8_t target_accuracy = traits.get_target_temperature_accuracy_decimals();
+  int8_t current_accuracy = traits.get_current_temperature_accuracy_decimals();
+  char temp_buf[VALUE_ACCURACY_MAX_LEN];
+
+  if (start_config == DETAIL_ALL) {
+    JsonArray opt = root[ESPHOME_F("modes")].to<JsonArray>();
+    for (climate::ClimateMode m : traits.get_supported_modes())
+      opt.add(linked(climate::climate_mode_to_string(m)));
+    if (traits.get_supports_fan_modes()) {
+      JsonArray opt = root[ESPHOME_F("fan_modes")].to<JsonArray>();
+      for (climate::ClimateFanMode m : traits.get_supported_fan_modes())
+        opt.add(linked(climate::climate_fan_mode_to_string(m)));
+    }
+
+    if (!traits.get_supported_custom_fan_modes().empty()) {
+      JsonArray opt = root[ESPHOME_F("custom_fan_modes")].to<JsonArray>();
+      for (auto const &custom_fan_mode : traits.get_supported_custom_fan_modes())
+        opt.add(linked(custom_fan_mode));
+    }
+    if (traits.get_supports_swing_modes()) {
+      JsonArray opt = root[ESPHOME_F("swing_modes")].to<JsonArray>();
+      for (auto swing_mode : traits.get_supported_swing_modes())
+        opt.add(linked(climate::climate_swing_mode_to_string(swing_mode)));
+    }
+    if (traits.get_supports_presets()) {
+      JsonArray opt = root[ESPHOME_F("presets")].to<JsonArray>();
+      for (climate::ClimatePreset m : traits.get_supported_presets())
+        opt.add(linked(climate::climate_preset_to_string(m)));
+    }
+    if (!traits.get_supported_custom_presets().empty()) {
+      JsonArray opt = root[ESPHOME_F("custom_presets")].to<JsonArray>();
+      for (auto const &custom_preset : traits.get_supported_custom_presets())
+        opt.add(linked(custom_preset));
+    }
+    root[ESPHOME_F("max_temp")] =
+        (value_accuracy_to_buf(temp_buf, traits.get_visual_max_temperature(), target_accuracy), temp_buf);
+    root[ESPHOME_F("min_temp")] =
+        (value_accuracy_to_buf(temp_buf, traits.get_visual_min_temperature(), target_accuracy), temp_buf);
+    root[ESPHOME_F("step")] = traits.get_visual_target_temperature_step();
+    root[ESPHOME_F("temperature_unit")] = static_cast<uint8_t>(traits.get_temperature_unit());
+    this->add_sorting_info_(root, obj);
+  }
+
+  bool has_state = false;
+  root[ESPHOME_F("mode")] = linked(climate_mode_to_string(obj->mode));
+  if (traits.has_feature_flags(climate::CLIMATE_SUPPORTS_ACTION)) {
+    root[ESPHOME_F("action")] = linked(climate_action_to_string(obj->action));
+    root[ESPHOME_F("state")] = root[ESPHOME_F("action")];
+    has_state = true;
+  }
+  if (traits.get_supports_fan_modes() && obj->fan_mode.has_value()) {
+    root[ESPHOME_F("fan_mode")] = linked(climate_fan_mode_to_string(obj->fan_mode.value()));
+  }
+  if (!traits.get_supported_custom_fan_modes().empty() && obj->has_custom_fan_mode()) {
+    root[ESPHOME_F("custom_fan_mode")] = linked(obj->get_custom_fan_mode());
+  }
+  if (traits.get_supports_presets() && obj->preset.has_value()) {
+    root[ESPHOME_F("preset")] = linked(climate_preset_to_string(obj->preset.value()));
+  }
+  if (!traits.get_supported_custom_presets().empty() && obj->has_custom_preset()) {
+    root[ESPHOME_F("custom_preset")] = linked(obj->get_custom_preset());
+  }
+  if (traits.get_supports_swing_modes()) {
+    root[ESPHOME_F("swing_mode")] = linked(climate_swing_mode_to_string(obj->swing_mode));
+  }
+  if (traits.has_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE)) {
+    value_or_na_to_buf(temp_buf, obj->current_temperature, current_accuracy);
+    root[ESPHOME_F("current_temperature")] = temp_buf;
+  }
+  if (traits.has_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_HUMIDITY)) {
+    value_or_na_to_buf(temp_buf, obj->current_humidity, 0);
+    root[ESPHOME_F("current_humidity")] = temp_buf;
+  }
+  if (traits.has_feature_flags(climate::CLIMATE_SUPPORTS_TWO_POINT_TARGET_TEMPERATURE |
+                               climate::CLIMATE_REQUIRES_TWO_POINT_TARGET_TEMPERATURE)) {
+    root[ESPHOME_F("target_temperature_low")] =
+        (value_accuracy_to_buf(temp_buf, obj->target_temperature_low, target_accuracy), temp_buf);
+    root[ESPHOME_F("target_temperature_high")] =
+        (value_accuracy_to_buf(temp_buf, obj->target_temperature_high, target_accuracy), temp_buf);
+    if (!has_state) {
+      root[ESPHOME_F("state")] =
+          (value_accuracy_to_buf(temp_buf, (obj->target_temperature_high + obj->target_temperature_low) / 2.0f,
+                                 target_accuracy),
+           temp_buf);
+    }
+  } else {
+    root[ESPHOME_F("target_temperature")] =
+        (value_accuracy_to_buf(temp_buf, obj->target_temperature, target_accuracy), temp_buf);
+    if (!has_state)
+      root[ESPHOME_F("state")] = root[ESPHOME_F("target_temperature")];
+  }
+
+  // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+}
+#endif
+
+#ifdef USE_LOCK
+enum LockAction : uint8_t { LOCK_ACTION_NONE, LOCK_ACTION_LOCK, LOCK_ACTION_UNLOCK, LOCK_ACTION_OPEN };
+
+static void execute_lock_action(lock::Lock *obj, LockAction action) {
+  switch (action) {
+    case LOCK_ACTION_LOCK:
+      obj->lock();
+      break;
+    case LOCK_ACTION_UNLOCK:
+      obj->unlock();
+      break;
+    case LOCK_ACTION_OPEN:
+      obj->open();
+      break;
+    default:
+      break;
+  }
+}
+
+void WebServer::on_lock_update(lock::Lock *obj) { this->send_state_event_(obj, lock_state_json_generator); }
+void WebServer::handle_lock_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (lock::Lock *obj : App.get_locks()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->lock_json_(obj, obj->state, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    LockAction action = LOCK_ACTION_NONE;
+
+    if (match.method_equals(ESPHOME_F("lock"))) {
+      action = LOCK_ACTION_LOCK;
+    } else if (match.method_equals(ESPHOME_F("unlock"))) {
+      action = LOCK_ACTION_UNLOCK;
+    } else if (match.method_equals(ESPHOME_F("open"))) {
+      action = LOCK_ACTION_OPEN;
+    }
+
+    if (action != LOCK_ACTION_NONE) {
+      this->defer([obj, action]() { execute_lock_action(obj, action); });
+      request->send(200);
+    } else {
+      request->send(404);
+    }
+    return;
+  }
+  request->send(404);
+}
+void WebServer::lock_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->lock_json_((lock::Lock *) (source), ((lock::Lock *) (source))->state, DETAIL_STATE, builder);
+}
+void WebServer::lock_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->lock_json_((lock::Lock *) (source), ((lock::Lock *) (source))->state, DETAIL_ALL, builder);
+}
+void WebServer::lock_json_(lock::Lock *obj, lock::LockState value, JsonDetail start_config,
+                           json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_icon_state_value(root, obj, ESPHOME_F("lock"), linked(lock::lock_state_to_string(value)), value,
+                            start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_VALVE
+void WebServer::on_valve_update(valve::Valve *obj) { this->send_state_event_(obj, valve_state_json_generator); }
+void WebServer::handle_valve_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (valve::Valve *obj : App.get_valves()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->valve_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    auto call = obj->make_call();
+
+    static constexpr ActionEntry<valve::ValveCall> ACTIONS[] PROGMEM = {
+        {"open", &valve::ValveCall::set_command_open},
+        {"close", &valve::ValveCall::set_command_close},
+        {"stop", &valve::ValveCall::set_command_stop},
+        {"toggle", &valve::ValveCall::set_command_toggle},
+    };
+
+    if (!run_action(match, call, ACTIONS) && !match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+
+    auto traits = obj->get_traits();
+    if (request->hasArg(ESPHOME_F("position")) && !traits.get_supports_position()) {
+      request->send(409);
+      return;
+    }
+
+    parse_num_param_(request, ESPHOME_F("position"), call, &decltype(call)::set_position);
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::valve_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->valve_json_((valve::Valve *) (source), DETAIL_STATE, builder);
+}
+void WebServer::valve_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->valve_json_((valve::Valve *) (source), DETAIL_ALL, builder);
+}
+void WebServer::valve_json_(valve::Valve *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_icon_state_value(root, obj, ESPHOME_F("valve"),
+                            linked(obj->is_fully_closed() ? ESPHOME_F("CLOSED") : ESPHOME_F("OPEN")), obj->position,
+                            start_config);
+  root[ESPHOME_F("current_operation")] = linked(valve::valve_operation_to_str(obj->current_operation));
+
+  if (obj->get_traits().get_supports_position())
+    root[ESPHOME_F("position")] = obj->position;
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_ALARM_CONTROL_PANEL
+void WebServer::on_alarm_control_panel_update(alarm_control_panel::AlarmControlPanel *obj) {
+  this->send_state_event_(obj, alarm_control_panel_state_json_generator);
+}
+void WebServer::handle_alarm_control_panel_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (alarm_control_panel::AlarmControlPanel *obj : App.get_alarm_control_panels()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->alarm_control_panel_json_(obj, obj->get_state(), detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    auto call = obj->make_call();
+    parse_cstr_param_(
+        request, ESPHOME_F("code"), call,
+        static_cast<alarm_control_panel::AlarmControlPanelCall &(alarm_control_panel::AlarmControlPanelCall::*)(
+            const char *, size_t)>(&decltype(call)::set_code));
+
+    static constexpr ActionEntry<alarm_control_panel::AlarmControlPanelCall> ACTIONS[] PROGMEM = {
+        {"disarm", &alarm_control_panel::AlarmControlPanelCall::disarm},
+        {"arm_away", &alarm_control_panel::AlarmControlPanelCall::arm_away},
+        {"arm_home", &alarm_control_panel::AlarmControlPanelCall::arm_home},
+        {"arm_night", &alarm_control_panel::AlarmControlPanelCall::arm_night},
+        {"arm_vacation", &alarm_control_panel::AlarmControlPanelCall::arm_vacation},
+    };
+
+    if (!run_action(match, call, ACTIONS)) {
+      request->send(404);
+      return;
+    }
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::alarm_control_panel_state_json_generator(WebServer *web_server, void *source,
+                                                         json::JsonBuilder &builder) {
+  web_server->alarm_control_panel_json_((alarm_control_panel::AlarmControlPanel *) (source),
+                                        ((alarm_control_panel::AlarmControlPanel *) (source))->get_state(),
+                                        DETAIL_STATE, builder);
+}
+void WebServer::alarm_control_panel_all_json_generator(WebServer *web_server, void *source,
+                                                       json::JsonBuilder &builder) {
+  web_server->alarm_control_panel_json_((alarm_control_panel::AlarmControlPanel *) (source),
+                                        ((alarm_control_panel::AlarmControlPanel *) (source))->get_state(), DETAIL_ALL,
+                                        builder);
+}
+void WebServer::alarm_control_panel_json_(alarm_control_panel::AlarmControlPanel *obj,
+                                          alarm_control_panel::AlarmControlPanelState value, JsonDetail start_config,
+                                          json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_icon_state_value(root, obj, ESPHOME_F("alarm_control_panel"),
+                            linked(alarm_control_panel_state_to_string(value)), value, start_config);
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+}
+#endif
+
+#ifdef USE_WATER_HEATER
+void WebServer::on_water_heater_update(water_heater::WaterHeater *obj) {
+  this->send_state_event_(obj, water_heater_state_json_generator);
+}
+void WebServer::handle_water_heater_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (water_heater::WaterHeater *obj : App.get_water_heaters()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->water_heater_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+    if (!match.method_equals(ESPHOME_F("set"))) {
+      request->send(404);
+      return;
+    }
+    auto call = obj->make_call();
+    // Use base class reference for template deduction (make_call returns WaterHeaterCallInternal)
+    water_heater::WaterHeaterCall &base_call = call;
+
+    // Parse mode parameter
+    parse_cstr_param_(
+        request, ESPHOME_F("mode"), base_call,
+        static_cast<water_heater::WaterHeaterCall &(water_heater::WaterHeaterCall::*)(const char *, size_t)>(
+            &water_heater::WaterHeaterCall::set_mode));
+
+    // Parse temperature parameters
+    parse_num_param_(request, ESPHOME_F("target_temperature"), base_call,
+                     &water_heater::WaterHeaterCall::set_target_temperature);
+    parse_num_param_(request, ESPHOME_F("target_temperature_low"), base_call,
+                     &water_heater::WaterHeaterCall::set_target_temperature_low);
+    parse_num_param_(request, ESPHOME_F("target_temperature_high"), base_call,
+                     &water_heater::WaterHeaterCall::set_target_temperature_high);
+
+    // Parse away mode parameter
+    parse_bool_param_(request, ESPHOME_F("away"), base_call, &water_heater::WaterHeaterCall::set_away);
+
+    // Parse on/off parameter
+    parse_bool_param_(request, ESPHOME_F("is_on"), base_call, &water_heater::WaterHeaterCall::set_on);
+
+    DEFER_ACTION(call, call.perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+
+void WebServer::water_heater_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  web_server->water_heater_json_(static_cast<water_heater::WaterHeater *>(source), DETAIL_STATE, builder);
+}
+void WebServer::water_heater_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  web_server->water_heater_json_(static_cast<water_heater::WaterHeater *>(source), DETAIL_ALL, builder);
+}
+void WebServer::water_heater_json_(water_heater::WaterHeater *obj, JsonDetail start_config,
+                                   json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  const auto mode = obj->get_mode();
+  set_json_icon_state_value(root, obj, ESPHOME_F("water_heater"),
+                            linked(water_heater::water_heater_mode_to_string(mode)), mode, start_config);
+
+  auto traits = obj->get_traits();
+
+  if (start_config == DETAIL_ALL) {
+    JsonArray modes = root[ESPHOME_F("modes")].to<JsonArray>();
+    for (auto m : traits.get_supported_modes())
+      modes.add(linked(water_heater::water_heater_mode_to_string(m)));
+    root[ESPHOME_F("min_temp")] = traits.get_min_temperature();
+    root[ESPHOME_F("max_temp")] = traits.get_max_temperature();
+    root[ESPHOME_F("step")] = traits.get_target_temperature_step();
+    root[ESPHOME_F("temperature_unit")] = static_cast<uint8_t>(traits.get_temperature_unit());
+    this->add_sorting_info_(root, obj);
+  }
+
+  if (traits.get_supports_current_temperature()) {
+    float current = obj->get_current_temperature();
+    if (!std::isnan(current))
+      root[ESPHOME_F("current_temperature")] = current;
+  }
+
+  if (traits.get_supports_two_point_target_temperature()) {
+    float low = obj->get_target_temperature_low();
+    float high = obj->get_target_temperature_high();
+    if (!std::isnan(low))
+      root[ESPHOME_F("target_temperature_low")] = low;
+    if (!std::isnan(high))
+      root[ESPHOME_F("target_temperature_high")] = high;
+  } else {
+    float target = obj->get_target_temperature();
+    if (!std::isnan(target))
+      root[ESPHOME_F("target_temperature")] = target;
+  }
+
+  if (traits.get_supports_away_mode()) {
+    root[ESPHOME_F("away")] = obj->is_away();
+  }
+
+  if (traits.has_feature_flags(water_heater::WATER_HEATER_SUPPORTS_ON_OFF)) {
+    root[ESPHOME_F("is_on")] = obj->is_on();
+  }
+}
+#endif
+
+#if defined(USE_INFRARED) || defined(USE_RADIO_FREQUENCY)
+// The shared helpers only save flash when both domains call them; with one, inline them into their only caller
+#if defined(USE_INFRARED) && defined(USE_RADIO_FREQUENCY)
+#define IR_RF_SHARED_HELPER
+#else
+#define IR_RF_SHARED_HELPER ESPHOME_ALWAYS_INLINE inline
+#endif
+
+template<auto SET_FREQUENCY, typename Entities>
+void WebServer::handle_ir_rf_request_(AsyncWebServerRequest *request, const UrlMatch &match, const Entities &entities,
+                                      ParamNameType frequency_param) {
+  using Entity = std::remove_pointer_t<typename Entities::value_type>;
+  for (Entity *obj : entities) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    IrRfTransmitArgs args;
+    if (!this->ir_rf_request_(
+            request, match, entity_match.action_is_empty, obj, frequency_param, args,
+            [](WebServer *web_server, ir_rf_base::IrRfEntity *entity, JsonDetail detail, json::JsonBuilder &builder) {
+              web_server->ir_rf_json_(static_cast<Entity *>(entity), detail, builder);
+            }))
+      return;
+
+    auto call = obj->make_call();
+    if (args.frequency.has_value())
+      (call.*SET_FREQUENCY)(*args.frequency);
+    call.set_repeat_count(args.repeat_count);
+    // Defer to the main loop for thread safety; ESP8266 needs it too, since ESPAsyncWebServer callbacks run in "sys"
+    // context. set_raw_timings_base64url stores a pointer, so the lambda owns the string until perform() is done.
+    this->defer([call, data = args.take_data()]() mutable {
+      call.set_raw_timings_base64url(data);
+      call.perform();
+    });
+    return;
+  }
+  request->send(404);
+}
+
+IR_RF_SHARED_HELPER bool WebServer::ir_rf_request_(AsyncWebServerRequest *request, const UrlMatch &match,
+                                                   bool action_is_empty, ir_rf_base::IrRfEntity *obj,
+                                                   ParamNameType frequency_param, IrRfTransmitArgs &args,
+                                                   IrRfJsonFn json_fn) {
+  if (request->method() == HTTP_GET && action_is_empty) {
+    auto detail = get_request_detail(request);
+    json::JsonBuilder builder;
+    json_fn(this, obj, detail, builder);
+    send_json(request, builder);
+    return false;
+  }
+  if (!match.method_equals(ESPHOME_F("transmit"))) {
+    request->send(404);
+    return false;
+  }
+  ProgmemStr error = nullptr;
+  if (!obj->get_supports_transmitter()) {
+    error = ESPHOME_F("Device does not support transmission");
+  } else {
+    // Base64url-encoded raw timings (required); base64url uses only URL-safe characters
+#ifdef USE_ESP32
+    args.data = request->arg(ESPHOME_F("data"));
+#else
+    const auto &data_arg = request->arg(ESPHOME_F("data"));
+    args.data = data_arg.c_str();
+    args.data_len = data_arg.length();
+#endif
+    // Also catches a missing parameter, since arg() returns an empty string
+    if (!args.has_data())
+      error = ESPHOME_F("Missing or empty 'data' parameter");
+  }
+  if (error != nullptr) {
+    request->send(400, ESPHOME_F("text/plain"), error);
+    return false;
+  }
+  args.frequency = parse_number<uint32_t>(request->arg(frequency_param).c_str());
+  // A call starts at one transmission, so a missing or invalid repeat_count keeps that
+  args.repeat_count = parse_number<uint32_t>(request->arg(ESPHOME_F("repeat_count")).c_str()).value_or(1);
+  // The caller queues the transmit; nothing after this point can fail
+  request->send(200);
+  return true;
+}
+
+IR_RF_SHARED_HELPER JsonObject WebServer::ir_rf_common_json_(ir_rf_base::IrRfEntity *obj, ProgmemStr domain,
+                                                             JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+  set_json_icon_state_value(root, obj, domain, "", 0, start_config);
+  root[ESPHOME_F("supports_transmitter")] = obj->get_supports_transmitter();
+  root[ESPHOME_F("supports_receiver")] = obj->get_supports_receiver();
+  if (start_config == DETAIL_ALL) {
+    this->add_sorting_info_(root, obj);
+  }
+  return root;
+}
+#undef IR_RF_SHARED_HELPER
+#endif
+
+#ifdef USE_INFRARED
+void WebServer::handle_infrared_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  this->handle_ir_rf_request_<&infrared::InfraredCall::set_carrier_frequency>(request, match, App.get_infrareds(),
+                                                                              ESPHOME_F("carrier_frequency"));
+}
+
+void WebServer::infrared_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  web_server->ir_rf_json_(static_cast<infrared::Infrared *>(source), DETAIL_ALL, builder);
+}
+
+void WebServer::ir_rf_json_(infrared::Infrared *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  this->ir_rf_common_json_(obj, ESPHOME_F("infrared"), start_config, builder);
+}
+#endif
+
+#ifdef USE_RADIO_FREQUENCY
+void WebServer::handle_radio_frequency_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  this->handle_ir_rf_request_<&radio_frequency::RadioFrequencyCall::set_frequency>(
+      request, match, App.get_radio_frequencies(), ESPHOME_F("frequency"));
+}
+
+void WebServer::radio_frequency_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  web_server->ir_rf_json_(static_cast<radio_frequency::RadioFrequency *>(source), DETAIL_ALL, builder);
+}
+
+void WebServer::ir_rf_json_(radio_frequency::RadioFrequency *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  JsonObject root = this->ir_rf_common_json_(obj, ESPHOME_F("radio_frequency"), start_config, builder);
+  const auto &traits = obj->get_traits();
+  if (traits.get_frequency_min_hz() != 0) {
+    root[ESPHOME_F("frequency_min")] = traits.get_frequency_min_hz();
+    root[ESPHOME_F("frequency_max")] = traits.get_frequency_max_hz();
+  }
+}
+#endif
+
+#ifdef USE_EVENT
+void WebServer::on_event(event::Event *obj) { this->send_state_event_(obj, event_state_json_generator); }
+
+void WebServer::handle_event_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (event::Event *obj : App.get_events()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    // Note: request->method() is always HTTP_GET here (canHandle ensures this)
+    if (entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->event_json_(obj, StringRef(), detail, builder);
+      send_json(request, builder);
+      return;
+    }
+  }
+  request->send(404);
+}
+
+static StringRef get_event_type(event::Event *event) { return event ? event->get_last_event_type() : StringRef(); }
+
+void WebServer::event_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  auto *event = static_cast<event::Event *>(source);
+  web_server->event_json_(event, get_event_type(event), DETAIL_STATE, builder);
+}
+// NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+void WebServer::event_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  auto *event = static_cast<event::Event *>(source);
+  web_server->event_json_(event, get_event_type(event), DETAIL_ALL, builder);
+}
+void WebServer::event_json_(event::Event *obj, StringRef event_type, JsonDetail start_config,
+                            json::JsonBuilder &builder) {
+  JsonObject root = builder.root();
+
+  set_json_id(root, obj, ESPHOME_F("event"), start_config);
+  if (!event_type.empty()) {
+    root[ESPHOME_F("event_type")] = linked(event_type);
+  }
+  if (start_config == DETAIL_ALL) {
+    JsonArray event_types = root[ESPHOME_F("event_types")].to<JsonArray>();
+    for (const char *event_type : obj->get_event_types()) {
+      event_types.add(linked(event_type));
+    }
+    root[ESPHOME_F("device_class")] = linked(obj->get_device_class_progmem());
+    this->add_sorting_info_(root, obj);
+  }
+}
+// NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+#endif
+
+#ifdef USE_UPDATE
+void WebServer::on_update(update::UpdateEntity *obj) { this->send_state_event_(obj, update_state_json_generator); }
+void WebServer::handle_update_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+  for (update::UpdateEntity *obj : App.get_updates()) {
+    auto entity_match = match.match_entity(obj);
+    if (!entity_match.matched)
+      continue;
+
+    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
+      auto detail = get_request_detail(request);
+      json::JsonBuilder builder;
+      this->update_json_(obj, detail, builder);
+      send_json(request, builder);
+      return;
+    }
+
+    if (!match.method_equals(ESPHOME_F("install"))) {
+      request->send(404);
+      return;
+    }
+
+    DEFER_ACTION(obj, obj->perform());
+    request->send(200);
+    return;
+  }
+  request->send(404);
+}
+void WebServer::update_state_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  web_server->update_json_((update::UpdateEntity *) (source), DETAIL_STATE, builder);
+}
+void WebServer::update_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder) {
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  web_server->update_json_((update::UpdateEntity *) (source), DETAIL_ALL, builder);
+}
+void WebServer::update_json_(update::UpdateEntity *obj, JsonDetail start_config, json::JsonBuilder &builder) {
+  // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks) false positive with ArduinoJson
+  JsonObject root = builder.root();
+
+  // Not linked: the main loop can rewrite update_info before the document is serialized
+  const auto &info = obj->update_info;
+  set_json_icon_state_value(root, obj, ESPHOME_F("update"), linked(update::update_state_to_string(obj->state)),
+                            info.latest_version.c_str(), start_config);
+  if (start_config == DETAIL_ALL) {
+    root[ESPHOME_F("current_version")] = info.current_version;
+    root[ESPHOME_F("title")] = info.title;
+    // Truncate long changelogs, the full text is available via release_url
+    constexpr size_t max_summary_len = 256;
+    root[ESPHOME_F("summary")] = JsonString(info.summary.c_str(), std::min(info.summary.size(), max_summary_len));
+    root[ESPHOME_F("release_url")] = info.release_url;
+    this->add_sorting_info_(root, obj);
+  }
+
+  // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+}
+#endif
+
+bool WebServer::canHandle(AsyncWebServerRequest *request) const {
+#ifdef USE_ESP32
+  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  StringRef url = request->url_to(url_buf);
+#else
+  const auto &url = request->url();
+#endif
+  const auto method = request->method();
+
+  // Static URL checks - use ESPHOME_F to keep strings in flash on ESP8266
+  if (url == ESPHOME_F("/"))
+    return true;
+  if (method == HTTP_GET && url == ESPHOME_F("/events"))
+    return true;
+#ifdef USE_WEBSERVER_CSS_INCLUDE
+  if (url == ESPHOME_F("/0.css"))
+    return true;
+#endif
+#ifdef USE_WEBSERVER_JS_INCLUDE
+  if (url == ESPHOME_F("/0.js"))
+    return true;
+#endif
+#ifdef USE_WEBSERVER_TABS
+  if (method == HTTP_GET && is_tab_url(url.c_str()))
+    return true;
+#endif
+
+#ifdef USE_WEBSERVER_PRIVATE_NETWORK_ACCESS
+  if (method == HTTP_OPTIONS && request->hasHeader(ESPHOME_F("Access-Control-Request-Private-Network")))
+    return true;
+#endif
+
+  // Parse URL for component checks
+  UrlMatch match = match_url(url.c_str(), url.length(), true);
+  if (!match.valid)
+    return false;
+
+  // Common pattern check
+  bool is_get = method == HTTP_GET;
+  bool is_post = method == HTTP_POST;
+  bool is_get_or_post = is_get || is_post;
+
+  if (!is_get_or_post)
+    return false;
+
+  // Check GET-only domains - use ESPHOME_F to keep strings in flash on ESP8266
+  if (is_get) {
+#ifdef USE_SENSOR
+    if (match.domain_equals(ESPHOME_F("sensor")))
+      return true;
+#endif
+#ifdef USE_BINARY_SENSOR
+    if (match.domain_equals(ESPHOME_F("binary_sensor")))
+      return true;
+#endif
+#ifdef USE_TEXT_SENSOR
+    if (match.domain_equals(ESPHOME_F("text_sensor")))
+      return true;
+#endif
+#ifdef USE_EVENT
+    if (match.domain_equals(ESPHOME_F("event")))
+      return true;
+#endif
+  }
+
+  // Check GET+POST domains
+  if (is_get_or_post) {
+#ifdef USE_SWITCH
+    if (match.domain_equals(ESPHOME_F("switch")))
+      return true;
+#endif
+#ifdef USE_BUTTON
+    if (match.domain_equals(ESPHOME_F("button")))
+      return true;
+#endif
+#ifdef USE_FAN
+    if (match.domain_equals(ESPHOME_F("fan")))
+      return true;
+#endif
+#ifdef USE_LIGHT
+    if (match.domain_equals(ESPHOME_F("light")))
+      return true;
+#endif
+#ifdef USE_COVER
+    if (match.domain_equals(ESPHOME_F("cover")))
+      return true;
+#endif
+#ifdef USE_NUMBER
+    if (match.domain_equals(ESPHOME_F("number")))
+      return true;
+#endif
+#ifdef USE_DATETIME_DATE
+    if (match.domain_equals(ESPHOME_F("date")))
+      return true;
+#endif
+#ifdef USE_DATETIME_TIME
+    if (match.domain_equals(ESPHOME_F("time")))
+      return true;
+#endif
+#ifdef USE_DATETIME_DATETIME
+    if (match.domain_equals(ESPHOME_F("datetime")))
+      return true;
+#endif
+#ifdef USE_TEXT
+    if (match.domain_equals(ESPHOME_F("text")))
+      return true;
+#endif
+#ifdef USE_SELECT
+    if (match.domain_equals(ESPHOME_F("select")))
+      return true;
+#endif
+#ifdef USE_CLIMATE
+    if (match.domain_equals(ESPHOME_F("climate")))
+      return true;
+#endif
+#ifdef USE_LOCK
+    if (match.domain_equals(ESPHOME_F("lock")))
+      return true;
+#endif
+#ifdef USE_VALVE
+    if (match.domain_equals(ESPHOME_F("valve")))
+      return true;
+#endif
+#ifdef USE_ALARM_CONTROL_PANEL
+    if (match.domain_equals(ESPHOME_F("alarm_control_panel")))
+      return true;
+#endif
+#ifdef USE_UPDATE
+    if (match.domain_equals(ESPHOME_F("update")))
+      return true;
+#endif
+#ifdef USE_WATER_HEATER
+    if (match.domain_equals(ESPHOME_F("water_heater")))
+      return true;
+#endif
+#ifdef USE_INFRARED
+    if (match.domain_equals(ESPHOME_F("infrared")))
+      return true;
+#endif
+#ifdef USE_RADIO_FREQUENCY
+    if (match.domain_equals(ESPHOME_F("radio_frequency")))
+      return true;
+#endif
+  }
+
+  return false;
+}
+void WebServer::handleRequest(AsyncWebServerRequest *request) {
+#ifdef USE_ESP32
+  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  StringRef url = request->url_to(url_buf);
+#else
+  const auto &url = request->url();
+#endif
+
+  // Handle static routes first
+  if (url == ESPHOME_F("/")) {
+    this->handle_index_request(request);
+    return;
+  }
+#ifdef USE_WEBSERVER_PRIVATE_NETWORK_ACCESS
+  if (request->method() == HTTP_OPTIONS && request->hasHeader(ESPHOME_F("Access-Control-Request-Private-Network"))) {
+    this->handle_pna_cors_request(request);
+    return;
+  }
+#endif
+  if (url == ESPHOME_F("/events")) {
+    this->events_.handle_request(request, this);
+    return;
+  }
+
+#ifdef USE_WEBSERVER_CSS_INCLUDE
+  if (url == ESPHOME_F("/0.css")) {
+    this->handle_css_request(request);
+    return;
+  }
+#endif
+
+#ifdef USE_WEBSERVER_JS_INCLUDE
+  if (url == ESPHOME_F("/0.js")) {
+    this->handle_js_request(request);
+    return;
+  }
+#endif
+
+#ifdef USE_WEBSERVER_TABS
+  if (request->method() == HTTP_GET && is_tab_url(url.c_str())) {
+    this->handle_tabs_request_(request, url.c_str());
+    return;
+  }
+#endif
+
+  // Parse URL for component routing
+  // Pass HTTP method to disambiguate 3-segment URLs (GET=sub-device state, POST=main device action)
+  UrlMatch match = match_url(url.c_str(), url.length(), false, request->method() == HTTP_POST);
+  match.include_internal = this->include_internal_;
+
+  // Route to appropriate handler based on domain
+  // NOLINTNEXTLINE(readability-simplify-boolean-expr)
+  if (false) {  // Start chain for else-if macro pattern
+  }
+#ifdef USE_SENSOR
+  else if (match.domain_equals(ESPHOME_F("sensor"))) {
+    this->handle_sensor_request(request, match);
+  }
+#endif
+#ifdef USE_SWITCH
+  else if (match.domain_equals(ESPHOME_F("switch"))) {
+    this->handle_switch_request(request, match);
+  }
+#endif
+#ifdef USE_BUTTON
+  else if (match.domain_equals(ESPHOME_F("button"))) {
+    this->handle_button_request(request, match);
+  }
+#endif
+#ifdef USE_BINARY_SENSOR
+  else if (match.domain_equals(ESPHOME_F("binary_sensor"))) {
+    this->handle_binary_sensor_request(request, match);
+  }
+#endif
+#ifdef USE_FAN
+  else if (match.domain_equals(ESPHOME_F("fan"))) {
+    this->handle_fan_request(request, match);
+  }
+#endif
+#ifdef USE_LIGHT
+  else if (match.domain_equals(ESPHOME_F("light"))) {
+    this->handle_light_request(request, match);
+  }
+#endif
+#ifdef USE_TEXT_SENSOR
+  else if (match.domain_equals(ESPHOME_F("text_sensor"))) {
+    this->handle_text_sensor_request(request, match);
+  }
+#endif
+#ifdef USE_COVER
+  else if (match.domain_equals(ESPHOME_F("cover"))) {
+    this->handle_cover_request(request, match);
+  }
+#endif
+#ifdef USE_NUMBER
+  else if (match.domain_equals(ESPHOME_F("number"))) {
+    this->handle_number_request(request, match);
+  }
+#endif
+#ifdef USE_DATETIME_DATE
+  else if (match.domain_equals(ESPHOME_F("date"))) {
+    this->handle_date_request(request, match);
+  }
+#endif
+#ifdef USE_DATETIME_TIME
+  else if (match.domain_equals(ESPHOME_F("time"))) {
+    this->handle_time_request(request, match);
+  }
+#endif
+#ifdef USE_DATETIME_DATETIME
+  else if (match.domain_equals(ESPHOME_F("datetime"))) {
+    this->handle_datetime_request(request, match);
+  }
+#endif
+#ifdef USE_TEXT
+  else if (match.domain_equals(ESPHOME_F("text"))) {
+    this->handle_text_request(request, match);
+  }
+#endif
+#ifdef USE_SELECT
+  else if (match.domain_equals(ESPHOME_F("select"))) {
+    this->handle_select_request(request, match);
+  }
+#endif
+#ifdef USE_CLIMATE
+  else if (match.domain_equals(ESPHOME_F("climate"))) {
+    this->handle_climate_request(request, match);
+  }
+#endif
+#ifdef USE_LOCK
+  else if (match.domain_equals(ESPHOME_F("lock"))) {
+    this->handle_lock_request(request, match);
+  }
+#endif
+#ifdef USE_VALVE
+  else if (match.domain_equals(ESPHOME_F("valve"))) {
+    this->handle_valve_request(request, match);
+  }
+#endif
+#ifdef USE_ALARM_CONTROL_PANEL
+  else if (match.domain_equals(ESPHOME_F("alarm_control_panel"))) {
+    this->handle_alarm_control_panel_request(request, match);
+  }
+#endif
+#ifdef USE_UPDATE
+  else if (match.domain_equals(ESPHOME_F("update"))) {
+    this->handle_update_request(request, match);
+  }
+#endif
+#ifdef USE_WATER_HEATER
+  else if (match.domain_equals(ESPHOME_F("water_heater"))) {
+    this->handle_water_heater_request(request, match);
+  }
+#endif
+#ifdef USE_INFRARED
+  else if (match.domain_equals(ESPHOME_F("infrared"))) {
+    this->handle_infrared_request(request, match);
+  }
+#endif
+#ifdef USE_RADIO_FREQUENCY
+  else if (match.domain_equals(ESPHOME_F("radio_frequency"))) {
+    this->handle_radio_frequency_request(request, match);
+  }
+#endif
+  else {
+    // No matching handler found - send 404
+    ESP_LOGV(TAG, "Request for unknown URL: %s", url.c_str());
+    request->send(404, ESPHOME_F("text/plain"), ESPHOME_F("Not Found"));
+  }
+}
+
+bool WebServer::isRequestHandlerTrivial() const { return false; }
+
+void WebServer::add_sorting_info_(JsonObject &root, EntityBase *entity) {
+  root[ESPHOME_F("sorting_group")] = global_entity_settings.group_of(entity);
+#ifdef USE_WEBSERVER_SORTING
+  const auto found = this->sorting_entities_.find(entity);
+  if (found != this->sorting_entities_.end())
+    root[ESPHOME_F("sorting_weight")] = found->second.weight;
+#endif
+}
+
+bool WebServer::send_sorting_groups(GroupSend send, void *session) {
+  const auto announce = [send, session](const char *name, float weight) {
+    json::JsonBuilder builder;
+    JsonObject root = builder.root();
+    root[ESPHOME_F("name")] = name;
+    root[ESPHOME_F("sorting_weight")] = weight;
+    auto message = builder.serialize();
+    return send(session, message.c_str(), message.size());
+  };
+  const EntitySettings &settings = global_entity_settings;
+#ifdef USE_WEBSERVER_SORTING
+  for (auto &group : this->sorting_groups_) {
+    if (!announce(group.second.name.c_str(), group.second.weight))
+      return false;
+  }
+#endif
+  const uint8_t users = settings.group_count();
+  for (uint8_t i = 0; i < users; i++) {
+    if (!announce(settings.group_name(i), i))
+      return false;
+  }
+  RAMAllocator<const char *> allocator;
+  const char **names = allocator.allocate(EntitySettings::DEFAULT_GROUPS_MAX);
+  if (names == nullptr)
+    return true;
+  const uint8_t used = settings.default_groups(names, EntitySettings::DEFAULT_GROUPS_MAX, ENTITY_WEB_OFF);
+  bool sent = true;
+  for (uint8_t i = 0; i < used && sent; i++) {
+    bool configured = false;
+#ifdef USE_WEBSERVER_SORTING
+    for (auto &group : this->sorting_groups_)
+      configured = configured || group.second.name == names[i];
+#endif
+    if (!configured)
+      sent = announce(names[i], static_cast<float>(users) + i);
+  }
+  allocator.deallocate(names, EntitySettings::DEFAULT_GROUPS_MAX);
+  return sent;
+}
+
+#ifdef USE_WEBSERVER_SORTING
+void WebServer::add_entity_config(EntityBase *entity, float weight, uint64_t group) {
+  this->sorting_entities_[entity] = SortingComponents{weight, group};
+  note_registration(&WebServer::remove_entity_config_, this, entity, nullptr);
+}
+
+void WebServer::remove_entity_config_(void *server, void *entity, void *unused) {
+  static_cast<WebServer *>(server)->sorting_entities_.erase(static_cast<EntityBase *>(entity));
+}
+
+void WebServer::add_sorting_group(uint64_t group_id, const std::string &group_name, float weight) {
+  this->sorting_groups_[group_id] = SortingGroup{group_name, weight};
+}
+
+const char *WebServer::config_group_(void *server, const EntityBase *entity) {
+  auto *self = static_cast<WebServer *>(server);
+  const auto found = self->sorting_entities_.find(const_cast<EntityBase *>(entity));
+  if (found == self->sorting_entities_.end())
+    return nullptr;
+  const auto group = self->sorting_groups_.find(found->second.group_id);
+  return group != self->sorting_groups_.end() ? group->second.name.c_str() : nullptr;
+}
+#endif
+
+}  // namespace esphome::web_server
+#endif

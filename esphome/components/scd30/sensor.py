@@ -1,0 +1,93 @@
+from esphome import automation
+import esphome.codegen as cg
+from esphome.components import i2c, sensirion_common, sensor
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_ALTITUDE_COMPENSATION,
+    CONF_AMBIENT_PRESSURE_COMPENSATION,
+    CONF_AUTOMATIC_SELF_CALIBRATION,
+    CONF_CO2,
+    CONF_HUMIDITY,
+    CONF_TEMPERATURE,
+    CONF_TEMPERATURE_OFFSET,
+    CONF_UPDATE_INTERVAL,
+    CONF_VALUE,
+    ICON_MOLECULE_CO2,
+)
+from esphome.types import ConfigType
+
+DEPENDENCIES = ["i2c"]
+AUTO_LOAD = ["sensirion_common"]
+
+scd30_ns = cg.esphome_ns.namespace("scd30")
+SCD30Component = scd30_ns.class_(
+    "SCD30Component", cg.Component, sensirion_common.SensirionI2CDevice
+)
+
+CONFIG_SCHEMA = (
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(SCD30Component),
+            cv.Optional(CONF_CO2): sensor.sensor_schema(
+                kind=sensor.CARBON_DIOXIDE, icon=ICON_MOLECULE_CO2
+            ),
+            cv.Optional(CONF_TEMPERATURE): sensor.sensor_schema(
+                kind=sensor.TEMPERATURE
+            ),
+            cv.Optional(CONF_HUMIDITY): sensor.sensor_schema(kind=sensor.HUMIDITY),
+            cv.Optional(CONF_AUTOMATIC_SELF_CALIBRATION, default=True): cv.boolean,
+            cv.Optional(CONF_ALTITUDE_COMPENSATION): cv.All(
+                cv.float_with_unit("altitude", "(m|m a.s.l.|MAMSL|MASL)"),
+                cv.int_range(min=0, max=0xFFFF, max_included=False),
+            ),
+            cv.Optional(CONF_AMBIENT_PRESSURE_COMPENSATION, default=0): cv.pressure,
+            cv.Optional(CONF_TEMPERATURE_OFFSET): cv.All(
+                cv.temperature_delta,
+                cv.float_range(min=0, max=655.35),
+            ),
+            cv.Optional(CONF_UPDATE_INTERVAL, default="60s"): cv.time_period_range(
+                cv.positive_time_period_seconds, min="2s", max="1800s"
+            ),
+        }
+    )
+    .extend(cv.COMPONENT_SCHEMA)
+    .extend(i2c.i2c_device_schema(0x61))
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await i2c.new_i2c_component(config)
+
+    cg.add(var.set_automatic_self_calibration(config[CONF_AUTOMATIC_SELF_CALIBRATION]))
+    cg.add_optional(
+        var.set_altitude_compensation, config.get(CONF_ALTITUDE_COMPENSATION)
+    )
+
+    cg.add(
+        var.set_ambient_pressure_compensation(
+            config[CONF_AMBIENT_PRESSURE_COMPENSATION]
+        )
+    )
+
+    cg.add_optional(var.set_temperature_offset, config.get(CONF_TEMPERATURE_OFFSET))
+
+    cg.add(var.set_update_interval(config[CONF_UPDATE_INTERVAL]))
+
+    await sensor.sub_sensors(config, hub=var).each(
+        CONF_CO2, CONF_HUMIDITY, CONF_TEMPERATURE
+    )
+
+
+automation.register_apply_action(
+    "scd30.force_recalibration_with_reference",
+    cv.maybe_simple_value(
+        {
+            cv.GenerateID(): cv.use_id(SCD30Component),
+            cv.Required(CONF_VALUE): cv.templatable(
+                cv.int_range(min=400, max=2000, max_included=True)
+            ),
+        },
+        key=CONF_VALUE,
+    ),
+    automation.ApplyField(CONF_VALUE, "force_recalibration_with_reference", cg.uint16),
+)

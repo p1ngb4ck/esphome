@@ -1,0 +1,33 @@
+import esphome.codegen as cg
+from esphome.components import text_sensor
+import esphome.config_validation as cv
+from esphome.const import CONF_ID
+from esphome.types import ConfigType
+
+from .. import CONF_BATTERY, PYLONTECH_COMPONENT_SCHEMA, pylontech_ns, register_listener
+
+PylontechTextSensor = pylontech_ns.class_("PylontechTextSensor")
+
+CONF_BASE_STATE = "base_state"
+CONF_VOLTAGE_STATE = "voltage_state"
+CONF_CURRENT_STATE = "current_state"
+CONF_TEMPERATURE_STATE = "temperature_state"
+
+MARKERS: list[str] = [
+    CONF_BASE_STATE,
+    CONF_VOLTAGE_STATE,
+    CONF_CURRENT_STATE,
+    CONF_TEMPERATURE_STATE,
+]
+
+CONFIG_SCHEMA = PYLONTECH_COMPONENT_SCHEMA.extend(
+    {cv.GenerateID(): cv.declare_id(PylontechTextSensor)}
+).extend(cv.indexed_keys(MARKERS, text_sensor.text_sensor_schema()))
+
+
+async def to_code(config: ConfigType) -> None:
+    bat = cg.new_Pvariable(config[CONF_ID], config[CONF_BATTERY])
+
+    await text_sensor.sub_text_sensors(config, hub=bat).each(*MARKERS)
+
+    await register_listener(config, bat)

@@ -1,0 +1,26 @@
+from esphome import pins
+import esphome.codegen as cg
+from esphome.components import sensor
+import esphome.config_validation as cv
+from esphome.const import CONF_PIN, ICON_PERCENT
+from esphome.types import ConfigType
+
+duty_cycle_ns = cg.esphome_ns.namespace("duty_cycle")
+DutyCycleSensor = duty_cycle_ns.class_(
+    "DutyCycleSensor", sensor.Sensor, cg.PollingComponent
+)
+
+CONFIG_SCHEMA = (
+    sensor.sensor_schema(
+        DutyCycleSensor, kind=sensor.PERCENT, icon=ICON_PERCENT, accuracy_decimals=1
+    )
+    .extend({cv.Required(CONF_PIN): cv.All(pins.internal_gpio_input_pin_schema)})
+    .extend(cv.polling_component_schema("60s"))
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    var = await sensor.new_sensor(config)
+    await cg.register_component(var, config)
+
+    await cg.add_pin(var.set_pin, config[CONF_PIN])

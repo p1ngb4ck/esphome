@@ -1,0 +1,263 @@
+#pragma once
+#include "esphome/core/defines.h"
+#if defined(USE_NETWORK) && !defined(USE_ZEPHYR) && !defined(USE_HOST)
+#include <vector>
+
+#include "esphome/core/application.h"
+#include "esphome/core/progmem.h"
+#include "origin.h"
+
+#if USE_ESP32
+#include "esphome/core/hal.h"
+#include "esphome/components/web_server_idf/web_server_idf.h"
+#else
+// The library's ESP8266 send_P() calls its own deprecated beginResponse_P()
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#include <ESPAsyncWebServer.h>
+#pragma GCC diagnostic pop
+#endif
+
+#if USE_ESP32
+using PlatformString = std::string;
+#elif USE_ARDUINO
+using PlatformString = String;
+#endif
+
+namespace esphome::web_server_base {
+
+class WebServerBase;
+extern WebServerBase *global_web_server_base;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+namespace internal {
+
+class MiddlewareHandler : public AsyncWebHandler {
+ public:
+  MiddlewareHandler(AsyncWebHandler *next) : next_(next) {}
+
+  bool canHandle(AsyncWebServerRequest *request) const override { return next_->canHandle(request); }
+  void handleRequest(AsyncWebServerRequest *request) override { next_->handleRequest(request); }
+  void handleUpload(AsyncWebServerRequest *request, const PlatformString &filename, size_t index, uint8_t *data,
+                    size_t len, bool final) override {
+    next_->handleUpload(request, filename, index, data, len, final);
+  }
+  void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) override {
+    next_->handleBody(request, data, len, index, total);
+  }
+  bool isRequestHandlerTrivial() const override { return next_->isRequestHandlerTrivial(); }
+#if USE_ESP32
+  const AsyncWebHandler *wrapped() const override { return next_; }
+#endif
+
+ protected:
+  AsyncWebHandler *next_;
+};
+
+#ifdef USE_WEBSERVER_AUTH
+#if USE_ESP32
+struct Credentials {
+  char *block{nullptr};
+  uint16_t password_at{0};
+  bool refused{false};
+  const char *username() const { return this->block != nullptr ? this->block : ""; }
+  const char *password() const { return this->block != nullptr ? this->block + this->password_at : ""; }
+  bool is_set() const { return this->block != nullptr; }
+};
+#else
+// All fields point to string literals in generated code; nothing is copied.
+struct Credentials {
+#if USE_ESP32 || defined(USE_WEBSERVER_AUTH_DIGEST)
+  const char *username{nullptr};
+  const char *password{nullptr};
+  bool is_set() const { return username != nullptr; }
+#else
+  // base64("username:password"), precomputed at codegen time. Used by every non-ESP32 basic
+  // auth build. The ESP8266 and RP2040 core libb64 wraps base64 output every 72 chars, so
+  // letting the library encode and compare fails for long credentials; instead the header
+  // payload is compared against this hash.
+  const char *basic_auth_hash{nullptr};
+  bool is_set() const { return basic_auth_hash != nullptr; }
+#endif
+};
+#endif
+#endif
+
+// Wraps every handler added through WebServerBase::add_handler(): rejects cross-origin browser
+// requests the origin policy does not allow, then checks credentials when auth is configured.
+// It holds only the next handler; the policy lives in global_web_server_base.
+class GuardMiddlewareHandler : public MiddlewareHandler {
+ public:
+  using MiddlewareHandler::MiddlewareHandler;
+
+  void handleRequest(AsyncWebServerRequest *request) override;
+  void handleUpload(AsyncWebServerRequest *request, const PlatformString &filename, size_t index, uint8_t *data,
+                    size_t len, bool final) override;
+  void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) override;
+
+ protected:
+  // Upload and body chunks arrive before handleRequest(), which sends the 403 for a rejected origin.
+  bool check_chunk_(AsyncWebServerRequest *request, size_t index);
+  bool check_origin_(AsyncWebServerRequest *request);
+  // Always true when auth is not compiled in.
+  bool check_auth_(AsyncWebServerRequest *request);
+
+  // Request whose first chunk passed the checks; see check_chunk_().
+  const AsyncWebServerRequest *passed_{nullptr};
+};
+
+}  // namespace internal
+
+class WebServerBase final {
+ public:
+  ~WebServerBase() {
+    if (global_web_server_base == this)
+      global_web_server_base = nullptr;
+  }
+  // The AsyncWebServer is created once and intentionally never deleted: on Arduino
+  // platforms ESPAsyncWebServer owns its registered handlers, so destroying it would
+  // also destroy live components (e.g. the captive portal) out from under us.
+  // init()/deinit() refcount users and start/stop the listener; handlers stay
+  // registered across listener restarts.
+  void init() {
+    this->initialized_++;
+    if (this->server_ != nullptr) {
+      if (!this->listening_) {
+        // Restart the listener after a previous deinit()
+        this->server_->begin();
+        this->listening_ = true;
+      }
+      return;
+    }
+    this->create_server_();
+    if (App.packages_loaded()) {
+      this->server_->begin();
+      this->listening_ = true;
+    } else {
+      App.add_on_packages_loaded_callback([this]() {
+        if (this->initialized_ > 0 && !this->listening_) {
+          this->server_->begin();
+          this->listening_ = true;
+        }
+      });
+    }
+
+    for (auto *handler : this->handlers_)
+      this->server_->addHandler(handler);
+  }
+  void deinit() {
+    if (this->initialized_ == 0)
+      return;  // unbalanced deinit()
+    this->initialized_--;
+    if (this->initialized_ == 0) {
+      this->server_->end();
+      this->listening_ = false;
+    }
+  }
+  void release() {
+    if (this->initialized_ == 0)
+      return;
+    if (--this->initialized_ == 0 && this->server_ != nullptr) {
+      delete this->server_;
+      this->server_ = nullptr;
+      this->listening_ = false;
+    }
+  }
+  AsyncWebServer *get_server() const { return this->server_; }
+
+#ifdef USE_WEBSERVER_AUTH
+#if USE_ESP32
+  void set_auth_username(const char *auth_username) {
+    this->store_auth_(auth_username, this->credentials_.password(), false);
+  }
+  void set_auth_password(const char *auth_password) {
+    this->store_auth_(this->credentials_.username(), auth_password, false);
+  }
+  void clear_auth() { this->store_auth_("", "", true); }
+#elif defined(USE_WEBSERVER_AUTH_DIGEST)
+  void set_auth_username(const char *auth_username) { credentials_.username = auth_username; }
+  void set_auth_password(const char *auth_password) { credentials_.password = auth_password; }
+#else
+  void set_auth_basic_hash(const char *hash) { credentials_.basic_auth_hash = hash; }
+#endif
+#endif
+#ifdef USE_WEBSERVER_ALLOWED_ORIGINS
+  /** Set the extra origins browsers may make cross-origin requests from, for every handler added
+   * through add_handler(). Requests without an Origin header and same-origin requests are always
+   * allowed. Each entry must exactly match the browser's Origin header ("scheme://host[:port]");
+   * "*" is not an entry here, codegen turns it into USE_WEBSERVER_ALLOW_ANY_ORIGIN instead.
+   *
+   * @param origins nullptr-terminated table of allowed origins; must outlive the server.
+   */
+  void set_allowed_origins(const char *const *origins) { this->allowed_origins_ = origins; }
+#endif
+
+  void add_handler(AsyncWebHandler *handler);
+  /**
+   * WARNING: Registers a handler that bypasses the auth and origin middleware.
+   *
+   * This should only be used for endpoints that are intentionally unauthenticated
+   * (for example, captive portal or very limited-status endpoints). For normal
+   * endpoints that should respect web server authentication, use add_handler().
+   * The origin check is skipped too, so a captive portal-only build carries none of it;
+   * the portal's own pages are same-origin and the OS probes send no Origin.
+   */
+  void add_handler_without_auth(AsyncWebHandler *handler);
+  bool has_handler(const AsyncWebHandler *handler) const;
+#if USE_ESP32
+  void remove_handler(AsyncWebHandler *handler);
+  bool handler_busy(const AsyncWebHandler *handler) const;
+  bool stop_server() {
+    if (this->server_ == nullptr || this->initialized_ != 1)
+      return true;
+    return this->server_->stop();
+  }
+#endif
+
+  void set_port(uint16_t port) { port_ = port; }
+  uint16_t get_port() const { return port_; }
+
+#if defined(USE_ESP32) && defined(USE_WEBSERVER_SSL)
+  /// PEM certificate and key for HTTPS. Not copied: they must stay valid. Set them, like the port, before init().
+  void set_ssl_credentials(const char *certificate, const char *private_key) {
+    this->ssl_certificate_ = certificate;
+    this->ssl_private_key_ = private_key;
+    if (this->server_ != nullptr)
+      this->server_->set_ssl_credentials(certificate, private_key);  // used at the next init()
+  }
+#endif
+
+ protected:
+  void create_server_();
+
+  void add_handler_(AsyncWebHandler *entry, AsyncWebHandler *handler);
+#if USE_ESP32
+  static void undo_handler_(void *target, void *first, void *second);
+#endif
+#if USE_ESP32 && defined(USE_WEBSERVER_AUTH)
+  void store_auth_(const char *username, const char *password, bool reset);
+#endif
+#if defined(USE_ESP32) && defined(USE_WEBSERVER_SSL)
+  const char *ssl_certificate_{nullptr};
+  const char *ssl_private_key_{nullptr};
+#endif
+  uint8_t initialized_{0};
+  bool listening_{false};
+  uint16_t port_{80};  // Keep in sync with DEFAULT_PORT in web_server/__init__.py
+  AsyncWebServer *server_{nullptr};
+  std::vector<AsyncWebHandler *> handlers_;
+#ifdef USE_WEBSERVER_BASE_PENDING_HANDLER
+  // Web OTA's handler when it is added before any component created the server
+  AsyncWebHandler *pending_handler_{nullptr};
+#endif
+#ifdef USE_WEBSERVER_AUTH
+  internal::Credentials credentials_;
+#endif
+#ifdef USE_WEBSERVER_ALLOWED_ORIGINS
+  const char *const *allowed_origins_{nullptr};
+#endif
+
+  friend class internal::GuardMiddlewareHandler;
+};
+
+}  // namespace esphome::web_server_base
+#endif  // USE_NETWORK && !USE_ZEPHYR

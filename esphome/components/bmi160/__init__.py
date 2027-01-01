@@ -1,0 +1,1 @@
+DOMAIN = "bmi160"

@@ -1,0 +1,105 @@
+import esphome.codegen as cg
+from esphome.components import sensor
+import esphome.config_validation as cv
+from esphome.const import (
+    CONF_ID,
+    CONF_LIGHT,
+    CONF_MOVING_DISTANCE,
+    DEVICE_CLASS_DISTANCE,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+    ICON_FLASH,
+    ICON_LIGHTBULB,
+    ICON_MOTION_SENSOR,
+    ICON_SIGNAL,
+    UNIT_CENTIMETER,
+)
+from esphome.types import ConfigType
+
+from . import CONF_LD2412_ID, GATE_KEYS, LD2412Component
+
+DEPENDENCIES = ["ld2412"]
+
+CONF_DETECTION_DISTANCE = "detection_distance"
+CONF_MOVE_ENERGY = "move_energy"
+CONF_MOVING_ENERGY = "moving_energy"
+CONF_STILL_DISTANCE = "still_distance"
+CONF_STILL_ENERGY = "still_energy"
+
+CONFIG_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(CONF_ID): cv.declare_id(cg.EntityBase),
+        cv.GenerateID(CONF_LD2412_ID): cv.use_id(LD2412Component),
+        cv.Optional(CONF_DETECTION_DISTANCE): sensor.sensor_schema(
+            device_class=DEVICE_CLASS_DISTANCE,
+            filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+            icon=ICON_SIGNAL,
+            unit_of_measurement=UNIT_CENTIMETER,
+        ),
+        cv.Optional(CONF_LIGHT): sensor.sensor_schema(
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+            icon=ICON_LIGHTBULB,
+        ),
+        cv.Optional(CONF_MOVING_DISTANCE): sensor.sensor_schema(
+            device_class=DEVICE_CLASS_DISTANCE,
+            filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+            icon=ICON_SIGNAL,
+            unit_of_measurement=UNIT_CENTIMETER,
+        ),
+        cv.Optional(CONF_MOVING_ENERGY): sensor.sensor_schema(
+            kind=sensor.PERCENT,
+            filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+            icon=ICON_MOTION_SENSOR,
+        ),
+        cv.Optional(CONF_STILL_DISTANCE): sensor.sensor_schema(
+            device_class=DEVICE_CLASS_DISTANCE,
+            filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+            icon=ICON_SIGNAL,
+            unit_of_measurement=UNIT_CENTIMETER,
+        ),
+        cv.Optional(CONF_STILL_ENERGY): sensor.sensor_schema(
+            kind=sensor.PERCENT,
+            filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+            icon=ICON_FLASH,
+        ),
+    }
+)
+
+CONFIG_SCHEMA = CONFIG_SCHEMA.extend(
+    cv.indexed_keys(
+        GATE_KEYS,
+        {
+            cv.Optional(CONF_MOVE_ENERGY): sensor.sensor_schema(
+                kind=sensor.PERCENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+                icon=ICON_MOTION_SENSOR,
+            ),
+            cv.Optional(CONF_STILL_ENERGY): sensor.sensor_schema(
+                kind=sensor.PERCENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                filters=sensor.TIMEOUT_THROTTLE_FILTERS,
+                icon=ICON_FLASH,
+            ),
+        },
+    )
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    hub = await cg.get_variable(config[CONF_LD2412_ID])
+    sensors = sensor.sub_sensors(config, hub=hub)
+    await sensors.each(
+        CONF_DETECTION_DISTANCE,
+        CONF_LIGHT,
+        CONF_MOVING_DISTANCE,
+        CONF_MOVING_ENERGY,
+        CONF_STILL_DISTANCE,
+        CONF_STILL_ENERGY,
+    )
+    await sensors.indexed(
+        GATE_KEYS,
+        CONF_MOVE_ENERGY,
+        CONF_STILL_ENERGY,
+        prefix="gate",
+    )
